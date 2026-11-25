@@ -39,7 +39,7 @@ def bf16(rng, *shape, scale=0.1, center=0.0):
 
 
 def config() -> dict:
-    text = {"model_type": "inkling2_loop_text", "model_max_length": 4096, "hidden_size": H, "num_hidden_layers": L,
+    text = {"model_type": "inkling2_loop_text", "model_max_length": 4096, "eos_token_id": VOCAB - 4, "hidden_size": H, "num_hidden_layers": L,
             "vocab_size": PADDED, "unpadded_vocab_size": VOCAB, "num_attention_heads": HEADS,
             "num_key_value_heads": KV, "head_dim": HD, "swa_num_attention_heads": HEADS,
             "swa_num_key_value_heads": KV, "swa_head_dim": HD, "d_rel": DREL, "rel_extent": EXTENT,
@@ -138,7 +138,10 @@ def make_tiny(out: Path, seed: int = 0) -> None:
     (out / "generation_config.json").write_text(json.dumps({"eos_token_id": VOCAB - 4, "pad_token_id": VOCAB - 9}))
     (out / "tokenizer.json").write_text(json.dumps(tokenizer()))
     (out / "chat_template.jinja").write_text("{%- for m in messages -%}{{ m.content }}{%- endfor -%}")
-    write_safetensors(out / "model-00001-of-00001.safetensors", tensors(rng))
+    weights = tensors(rng)
+    write_safetensors(out / "model-00001-of-00001.safetensors", weights)
+    index = {"metadata": {}, "weight_map": {name: "model-00001-of-00001.safetensors" for name in weights}}
+    (out / "model.safetensors.index.json").write_text(json.dumps(index))
 
 
 if __name__ == "__main__":

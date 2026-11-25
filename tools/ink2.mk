@@ -22,4 +22,5 @@ test-ink2: build/ink2/tiny.gguf build/test_ink2_config build/test_loop_schedule
 	@$(PYTHON) -I tests/test_ink2_convert.py
 	@build/test_ink2_config build/ink2/tiny.gguf
 	@build/test_loop_schedule
+	@$(PYTHON) -I tests/test_ink2_reference.py
 .PHONY: test-ink2
