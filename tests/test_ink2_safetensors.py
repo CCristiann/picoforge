@@ -50,7 +50,7 @@ class SafeTensorsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 SafeTensors(path)
 
-    @unittest.skipUnless((REAL / "SHA256SUMS").exists(), "official weights not downloaded and verified")
+    @unittest.skipUnless((REAL / "model-00001-of-00001.safetensors").exists(), "official safetensors not on disk")
     def test_real_inventory(self):
         index = json.loads((REAL / "model.safetensors.index.json").read_text())["weight_map"]
         st = SafeTensors(REAL / "model-00001-of-00001.safetensors")
