@@ -12,9 +12,14 @@ build/test_ink2_config: tests/test_ink2_config.c src/ink2_config.c src/ink2_conf
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -o $@ tests/test_ink2_config.c src/ink2_config.c src/gguf.c src/gguf_reader.c src/common.c $(LDFLAGS)
 
-test-ink2: build/ink2/tiny.gguf build/test_ink2_config
+build/test_loop_schedule: tests/test_loop_schedule.c src/loop_schedule.c src/loop_schedule.h
+	@mkdir -p build
+	$(CC) $(INK2_CFLAGS) -o $@ tests/test_loop_schedule.c src/loop_schedule.c $(LDFLAGS)
+
+test-ink2: build/ink2/tiny.gguf build/test_ink2_config build/test_loop_schedule
 	@$(PYTHON) -I tests/test_ink2_safetensors.py
 	@$(PYTHON) -I tests/test_ink2_formats.py
 	@$(PYTHON) -I tests/test_ink2_convert.py
 	@build/test_ink2_config build/ink2/tiny.gguf
+	@build/test_loop_schedule
 .PHONY: test-ink2
