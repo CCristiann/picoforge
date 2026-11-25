@@ -16,11 +16,16 @@ build/test_loop_schedule: tests/test_loop_schedule.c src/loop_schedule.c src/loo
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -o $@ tests/test_loop_schedule.c src/loop_schedule.c $(LDFLAGS)
 
-test-ink2: build/ink2/tiny.gguf build/test_ink2_config build/test_loop_schedule
+build/ink2_tokenize: tests/ink2_tokenize.c src/ink2_tokenizer.c src/ink2_tokenizer.h src/ink2_unicode.c src/ink2_unicode.h src/qwen4_bpe.c src/gguf.c src/gguf_reader.c src/common.c
+	@mkdir -p build
+	$(CC) $(INK2_CFLAGS) -o $@ tests/ink2_tokenize.c src/ink2_tokenizer.c src/ink2_unicode.c src/qwen4_bpe.c src/gguf.c src/gguf_reader.c src/common.c $(LDFLAGS)
+
+test-ink2: build/ink2/tiny.gguf build/test_ink2_config build/test_loop_schedule build/ink2_tokenize
 	@$(PYTHON) -I tests/test_ink2_safetensors.py
 	@$(PYTHON) -I tests/test_ink2_formats.py
 	@$(PYTHON) -I tests/test_ink2_convert.py
 	@build/test_ink2_config build/ink2/tiny.gguf
 	@build/test_loop_schedule
 	@$(PYTHON) -I tests/test_ink2_reference.py
+	@$(PYTHON) -I tests/test_ink2_tokenizer.py
 .PHONY: test-ink2
