@@ -2,6 +2,21 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Looped models, an experimental branch: Inkling 2 Mini L0-L1 (2026-11-25)
+
+Thinking Machines' Inkling 2 Mini is a looped transformer: 24 stored layers, the middle 12 run three
+times per token (48 applications), each pass after the first restarting from the pre-loop state and
+reading "messages" from the previous one. It gets its own modules (`ink2_*`, `loop_*`, `tools/ink2/`)
+beside qwen4, which is untouched apart from the GGUF loader now accepting a second architecture.
+The official weights (NVFP4 experts, MXFP8 in the last four layers, BF16 elsewhere) become a
+picoforge GGUF without re-quantizing anything (42 s, every tensor verified). `loop_schedule` is the
+part meant for later looped models. The FP32 reference follows Transformers b62646bb and matches
+it within 1.9e-5 on a tiny fixture in the official schema; on the real weights it answers "Paris"
+and predicts 81% of a C file's next tokens. The C tokenizer equals `tokenizers` on the test corpus.
+
+**Next:** L2, the C CPU forward against these goldens; then Metal, the commands, and the comparison
+with Qwen3.8-Flash-Next.
+
 ## pf-server on main, a coherence pass (2026-11-25)
 
 pf-server had stayed on its branch since 11-21, and its old binary broke when the Code5 file

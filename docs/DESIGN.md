@@ -65,6 +65,7 @@ is DwarfStar `fc80bd6` on the same file and machine.
 | Agent and server | `pf-agent` in the terminal; `pf-server` with the OpenAI and Anthropic APIs for opencode, Claude Code, Pi ([SERVER.md](SERVER.md)) | Done on synthetic checkpoints: exact replay of the model's reply, graph checkpoints on disk; a real-model session pending |
 | M1-M4 Own quants | Byte-identical IQ2_XXS/Q2_K encoders, an output-error lab, then code-ranked Q4 experts inside the Q2 (picoforge-only mixed layout, fast decode and grouped prefill paths, `tools/quant/build_mixed.py`) | Done: KL to Q4 on unseen code 0.288 -> 0.217 (5% of experts) / 0.167 (10%); decode -4% / -5..-8%; published as a patch on Hugging Face |
 | R8 Closure | Final protocol benchmarks, the per-technique ladder, writeup | Next |
+| L0-L1 Looped models (experimental) | Inkling 2 Mini (`inkling2_loop`: 24 layers, 6-17 run three times): byte-exact converter of the official NVFP4/MXFP8/BF16 weights, `loop_schedule` (layer applications, passes, cache slots), config, tokenizer, FP32 reference checked against Transformers | Done: reference within 1.9e-5 of Transformers on a tiny fixture (whole and cached); on the real weights "The capital of France is" -> " Paris", 81% next-token top-1 on a source file; tokenizer identical to tokenizers. Next: C CPU forward (L2) |
 
 **Not goals:** vision, batched sessions, other
 GPU backends. **Failures even if fast:** output outside the correctness gate,
