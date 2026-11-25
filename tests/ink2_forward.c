@@ -1,0 +1,47 @@
+/* Test driver for the Inkling 2 C CPU forward: decodes a token sequence one token at a time.
+ *   ink2_forward MODEL.gguf IDS.txt OUT.bin KEEP
+ * IDS.txt: whitespace-separated token ids. OUT.bin (float32 / int32, little-endian):
+ *   int32 T, V, STEPS, H, KEEP; int32 argmax[T]; float logits[KEEP][V] (last KEEP positions);
+ *   float trace[STEPS][H] (hidden after every layer application, last position). */
+#include "ink2_model.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(int argc, char **argv) {
+    if (argc != 5) { fprintf(stderr, "usage: %s MODEL.gguf IDS.txt OUT.bin KEEP\n", argv[0]); return 2; }
+    FILE *f = fopen(argv[2], "r");
+    if (!f) return 2;
+    int32_t ids[65536];
+    int t_count = 0;
+    while (t_count < 65536 && fscanf(f, "%d", &ids[t_count]) == 1) t_count++;
+    fclose(f);
+    int keep = atoi(argv[4]);
+    if (keep < 1 || keep > t_count) keep = t_count;
+    Ink2Model m;
+    char err[256];
+    if (ink2_model_open(argv[1], &m, err, sizeof err)) { fprintf(stderr, "%s\n", err); return 1; }
+    Ink2State s;
+    if (ink2_state_init(&s, &m, (uint32_t)t_count)) { fprintf(stderr, "state allocation failed\n"); return 1; }
+    uint32_t V = m.c.vocab_unpadded, H = m.c.hidden, steps = (uint32_t)m.n_steps;
+    float *logits = malloc((size_t)keep * V * sizeof *logits), *trace = malloc((size_t)steps * H * sizeof *trace);
+    int32_t *argmax = malloc((size_t)t_count * sizeof *argmax);
+    for (int t = 0; t < t_count; t++) {
+        int slot = t - (t_count - keep);
+        float *row = slot >= 0 ? logits + (size_t)slot * V : logits;
+        if (ink2_cpu_token(&m, &s, ids[t], row, t == t_count - 1 ? trace : NULL)) { fprintf(stderr, "token %d failed\n", t); return 1; }
+        uint32_t best = 0;
+        for (uint32_t v = 1; v < V; v++) if (row[v] > row[best]) best = v;
+        argmax[t] = (int32_t)best;
+    }
+    FILE *o = fopen(argv[3], "wb");
+    int32_t head[5] = {t_count, (int32_t)V, (int32_t)steps, (int32_t)H, keep};
+    fwrite(head, sizeof head, 1, o);
+    fwrite(argmax, sizeof *argmax, (size_t)t_count, o);
+    fwrite(logits, sizeof *logits, (size_t)keep * V, o);
+    fwrite(trace, sizeof *trace, (size_t)steps * H, o);
+    fclose(o);
+    ink2_state_free(&s, &m);
+    ink2_model_close(&m);
+    free(logits); free(trace); free(argmax);
+    return 0;
+}

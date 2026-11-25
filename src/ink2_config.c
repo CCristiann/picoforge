@@ -79,7 +79,8 @@ int ink2_config_validate(const Ink2Config *c, char *err, size_t cap) {
     /* NVFP4 rows are 64-value blocks, MXFP8 rows 32: the expert inputs are hidden and ffn wide */
     if (!c->hidden || c->hidden % 64 || !c->ffn || c->ffn % 64)
         return fail(err, cap, "ink2: hidden %u / ffn %u not multiples of 64", c->hidden, c->ffn);
-    if (!c->window || !c->rel_dim || !c->rel_extent || !c->conv_taps || !c->head_dim || !c->head_dim_swa ||
+    if (c->conv_taps < 2) return fail(err, cap, "ink2: short convolutions need at least 2 taps");
+    if (!c->window || !c->rel_dim || !c->rel_extent || !c->head_dim || !c->head_dim_swa ||
         !c->loop_rank || !c->log_floor)
         return fail(err, cap, "ink2: zero attention dimension");
     if (!c->vocab_unpadded || c->vocab_unpadded > c->vocab) return fail(err, cap, "ink2: vocab sizes");
