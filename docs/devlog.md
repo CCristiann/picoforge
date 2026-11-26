@@ -25,11 +25,15 @@ argmax at every position; ~0.3 s per token on the CPU.
 
 L3 (2026-11-26): the whole decode on Metal (`src/ink2.metal`, its own `ink2.metallib`; `src/ink2_gpu.m`
 encodes a token as one command buffer, one kernel per operation). On the fixture it matches the C path
-within 2.7e-6 on logits and 4e-7 after every layer application. Not yet run on the real weights (the
-GPU check waits for AC power).
+within 2.7e-6 on logits and 4e-7 after every layer application. On the real weights it passes G3 on
+the short goldens (4-9e-5). On the 1100-token golden it was 0.163 off with no argmax change anywhere:
+the CPU path deviated the same way while agreeing with Metal, forced router-expert swaps at the
+smallest top-k margins did not explain it, and an FP64 run of the reference did: at the last layer
+the FP32 reference is 1.0e-3 off FP64, the CPU path 5.3e-4, Metal 5.3e-6. Past the window the FP32
+reference itself drifts, so long prompts are gated against an FP64 golden (`golden.py --fp64`), same
+1e-3: Metal 6.5e-4. The CPU path's sequential sums are the least accurate engine at long context.
 
-**Next:** `make test-ink2-model` on AC (G3 of the Metal path, including the 1100-token golden); then
-the commands (L4) and speed (L5).
+**Next:** the commands (L4: pf/pf-server/pf-agent pick the Inkling engine from the GGUF) and speed (L5).
 
 ## pf-server on main, a coherence pass (2026-11-25)
 
