@@ -403,3 +403,209 @@ kernel void ink2_gemm(device const uchar *w [[buffer(0)]], device const float *x
         if (r < mt && c < nt) y[ulong(t0 + r) * a.y_stride + n0 + c] = out[i];
     }
 }
+
+/* ------------------------------------------------------------------ prefill: routed experts */
+
+/* Router for T tokens: one thread per token, the decode router's exact steps. */
+struct RouterBatchArgs { uint t, experts, k; float scale; };
+kernel void ink2_router_batch(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
+                              device int *ids [[buffer(2)]], device float *weights [[buffer(3)]],
+                              constant RouterBatchArgs &a [[buffer(4)]], uint t [[thread_position_in_grid]]) {
+    if (t >= a.t) return;
+    device const float *l = logits + ulong(t) * a.experts;
+    device int *id = ids + ulong(t) * a.k;
+    device float *wt = weights + ulong(t) * a.k;
+    float total = 0;
+    for (uint k = 0; k < a.k; k++) {
+        int best = -1;
+        float best_score = 0;
+        for (uint e = 0; e < a.experts; e++) {
+            bool taken = false;
+            for (uint j = 0; j < k; j++) taken = taken || id[j] == int(e);
+            float s = 1.0f / (1.0f + exp(-l[e]));
+            if (!taken && (best < 0 || s + bias[e] > best_score + bias[best])) { best = int(e); best_score = s; }
+        }
+        id[k] = best;
+        total += wt[k] = best_score;
+    }
+    for (uint k = 0; k < a.k; k++) wt[k] = wt[k] / (total + 1e-20f) * a.scale;
+}
+
+/* Pairs (token, slot) grouped by expert, in token order inside each expert (deterministic):
+ * group[0..E] = row offsets, group[E+1..2E+1] = tile offsets (GM rows per tile),
+ * order[row] = pair (t * k + slot), where[pair] = row. One threadgroup, a thread per expert. */
+struct GroupArgs { uint pairs, experts; };
+kernel void ink2_group(device const int *ids [[buffer(0)]], device uint *group [[buffer(1)]],
+                       device uint *order [[buffer(2)]], device uint *where_ [[buffer(3)]],
+                       constant GroupArgs &a [[buffer(4)]], uint e [[thread_position_in_threadgroup]],
+                       uint nt [[threads_per_threadgroup]]) {
+    threadgroup uint count[512];
+    for (uint x = e; x < a.experts; x += nt) {
+        uint n = 0;
+        for (uint p = 0; p < a.pairs; p++) n += ids[p] == int(x);
+        count[x] = n;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e == 0) {
+        uint rows = 0, tiles = 0;
+        for (uint x = 0; x < a.experts; x++) {
+            group[x] = rows; group[a.experts + 1 + x] = tiles;
+            rows += count[x]; tiles += (count[x] + GM - 1) / GM;
+        }
+        group[a.experts] = rows; group[2 * a.experts + 1] = tiles;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint x = e; x < a.experts; x += nt) {
+        uint row = group[x];
+        for (uint p = 0; p < a.pairs; p++)
+            if (ids[p] == int(x)) { order[row] = p; where_[p] = row; row++; }
+    }
+}
+
+/* Decode 32 consecutive weights (chunk j of a row) to float, without the NVFP4 per-expert factor
+ * (applied to the output, as the CPU path does). NVFP4: 64-value ggml blocks of 4 UE4M3 scales and
+ * 32 bytes, element q of a 16-value sub-block in byte q % 8, low nibble for q < 8. MXFP8: a block. */
+static inline void decode32(device const uchar *row, uint type, uint j, threadgroup float *dst) {
+    if (type == INK2_NVFP4) {
+        device const uchar *blk = row + ulong(j / 2) * 36;
+        for (uint h = 0; h < 2; h++) {
+            uint s = 2 * (j % 2) + h;
+            float d = e4m3(blk[s]);
+            device const uchar *q = blk + 4 + 8 * s;
+            for (uint i = 0; i < 8; i++) {
+                dst[16 * h + i] = E2M1[q[i] & 15] * d;
+                dst[16 * h + i + 8] = E2M1[q[i] >> 4] * d;
+            }
+        }
+    } else {
+        device const uchar *blk = row + ulong(j) * 33;
+        float sc = exp2(float(blk[0]) - 127.0f);
+        for (uint i = 0; i < 32; i++) dst[i] = e4m3(blk[1 + i]) * sc;
+    }
+}
+
+/* One grouped tile: GM rows (pairs of one expert, in group order) x GN outputs over K, rows of x
+ * gathered through `rowmap` (x row = rowmap(r)). Accumulates in `acc`; ws holds GN x GK weights. */
+struct ExpertGemmArgs { uint type, n, k, experts, kslots; ulong expert_bytes; float gate_softcap, up_softcap; };
+
+static inline uint tile_expert(device const uint *group, uint experts, uint ti) {
+    uint lo = 0, hi = experts;
+    while (hi - lo > 1) { uint mid = (lo + hi) / 2; if (group[experts + 1 + mid] <= ti) lo = mid; else hi = mid; }
+    return lo;
+}
+
+/* gate_up for every routed pair: act[row, j] = softcap(g)*sigmoid(g)*softcap(u), row = group row.
+ * Grid: (ffn / GN, total tiles). */
+kernel void ink2_expert_gate_up_batch(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
+                                      device const uint *group [[buffer(2)]], device const uint *order [[buffer(3)]],
+                                      device const float *x [[buffer(4)]], device float *act [[buffer(5)]],
+                                      constant ExpertGemmArgs &a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float xs[GM * GK], ws[2 * GN * GK];
+    uint ti = tg.y;
+    if (ti >= group[2 * a.experts + 1]) return;
+    uint e = tile_expert(group, a.experts, ti);
+    uint r0 = group[e] + (ti - group[a.experts + 1 + e]) * GM, mt = min(GM, group[e + 1] - r0);
+    uint half_n = a.n / 2, n0 = tg.x * GN;
+    if (n0 >= half_n) return;
+    uint nt = min(GN, half_n - n0);
+    ulong rb = row_bytes(a.type, a.k);
+    device const uchar *base = w + ulong(e) * a.expert_bytes;
+    auto tx = tensor(xs, dextents<int32_t, 2>(GK, GM));
+    auto tgt = tensor(ws, dextents<int32_t, 2>(GK, GN));
+    auto tut = tensor(ws + GN * GK, dextents<int32_t, 2>(GK, GN));
+    Ink2Mm mm;
+    auto cg = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tgt), float>();
+    auto cu = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tut), float>();
+    for (uint16_t i = 0; i < cg.get_capacity(); i++) if (cg.is_valid_element(i)) { cg[i] = 0.0f; cu[i] = 0.0f; }
+    for (uint k0 = 0; k0 < a.k; k0 += GK) {
+        for (uint i = tid; i < GM * GK; i += G_THREADS) {
+            uint r = i / GK, c = i % GK;
+            xs[i] = r < mt ? x[ulong(order[r0 + r] / a.kslots) * a.k + k0 + c] : 0.0f;
+        }
+        for (uint job = tid; job < 2 * GN; job += G_THREADS) {
+            uint m = job / GN, r = job % GN;
+            threadgroup float *dst = ws + (m * GN + r) * GK;
+            if (r < nt) decode32(base + ulong(n0 + r + m * half_n) * rb, a.type, k0 / GK, dst);
+            else for (uint i = 0; i < GK; i++) dst[i] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(0, 0);
+        auto sg = tgt.slice(0, 0);
+        auto su = tut.slice(0, 0);
+        mm.run(sx, sg, cg);
+        mm.run(sx, su, cu);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    auto og = tensor(ws, dextents<int32_t, 2>(GN, GM));
+    auto ou = tensor(ws + GM * GN, dextents<int32_t, 2>(GN, GM));
+    cg.store(og);
+    cu.store(ou);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float f = a.type == INK2_NVFP4 ? factor[e] : 1.0f;
+    for (uint i = tid; i < GM * GN; i += G_THREADS) {
+        uint r = i / GN, c = i % GN;
+        if (r >= mt || c >= nt) continue;
+        float g = ws[i] * f, u = ws[GM * GN + i] * f;
+        act[ulong(r0 + r) * half_n + n0 + c] = tanh(g / a.gate_softcap) * a.gate_softcap * (1.0f / (1.0f + exp(-g))) *
+                                               (tanh(u / a.up_softcap) * a.up_softcap);
+    }
+}
+
+/* down for every routed pair: y[row, :] = W_e act[row], row = group row. Grid: (hidden / GN, tiles). */
+kernel void ink2_expert_down_batch(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
+                                   device const uint *group [[buffer(2)]], device const float *act [[buffer(3)]],
+                                   device float *y [[buffer(4)]], constant ExpertGemmArgs &a [[buffer(5)]],
+                                   uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float xs[GM * GK], ws[GN * GK], out[GM * GN];
+    uint ti = tg.y;
+    if (ti >= group[2 * a.experts + 1]) return;
+    uint e = tile_expert(group, a.experts, ti);
+    uint r0 = group[e] + (ti - group[a.experts + 1 + e]) * GM, mt = min(GM, group[e + 1] - r0);
+    uint n0 = tg.x * GN;
+    if (n0 >= a.n) return;
+    uint nt = min(GN, a.n - n0);
+    ulong rb = row_bytes(a.type, a.k);
+    device const uchar *base = w + ulong(e) * a.expert_bytes;
+    auto tx = tensor(xs, dextents<int32_t, 2>(GK, GM));
+    auto tw = tensor(ws, dextents<int32_t, 2>(GK, GN));
+    Ink2Mm mm;
+    auto acc = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    for (uint k0 = 0; k0 < a.k; k0 += GK) {
+        for (uint i = tid; i < GM * GK; i += G_THREADS) {
+            uint r = i / GK, c = i % GK;
+            xs[i] = r < mt ? act[ulong(r0 + r) * a.k + k0 + c] : 0.0f;
+        }
+        for (uint r = tid; r < GN; r += G_THREADS) {
+            threadgroup float *dst = ws + r * GK;
+            if (r < nt) decode32(base + ulong(n0 + r) * rb, a.type, k0 / GK, dst);
+            else for (uint i = 0; i < GK; i++) dst[i] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(0, 0);
+        auto sw = tw.slice(0, 0);
+        mm.run(sx, sw, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    auto to = tensor(out, dextents<int32_t, 2>(GN, GM));
+    acc.store(to);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float f = a.type == INK2_NVFP4 ? factor[e] : 1.0f;
+    for (uint i = tid; i < GM * GN; i += G_THREADS) {
+        uint r = i / GN, c = i % GN;
+        if (r < mt && c < nt) y[ulong(r0 + r) * a.n + n0 + c] = out[i] * f;
+    }
+}
+
+/* out[t, :] = sum over the token's k slots, in slot order, of weight * y[where[t*k + slot], :] */
+struct CombineArgs { uint t, n, k; };
+kernel void ink2_expert_combine(device const float *y [[buffer(0)]], device const uint *where_ [[buffer(1)]],
+                                device const float *weights [[buffer(2)]], device float *out [[buffer(3)]],
+                                constant CombineArgs &a [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+    uint c = g.x, t = g.y;
+    if (c >= a.n || t >= a.t) return;
+    float total = 0;
+    for (uint s = 0; s < a.k; s++) total += weights[t * a.k + s] * y[ulong(where_[t * a.k + s]) * a.n + c];
+    out[ulong(t) * a.n + c] = total;
+}

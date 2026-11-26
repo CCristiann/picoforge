@@ -11,11 +11,23 @@
 typedef struct { uint32_t rows, cols, type; } MatArgs;
 typedef struct { uint32_t type, rows, cols, k; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertArgs;
 typedef struct { uint32_t t, n, k, wtype, x_stride, y_stride; } GemmArgs;
+typedef struct { uint32_t t, experts, k; float scale; } RouterBatchArgs;
+typedef struct { uint32_t pairs, experts; } GroupArgs;
+typedef struct { uint32_t type, n, k, experts, kslots; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
+typedef struct { uint32_t t, n, k; } CombineArgs;
+
 
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
 static GpuWeightStore *store;
 static int failures;
+static id<MTLLibrary> lib;
+static id<MTLComputePipelineState> kernel_pipe(const char *name) {
+    NSError *e = nil;
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(name)] error:&e];
+    if (!p) { fprintf(stderr, "pipeline %s\n", name); exit(1); }
+    return p;
+}
 
 static id<MTLBuffer> weight(const char *name, NSUInteger *offset) {
     const GgufBinding *b = gpu_weights_find(store, name);
@@ -60,7 +72,7 @@ int main(int argc, char **argv) {
         dev = MTLCreateSystemDefaultDevice();
         queue = [dev newCommandQueue];
         NSError *e = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[2])] error:&e];
+        lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[2])] error:&e];
         if (!lib) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
         id<MTLComputePipelineState> pm = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ink2_matvec"] error:&e];
         id<MTLComputePipelineState> pg = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ink2_expert_gate_up"] error:&e];
@@ -167,6 +179,78 @@ int main(int argc, char **argv) {
             snprintf(what, sizeof what, "experts down layer %u", i);
             report(what, outb.contents, cpu, H);
             free(gu); free(act); free(ey);
+            /* blocked MoE: T tokens through router, grouping, grouped GEMMs and the combine */
+            {
+                const uint32_t T2 = 37, E = c->experts;
+                float *xt = malloc((size_t)T2 * H * sizeof *xt), *logit = malloc((size_t)T2 * E * sizeof *logit);
+                float *want = calloc((size_t)T2 * H, sizeof *want), *g2 = malloc(2 * F * sizeof *g2), *a2 = malloc(F * sizeof *a2), *e2 = malloc(H * sizeof *e2);
+                for (size_t q = 0; q < (size_t)T2 * H; q++) xt[q] = (float)(rand() % 20001) / 10000.0f - 1.0f;
+                for (uint32_t t = 0; t < T2; t++) {
+                    ink2_matvec(&y->router, xt + (size_t)t * H, logit + (size_t)t * E);
+                    float sc[512], wt[64], total = 0; uint32_t ch[64];
+                    for (uint32_t x2 = 0; x2 < E; x2++) sc[x2] = ink2_sigmoid(logit[(size_t)t * E + x2]);
+                    for (uint32_t k = 0; k < K; k++) {
+                        uint32_t best = UINT32_MAX;
+                        for (uint32_t x2 = 0; x2 < E; x2++) {
+                            int taken = 0;
+                            for (uint32_t j = 0; j < k; j++) taken |= ch[j] == x2;
+                            if (!taken && (best == UINT32_MAX || sc[x2] + y->router_bias[x2] > sc[best] + y->router_bias[best])) best = x2;
+                        }
+                        ch[k] = best; total += wt[k] = sc[best];
+                    }
+                    for (uint32_t k = 0; k < K; k++) {
+                        ink2_expert_matvec(&y->gate_up, ch[k], xt + (size_t)t * H, g2);
+                        for (uint32_t j = 0; j < F; j++)
+                            a2[j] = ink2_softcap(g2[j], c->gate_softcap) * ink2_sigmoid(g2[j]) * ink2_softcap(g2[F + j], c->up_softcap);
+                        ink2_expert_matvec(&y->down, ch[k], a2, e2);
+                        for (uint32_t r = 0; r < H; r++) want[(size_t)t * H + r] += wt[k] / (total + 1e-20f) * c->route_scale * e2[r];
+                    }
+                }
+                NSUInteger boff;
+                char bname[96];
+                snprintf(bname, sizeof bname, "blk.%u.exp_probs_b.bias", i);
+                id<MTLBuffer> bias = weight(bname, &boff);
+                id<MTLBuffer> lb = floats(logit, (size_t)T2 * E), xb2 = floats(xt, (size_t)T2 * H);
+                id<MTLBuffer> idb2 = [dev newBufferWithLength:T2 * K * sizeof(int) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> wb2 = floats(NULL, (size_t)T2 * K), grp = [dev newBufferWithLength:(2 * E + 2) * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> ord = [dev newBufferWithLength:T2 * K * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> whr = [dev newBufferWithLength:T2 * K * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> actb2 = floats(NULL, (size_t)T2 * K * F), yb2 = floats(NULL, (size_t)T2 * K * H), outb2 = floats(NULL, (size_t)T2 * H);
+                RouterBatchArgs ra = {T2, E, K, c->route_scale};
+                run(kernel_pipe("ink2_router_batch"), ^(id<MTLComputeCommandEncoder> enc) {
+                    [enc setBuffer:lb offset:0 atIndex:0]; [enc setBuffer:bias offset:boff atIndex:1];
+                    [enc setBuffer:idb2 offset:0 atIndex:2]; [enc setBuffer:wb2 offset:0 atIndex:3]; [enc setBytes:&ra length:sizeof ra atIndex:4];
+                }, MTLSizeMake((T2 + 63) / 64, 1, 1), 64);
+                GroupArgs gra = {T2 * K, E};
+                run(kernel_pipe("ink2_group"), ^(id<MTLComputeCommandEncoder> enc) {
+                    [enc setBuffer:idb2 offset:0 atIndex:0]; [enc setBuffer:grp offset:0 atIndex:1];
+                    [enc setBuffer:ord offset:0 atIndex:2]; [enc setBuffer:whr offset:0 atIndex:3]; [enc setBytes:&gra length:sizeof gra atIndex:4];
+                }, MTLSizeMake(1, 1, 1), 128);
+                uint32_t tiles = ((uint32_t *)grp.contents)[2 * E + 1];
+                ExpertGemmArgs gga = {y->gate_up.type, 2 * F, H, E, K, gbytes, c->gate_softcap, c->up_softcap};
+                run(kernel_pipe("ink2_expert_gate_up_batch"), ^(id<MTLComputeCommandEncoder> enc) {
+                    [enc setBuffer:gw offset:goff atIndex:0]; [enc setBuffer:(gf ? gf : gw) offset:(gf ? foff : 0) atIndex:1];
+                    [enc setBuffer:grp offset:0 atIndex:2]; [enc setBuffer:ord offset:0 atIndex:3]; [enc setBuffer:xb2 offset:0 atIndex:4];
+                    [enc setBuffer:actb2 offset:0 atIndex:5]; [enc setBytes:&gga length:sizeof gga atIndex:6];
+                }, MTLSizeMake((F + 63) / 64, tiles, 1), 128);
+                ExpertGemmArgs dga = {y->down.type, H, F, E, K, dbytes, c->gate_softcap, c->up_softcap};
+                run(kernel_pipe("ink2_expert_down_batch"), ^(id<MTLComputeCommandEncoder> enc) {
+                    [enc setBuffer:dw offset:doff atIndex:0]; [enc setBuffer:(df ? df : dw) offset:(df ? fdoff : 0) atIndex:1];
+                    [enc setBuffer:grp offset:0 atIndex:2]; [enc setBuffer:actb2 offset:0 atIndex:3]; [enc setBuffer:yb2 offset:0 atIndex:4];
+                    [enc setBytes:&dga length:sizeof dga atIndex:5];
+                }, MTLSizeMake((H + 63) / 64, tiles, 1), 128);
+                CombineArgs cba = {T2, H, K};
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:kernel_pipe("ink2_expert_combine")];
+                [enc setBuffer:yb2 offset:0 atIndex:0]; [enc setBuffer:whr offset:0 atIndex:1]; [enc setBuffer:wb2 offset:0 atIndex:2];
+                [enc setBuffer:outb2 offset:0 atIndex:3]; [enc setBytes:&cba length:sizeof cba atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(H, T2, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                snprintf(what, sizeof what, "blocked MoE T=%u layer %u (%s)", T2, i, y->gate_up.type == INK2_NVFP4 ? "NVFP4" : "MXFP8");
+                report(what, outb2.contents, want, (size_t)T2 * H);
+                free(xt); free(logit); free(want); free(g2); free(a2); free(e2);
+            }
         }
         gpu_weights_close(store);
         ink2_model_close(&m);
