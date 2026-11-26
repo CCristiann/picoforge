@@ -11,7 +11,7 @@
  * included, goes through the model, so the cache always holds the conversation as the template
  * would render it and the next turn only appends.
  *
- * L4: the prompt is decoded one token at a time (batched prefill is L5). */
+ * The prompt goes through the GPU in blocks (prefill, L5); the answer one token at a time. */
 #include "ink2_run.h"
 #include "ink2_gpu.h"
 #include "ink2_tokenizer.h"
@@ -105,8 +105,13 @@ static void turn(Run *r, const char *user) {
     }
     message(r, r->id_user, user, &ids, &n, &cap);
     double t0 = now();
-    for (size_t i = 0; i < n; i++)
-        if (step(r, ids[i])) { fprintf(stderr, "\npf: context full (%u tokens): /reset starts over\n", r->n_ctx); free(ids); return; }
+    int full = 0;
+    if (r->use_cpu) {
+        for (size_t i = 0; i < n && !full; i++) full = step(r, ids[i]);
+    } else {
+        full = ink2_gpu_forward(r->gpu, ids, n, r->logits, NULL, NULL, NULL);   /* the prompt in blocks */
+    }
+    if (full) { fprintf(stderr, "\npf: context full (%u tokens): /reset starts over\n", r->n_ctx); free(ids); return; }
     double t1 = now();
     enum { HEADER, THINK, ANSWER } mode = HEADER;
     int dim = r->show_think && isatty(1);

@@ -24,12 +24,17 @@ ORACLE = ROOT / "build/ink2/oracle"
 METALLIB = ROOT / "build/ink2/ink2.metallib"
 
 
-def run_driver(binary, gguf, ids, keep, gpu=False):
+def run_driver(binary, gguf, ids, keep, gpu=False, block=0):
+    """block > 0: the whole sequence through the prefill path in blocks of `block` tokens."""
     with tempfile.TemporaryDirectory() as d:
         ids_path, out = Path(d) / "ids.txt", Path(d) / "out.bin"
         ids_path.write_text(" ".join(map(str, ids)))
-        args = [str(binary), str(gguf), str(ids_path), str(out), str(keep)] + ([str(METALLIB)] if gpu else [])
-        r = subprocess.run(args, capture_output=True, text=True)
+        args = [str(binary), str(gguf), str(ids_path), str(out), str(keep)] + ([str(METALLIB)] if gpu or block else [])
+        env = dict(os.environ)
+        if block:
+            args.append("block")
+            env["PICOFORGE_INK2_CHUNK"] = str(block)
+        r = subprocess.run(args, capture_output=True, text=True, env=env)
         if r.returncode:
             raise AssertionError(r.stderr[-2000:])
         b = out.read_bytes()
@@ -76,15 +81,36 @@ class TinyForwardTests(unittest.TestCase):
             self.assertLess(e, 1e-5, f"layer application {k}: relative {e}")
 
 
+    @unittest.skipUnless(METALLIB.exists(), "ink2.metallib missing")
+    def test_block_prefill_matches_cpu(self):
+        """The prefill path (GEMMs, grouped experts, blocked attention and convs) against the C path,
+        with block boundaries in different places: measured 1.7e-6 on logits, 5e-7 per application.
+        A first version left keys past head_dim unscored in a 64-key chunk (16-wide heads here)."""
+        import torch
+        torch.manual_seed(0)
+        ids = torch.randint(0, 300, (40,)).tolist()
+        cpu = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids))
+        for block in (7, 16, 40):
+            argmax, logits, trace = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, 1, block=block)
+            self.assertLess(np.abs(logits[0] - cpu[1][-1]).max(), 1e-4, f"block {block}")
+            self.assertEqual(argmax[-1], cpu[0][-1])
+            for k in range(len(cpu[2])):
+                e = np.abs(trace[k] - cpu[2][k]).max() / max(1.0, np.abs(cpu[2][k]).max())
+                self.assertLess(e, 1e-5, f"block {block}, application {k}: relative {e}")
+
+
 @unittest.skipUnless(os.environ.get("INK2_REAL") == "1" and REAL.exists() and ORACLE.exists(),
                      "real-weight G3: INK2_REAL=1 under the GPU lock (make test-ink2-model)")
 class RealG3Tests(unittest.TestCase):
-    def check(self, name, gpu=False):
+    def check(self, name, gpu=False, block=0):
         z = np.load(ORACLE / f"{name}.npz")       # long prompts: the float64 golden (tools/ink2/golden.py --fp64)
-        argmax, logits, trace = run_driver(ROOT / "build/ink2_forward", REAL, z["ids"].tolist(), len(z["logits_last"]), gpu)
+        keep = 1 if block else len(z["logits_last"])
+        argmax, logits, trace = run_driver(ROOT / "build/ink2_forward", REAL, z["ids"].tolist(), keep, gpu, block)
+        if block:                                  # the prefill path gives the last position only
+            argmax, z = argmax[-1:], {**z, "argmax": z["argmax"][-1:], "logits_last": z["logits_last"][-1:]}
         err = float(np.abs(logits - z["logits_last"]).max())
         steps = np.abs(trace - z["hidden_last"]).max(axis=1)
-        print(f"{name} ({'Metal' if gpu else 'CPU'}): {len(z['ids'])} tokens, max |engine - reference| logits {err:.2e}, hidden {steps.max():.2e}")
+        print(f"{name} ({'prefill blocks' if block else 'Metal' if gpu else 'CPU'}): {len(z['ids'])} tokens, max |engine - reference| logits {err:.2e}, hidden {steps.max():.2e}")
         self.assertLess(err, 1e-3, f"{name}: G3 logits {err}")
         np.testing.assert_array_equal(argmax, z["argmax"], err_msg=f"{name}: argmax")
 
@@ -105,6 +131,13 @@ class RealG3Tests(unittest.TestCase):
 
     def test_metal_code(self):
         self.check("code", gpu=True)
+
+    def test_prefill_chat(self):
+        self.check("chat", block=16)
+
+    def test_prefill_long(self):
+        """1100 tokens in blocks of 512: past the window, ring wrapped across blocks."""
+        self.check("long_fp64", block=512)
 
     def test_metal_long(self):
         """1100 tokens: past the sliding window and the relative extent, ring buffer wrapped. Gated

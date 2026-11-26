@@ -363,6 +363,12 @@ static void convert(Conv *c, int32_t id) {
     else if (c->mode == THINK || c->mode == TEXT) emit(c, (const char *)b, len);
 }
 
+typedef struct { ProgressFn fn; void *ctx; } Progress;
+static void on_block(void *ctx, size_t done, size_t total) {
+    Progress *p = ctx;
+    if (p->fn) p->fn(p->ctx, done, total, 0);
+}
+
 /* Prefill ids[held..total) (the cache already holds ids[0..held)), then generate into ids[total..)
  * up to `limit` tokens; the canonical text streams through text() and is returned in *reply. */
 static size_t generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t limit, TextFn text,
@@ -370,9 +376,9 @@ static size_t generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t
     *stats = (PfReplyStats){0};
     clear_pending(k);
     double t0 = clock_s();
-    for (size_t i = held; i < total; i++) {
-        if (ink2_gpu_token(k->gpu, ids[i], k->logits, NULL)) { stats->length = true; return 0; }
-        if (progress && ((i - held) % 16 == 0 || i + 1 == total)) progress(ctx, i + 1 - held, total - held, 0);
+    if (total > held) {                                 /* the prompt in blocks (prefill) */
+        Progress pr = {progress, ctx};
+        if (ink2_gpu_forward(k->gpu, ids + held, total - held, k->logits, NULL, on_block, &pr)) { stats->length = true; return 0; }
         if (qw4_stopped) { stats->cancelled = true; return 0; }
     }
     double t1 = clock_s();

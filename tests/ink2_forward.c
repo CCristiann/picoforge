@@ -1,6 +1,8 @@
 /* Test driver for the Inkling 2 forward: decodes a token sequence one token at a time, on the CPU
  * or, given a metallib, on Metal.
- *   ink2_forward MODEL.gguf IDS.txt OUT.bin KEEP [ink2.metallib]
+ *   ink2_forward MODEL.gguf IDS.txt OUT.bin KEEP [ink2.metallib [block]]
+ * block: the whole sequence through ink2_gpu_forward (prefill blocks); only the last position's
+ * argmax and logits are written (KEEP 1, the other argmax entries -1).
  * IDS.txt: whitespace-separated token ids. OUT.bin (float32 / int32, little-endian):
  *   int32 T, V, STEPS, H, KEEP; int32 argmax[T]; float logits[KEEP][V] (last KEEP positions);
  *   float trace[STEPS][H] (hidden after every layer application, last position). */
@@ -9,7 +11,7 @@
 #include <stdlib.h>
 
 int main(int argc, char **argv) {
-    if (argc != 5 && argc != 6) { fprintf(stderr, "usage: %s MODEL.gguf IDS.txt OUT.bin KEEP [ink2.metallib]\n", argv[0]); return 2; }
+    if (argc < 5 || argc > 7) { fprintf(stderr, "usage: %s MODEL.gguf IDS.txt OUT.bin KEEP [ink2.metallib]\n", argv[0]); return 2; }
     FILE *f = fopen(argv[2], "r");
     if (!f) return 2;
     int32_t ids[65536];
@@ -24,10 +26,19 @@ int main(int argc, char **argv) {
     Ink2State s;
     if (ink2_state_init(&s, &m, (uint32_t)t_count)) { fprintf(stderr, "state allocation failed\n"); return 1; }
     Ink2Gpu *gpu = NULL;
-    if (argc == 6 && ink2_gpu_open(&gpu, &m, argv[5], (uint32_t)t_count, err, sizeof err)) { fprintf(stderr, "%s\n", err); return 1; }
+    if (argc >= 6 && ink2_gpu_open(&gpu, &m, argv[5], (uint32_t)t_count, err, sizeof err)) { fprintf(stderr, "%s\n", err); return 1; }
     uint32_t V = m.c.vocab_unpadded, H = m.c.hidden, steps = (uint32_t)m.n_steps;
     float *logits = malloc((size_t)keep * V * sizeof *logits), *trace = malloc((size_t)steps * H * sizeof *trace);
     int32_t *argmax = malloc((size_t)t_count * sizeof *argmax);
+    if (argc == 7) {                                   /* block mode */
+        keep = 1;
+        for (int t = 0; t < t_count; t++) argmax[t] = -1;
+        if (ink2_gpu_forward(gpu, ids, (size_t)t_count, logits, trace, NULL, NULL)) { fprintf(stderr, "forward failed\n"); return 1; }
+        uint32_t best = 0;
+        for (uint32_t v = 1; v < V; v++) if (logits[v] > logits[best]) best = v;
+        argmax[t_count - 1] = (int32_t)best;
+        t_count = -t_count;                            /* skip the token loop below */
+    }
     for (int t = 0; t < t_count; t++) {
         int slot = t - (t_count - keep);
         float *row = slot >= 0 ? logits + (size_t)slot * V : logits;
@@ -38,6 +49,7 @@ int main(int argc, char **argv) {
         for (uint32_t v = 1; v < V; v++) if (row[v] > row[best]) best = v;
         argmax[t] = (int32_t)best;
     }
+    if (t_count < 0) t_count = -t_count;
     FILE *o = fopen(argv[3], "wb");
     int32_t head[5] = {t_count, (int32_t)V, (int32_t)steps, (int32_t)H, keep};
     fwrite(head, sizeof head, 1, o);

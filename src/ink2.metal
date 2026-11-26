@@ -609,3 +609,190 @@ kernel void ink2_expert_combine(device const float *y [[buffer(0)]], device cons
     for (uint s = 0; s < a.k; s++) total += weights[t * a.k + s] * y[ulong(where_[t * a.k + s]) * a.n + c];
     out[ulong(t) * a.n + c] = total;
 }
+
+/* ------------------------------------------------------------------ T-generic ops (decode is T = 1) */
+
+/* y = rms(x) (* w) for T rows with their own strides (the message gate writes two halves of a row) */
+struct RmsTArgs { uint n, wtype, rows, x_stride, y_stride; float eps; };
+kernel void ink2_rms_t(device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]], device float *y [[buffer(2)]],
+                       constant RmsTArgs &a [[buffer(3)]], uint row [[threadgroup_position_in_grid]],
+                       uint tid [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32];
+    if (row >= a.rows) return;
+    device const float *xr = x + ulong(row) * a.x_stride;
+    device float *yr = y + ulong(row) * a.y_stride;
+    float ss = 0;
+    for (uint i = tid; i < a.n; i += nt) ss += xr[i] * xr[i];
+    float inv = 1.0f / sqrt(tg_sum(ss, tmp, tid, nt) / float(a.n) + a.eps);
+    for (uint i = tid; i < a.n; i += nt) {
+        float v = xr[i] * inv;
+        yr[i] = a.wtype == 0 ? v : v * (a.wtype == 30 ? bf16(((device const ushort *)w)[i]) : ((device const float *)w)[i]);
+    }
+}
+
+/* Per head: scale (BF16 [heads, d]), clip to `threshold`, then the log scaling of the full layers
+ * at the row's position: tau = 1 + alpha * log(max((pos + 1) / floor, 1)). rows = T * heads. */
+struct ClipTArgs { uint d, heads, has_scale, log_scale, pos0, log_floor; float threshold, log_alpha; };
+kernel void ink2_head_clip_t(device float *x [[buffer(0)]], device const ushort *scale [[buffer(1)]],
+                             constant ClipTArgs &a [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                             uint tid [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32];
+    device float *xr = x + ulong(row) * a.d;
+    uint h = row % a.heads, pos = a.pos0 + row / a.heads;
+    float ss = 0;
+    for (uint i = tid; i < a.d; i += nt) {
+        float v = a.has_scale ? xr[i] * bf16(scale[ulong(h) * a.d + i]) : xr[i];
+        ss += v * v;
+    }
+    float s = a.threshold / (sqrt(tg_sum(ss, tmp, tid, nt)) + 1e-6f);
+    float r = float(pos + 1) / float(a.log_floor);
+    float tau = a.log_scale ? 1.0f + a.log_alpha * log(r > 1.0f ? r : 1.0f) : 1.0f;
+    for (uint i = tid; i < a.d; i += nt) {
+        float v = a.has_scale ? xr[i] * bf16(scale[ulong(h) * a.d + i]) : xr[i];
+        if (s < 1.0f) v *= s;
+        xr[i] = v * tau;
+    }
+}
+
+/* Keys / values just written into the cache, per (token, kv head): L2 clip (keys, mode 0) or
+ * RMS (values, mode 1). Rows sit at ring positions (pos0 + t) % cap. */
+struct KvPostArgs { uint kv_heads, head_dim, pos0, cap, mode; float threshold, eps; };
+kernel void ink2_kv_post(device float *cache [[buffer(0)]], constant KvPostArgs &a [[buffer(1)]],
+                         uint2 g [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]],
+                         uint2 nt2 [[threads_per_threadgroup]]) {
+    uint tid = tid2.x, nt = nt2.x;
+    threadgroup float tmp[32];
+    uint h = g.x, t = g.y;
+    device float *xr = cache + ulong((a.pos0 + t) % a.cap) * a.kv_heads * a.head_dim + ulong(h) * a.head_dim;
+    float ss = 0;
+    for (uint i = tid; i < a.head_dim; i += nt) ss += xr[i] * xr[i];
+    float total = tg_sum(ss, tmp, tid, nt);
+    if (a.mode == 0) {
+        float s = a.threshold / (sqrt(total) + 1e-6f);
+        if (s < 1.0f) for (uint i = tid; i < a.head_dim; i += nt) xr[i] *= s;
+    } else {
+        float inv = 1.0f / sqrt(total / float(a.head_dim) + a.eps);
+        for (uint i = tid; i < a.head_dim; i += nt) xr[i] *= inv;
+    }
+}
+
+/* Attention over depth for T tokens: state s of token t at act + off[s] + t * n (every state is a
+ * [T, n] region of the activation buffer); out[q] of token t at out + q * q_stride + t * n.
+ * Grid: (queries, T). */
+struct DepthTArgs { uint n, ns, q_stride; uint off[INK2_MAX_STATES]; };
+kernel void ink2_depth_t(device const float *queries [[buffer(0)]], device const float *act [[buffer(1)]],
+                         device float *out [[buffer(2)]], constant DepthTArgs &a [[buffer(3)]],
+                         uint2 g [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]],
+                         uint2 nt2 [[threads_per_threadgroup]]) {
+    uint tid = tid2.x, nt = nt2.x;
+    threadgroup float tmp[32], inv[INK2_MAX_STATES], p[INK2_MAX_STATES];
+    uint q = g.x, t = g.y;
+    device const float *qv = queries + ulong(q) * a.n;
+    for (uint s = 0; s < a.ns; s++) {
+        device const float *st = act + a.off[s] + ulong(t) * a.n;
+        float ss = 0;
+        for (uint i = tid; i < a.n; i += nt) ss += st[i] * st[i];
+        float r = 1.0f / sqrt(tg_sum(ss, tmp, tid, nt) / float(a.n) + 1e-6f);
+        float dot = 0;
+        for (uint i = tid; i < a.n; i += nt) dot += qv[i] * (st[i] * r);
+        dot = tg_sum(dot, tmp, tid, nt);
+        if (tid == 0) { inv[s] = r; p[s] = dot / sqrt(float(a.n)); }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = -INFINITY, sum = 0;
+    for (uint s = 0; s < a.ns; s++) mx = max(mx, p[s]);
+    for (uint s = 0; s < a.ns; s++) sum += exp(p[s] - mx);
+    device float *o = out + ulong(q) * a.q_stride + ulong(t) * a.n;
+    for (uint i = tid; i < a.n; i += nt) {
+        float acc = 0;
+        for (uint s = 0; s < a.ns; s++) acc += exp(p[s] - mx) / sum * (act[a.off[s] + ulong(t) * a.n + i] * inv[s]);
+        o[i] = acc;
+    }
+}
+
+/* Short convolutions over T tokens, one thread per channel walking the tokens in order with its
+ * history (the previous taps-1 inputs; at most 8 taps). Static (w BF16 [C, taps], last tap = current
+ * token) or dynamic (stat BF16 [taps, C], tap 0 = current, plus dyn [T, kv_heads, taps]). The
+ * output row of token t is out + t * out_stride, or the cache ring row (pos0 + t) % cap. */
+struct ConvTArgs { uint C, taps, head_dim, t, x_stride, out_stride, ring, pos0, cap, dynamic, dyn_stride; };
+kernel void ink2_conv_t(device const ushort *w [[buffer(0)]], device const float *dyn [[buffer(1)]],
+                        device float *hist [[buffer(2)]], device const float *x [[buffer(3)]],
+                        device float *out [[buffer(4)]], constant ConvTArgs &a [[buffer(5)]],
+                        uint ch [[thread_position_in_grid]]) {
+    if (ch >= a.C) return;
+    float past[8];                                   /* past[j]: input j+1 tokens back */
+    for (uint j = 0; j + 1 < a.taps; j++) past[j] = hist[ulong(a.taps - 2 - j) * a.C + ch];
+    float sc = a.dynamic ? 1.0f / sqrt(float(2 * a.taps + 1)) : 1.0f / sqrt(float(a.taps + 1));
+    for (uint t = 0; t < a.t; t++) {
+        float xv = x[ulong(t) * a.x_stride + ch], acc;
+        if (a.dynamic) {
+            device const float *d = dyn + ulong(t) * a.dyn_stride + ulong(ch / a.head_dim) * a.taps;
+            acc = (bf16(w[ch]) + d[0]) * xv;
+            for (uint lag = 1; lag < a.taps; lag++) acc += (bf16(w[ulong(lag) * a.C + ch]) + d[lag]) * past[lag - 1];
+        } else {
+            acc = bf16(w[ulong(ch) * a.taps + a.taps - 1]) * xv;
+            for (uint j = 0; j + 1 < a.taps; j++) acc += bf16(w[ulong(ch) * a.taps + j]) * past[a.taps - 2 - j];
+        }
+        ulong row = a.ring ? ulong((a.pos0 + t) % a.cap) : ulong(t);
+        out[row * a.out_stride + ch] = (acc + xv) * sc;
+        for (uint j = a.taps - 2; j > 0; j--) past[j] = past[j - 1];
+        past[0] = xv;
+    }
+    for (uint j = 0; j + 1 < a.taps; j++) hist[ulong(a.taps - 2 - j) * a.C + ch] = past[j];
+}
+
+/* Blocked attention: one threadgroup per (head, token), head_dim threads. Keys lo..pos of the token
+ * (pos = pos0 + t; the cache holds the whole block, a ring of capacity >= window + T in sliding
+ * layers), 64 at a time with an online softmax that starts from the sink (logit sink, value 0);
+ * the relative bias rel[t, h] . bank[:, dist] is formed on the fly. */
+#define ATT_CHUNK 64u
+struct AttnTArgs { uint heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim; };
+kernel void ink2_attend_t(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
+                          device const float *vc [[buffer(2)]], device const float *rel [[buffer(3)]],
+                          device const ushort *bank [[buffer(4)]], device const float *sink [[buffer(5)]],
+                          device float *out [[buffer(6)]], constant AttnTArgs &a [[buffer(7)]],
+                          uint2 g [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]],
+                          uint2 nt2 [[threads_per_threadgroup]]) {
+    uint tid = tid2.x, nt = nt2.x;
+    threadgroup float qs[256], rs[64], ps[ATT_CHUNK];
+    uint h = g.x, t = g.y, pos = a.pos0 + t, grp = h / (a.heads / a.kv_heads), kv = a.kv_heads * a.head_dim;
+    uint lo = a.full ? 0 : (pos + 1 > a.window ? pos + 1 - a.window : 0);
+    device const float *qh = q + (ulong(t) * a.heads + h) * a.head_dim;
+    for (uint i = tid; i < a.head_dim; i += nt) qs[i] = qh[i];
+    for (uint i = tid; i < a.rel_dim; i += nt) rs[i] = rel[(ulong(t) * a.heads + h) * a.rel_dim + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = 1.0f / sqrt(float(a.head_dim));
+    float m = sink[ulong(t) * a.heads + h], l = 1.0f, o = 0.0f;   /* the sink: exp(sink - m) = 1, value 0 */
+    for (uint c0 = lo; c0 <= pos; c0 += ATT_CHUNK) {
+        uint nk = min(ATT_CHUNK, pos + 1 - c0);
+        for (uint j = tid; j < nk; j += nt) {     /* head_dim threads may be fewer than the chunk's keys */
+            uint p = c0 + j, dist = pos - p;
+            device const float *kp = kc + ulong(p % a.cap) * kv + ulong(grp) * a.head_dim;
+            float dot = 0;
+            for (uint d = 0; d < a.head_dim; d++) dot += qs[d] * kp[d];
+            float bias = 0;
+            if (dist < a.extent) for (uint i = 0; i < a.rel_dim; i++) bias += rs[i] * bf16(bank[ulong(i) * a.extent + dist]);
+            ps[j] = dot * inv + bias;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float cm = m;
+        for (uint j = 0; j < nk; j++) cm = max(cm, ps[j]);
+        float scale = exp(m - cm), cl = l * scale;
+        float co = o * scale;
+        for (uint j = 0; j < nk; j++) {
+            float e = exp(ps[j] - cm);
+            cl += e;
+            if (tid < a.head_dim) co += e * vc[ulong((c0 + j) % a.cap) * kv + ulong(grp) * a.head_dim + tid];
+        }
+        m = cm; l = cl; o = co;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < a.head_dim) out[(ulong(t) * a.heads + h) * a.head_dim + tid] = o / l;
+}
+
+/* T embedding rows (BF16 table) widened to float */
+kernel void ink2_embed_t(device const ushort *table [[buffer(0)]], device const int *tokens [[buffer(1)]],
+                         device float *out [[buffer(2)]], constant VecArgs &a [[buffer(3)]],
+                         uint2 g [[thread_position_in_grid]]) {
+    if (g.x < a.n) out[ulong(g.y) * a.n + g.x] = bf16(table[ulong(tokens[g.y]) * a.n + g.x]);
+}
