@@ -37,8 +37,17 @@ L4a (2026-11-26): `pf -m inkling` answers (-p) and chats with the model's templa
 reasoning display; pf picks the engine from the GGUF's architecture. First real answers: 17 x 23 ->
 391, a two-turn chat that remembers the first turn, 17.5 tok/s decode before any optimization.
 
-**Next:** pf-server and pf-agent (an engine backend in pf_session, Inkling's tool-call format) and
-speed (L5).
+L4b (2026-11-26): pf-agent and pf-server run Inkling through `src/pf_ink.c`, which renders
+conversations into Inkling's template and turns its output back into the canonical text the
+command layer already parses. On the real weights the server's prompt equals Transformers'
+apply_chat_template token for token (tools, a call, its result), calls come back in the OpenAI
+format, a reply sent back reuses the whole exchange; pf-agent reads files and runs commands. A first
+version swapped our remembered reply into another conversation of the same length: the test caught
+it, the swap now also requires the same prompt before it. Not yet for Inkling: saved sessions,
+compaction, disk KV checkpoints. Prefill is one token at a time (~13 tok/s): an agent's first turn
+(~2.3K tokens of instructions and tools) takes about three minutes.
+
+**Next:** speed (L5): batched prefill first, then decode.
 
 ## pf-server on main, a coherence pass (2026-11-25)
 
