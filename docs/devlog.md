@@ -14,8 +14,13 @@ part meant for later looped models. The FP32 reference follows Transformers b626
 it within 1.9e-5 on a tiny fixture in the official schema; on the real weights it answers "Paris"
 and predicts 81% of a C file's next tokens. The C tokenizer equals `tokenizers` on the test corpus.
 
-**Next:** L2, the C CPU forward against these goldens; then Metal, the commands, and the comparison
-with Qwen3.8-Flash-Next.
+L2 (2026-11-26): the C CPU forward decodes token by token; each of the 48 layer applications has
+its own keys/values (a 1024-position ring in sliding layers) and short-conv states. On the fixture it
+matches the reference within 3.2e-5, application by application. The fixture's MXFP8 scales were
+unrealistic (activations of 1e5 in its last layers); they now give weights below 0.1.
+
+**Next:** `make test-ink2-model` (G3 on the real goldens, needs AC power); then Metal, the commands,
+and the comparison with Qwen3.8-Flash-Next.
 
 ## pf-server on main, a coherence pass (2026-11-25)
 
