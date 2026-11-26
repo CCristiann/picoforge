@@ -80,11 +80,11 @@ class TinyForwardTests(unittest.TestCase):
                      "real-weight G3: INK2_REAL=1 under the GPU lock (make test-ink2-model)")
 class RealG3Tests(unittest.TestCase):
     def check(self, name, gpu=False):
-        z = np.load(ORACLE / f"{name}.npz")
+        z = np.load(ORACLE / f"{name}.npz")       # long prompts: the float64 golden (tools/ink2/golden.py --fp64)
         argmax, logits, trace = run_driver(ROOT / "build/ink2_forward", REAL, z["ids"].tolist(), len(z["logits_last"]), gpu)
         err = float(np.abs(logits - z["logits_last"]).max())
         steps = np.abs(trace - z["hidden_last"]).max(axis=1)
-        print(f"{name} ({'Metal' if gpu else 'CPU'}): {len(z['ids'])} tokens, max |engine - FP32| logits {err:.2e}, hidden {steps.max():.2e}")
+        print(f"{name} ({'Metal' if gpu else 'CPU'}): {len(z['ids'])} tokens, max |engine - reference| logits {err:.2e}, hidden {steps.max():.2e}")
         self.assertLess(err, 1e-3, f"{name}: G3 logits {err}")
         np.testing.assert_array_equal(argmax, z["argmax"], err_msg=f"{name}: argmax")
 
@@ -107,8 +107,9 @@ class RealG3Tests(unittest.TestCase):
         self.check("code", gpu=True)
 
     def test_metal_long(self):
-        """1100 tokens: past the sliding window and the relative extent, ring buffer wrapped."""
-        self.check("long", gpu=True)
+        """1100 tokens: past the sliding window and the relative extent, ring buffer wrapped. Gated
+        against the float64 golden: the float32 reference drifts 0.163 on these logits."""
+        self.check("long_fp64", gpu=True)
 
 
 if __name__ == "__main__":

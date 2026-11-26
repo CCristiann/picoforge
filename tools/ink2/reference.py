@@ -31,9 +31,12 @@ A = "inkling2_loop."
 
 
 class Weights:
-    """Tensors of the GGUF as float32 torch tensors, in PyTorch's (outer-first) dimension order."""
+    """Tensors of the GGUF as torch tensors (float32, or float64 with dtype=torch.float64: the exact
+    weights computed in double precision, the judge when two float32 results disagree), in
+    PyTorch's (outer-first) dimension order."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, dtype=torch.float32):
+        self.dtype = dtype
         self.meta, self.table = read_header(path)
         self.f = open(path, "rb")
         self.map = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
@@ -59,6 +62,7 @@ class Weights:
             t = torch.from_numpy(np.frombuffer(self._raw(name, 0, 4 * n), np.float32).reshape(shape).copy())
         else:
             raise ValueError(f"{name}: type {gtype} is an expert tensor, use expert()")
+        t = t.to(self.dtype)
         if n * 4 <= 64 << 20:                       # keep small tensors; stream the large ones
             self.cache[name] = t
         return t
@@ -71,7 +75,7 @@ class Weights:
         for i, r in enumerate(ids):
             bits = np.frombuffer(self._raw(name, 2 * width * int(r), 2 * width), np.uint16).astype(np.uint32) << 16
             out[i] = bits.view(np.float32)
-        return torch.from_numpy(out)
+        return torch.from_numpy(out).to(self.dtype)
 
     def expert(self, name: str, e: int) -> torch.Tensor:
         """One expert of a [E, rows, cols] NVFP4 or MXFP8 tensor, as float32 [rows, cols]."""
@@ -87,7 +91,7 @@ class Weights:
             v = ff.mxfp8_blocks_decode(self._raw(name + ".weight", e * per, per), n)
         else:
             raise ValueError(f"{name}: unexpected expert type {gtype}")
-        return torch.from_numpy(np.ascontiguousarray(v, np.float32).reshape(rows, cols))
+        return torch.from_numpy(np.ascontiguousarray(v, np.float32).reshape(rows, cols)).to(self.dtype)
 
 
 class Config:
