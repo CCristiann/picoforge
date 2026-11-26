@@ -25,6 +25,8 @@ int32_t ink2_special_id(const Ink2Tokenizer *t, const char *text);
 /* The bytes a token stands for (special tokens: their text). NULL for an invalid id. */
 const unsigned char *ink2_token_bytes(const Ink2Tokenizer *t, int32_t id, size_t *len);
 uint32_t ink2_vocab_size(const Ink2Tokenizer *t);
+/* 1 for an added token (<|...|>: roles, content markers, unused slots), never printed as text. */
+int ink2_is_special(const Ink2Tokenizer *t, int32_t id);
 int32_t ink2_eos_id(const Ink2Tokenizer *t);
 
 #endif

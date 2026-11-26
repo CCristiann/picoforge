@@ -39,6 +39,9 @@ build/ink2/ink2.metallib: src/ink2.metal
 	xcrun -sdk macosx metal -std=metal4.0 -fno-fast-math -ffp-contract=off -c $< -o build/ink2/ink2.air
 	xcrun -sdk macosx metallib build/ink2/ink2.air -o $@
 
+# pf loads the Inkling kernels from build/ink2/ink2.metallib
+pf pf-bench: build/ink2/ink2.metallib
+
 INK2_GPU_SRC := src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
 
 build/test_ink2_gpu_ops: tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(INK2_FORWARD_HDR)

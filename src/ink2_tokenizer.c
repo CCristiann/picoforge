@@ -364,4 +364,9 @@ const unsigned char *ink2_token_bytes(const Ink2Tokenizer *t, int32_t id, size_t
 }
 
 uint32_t ink2_vocab_size(const Ink2Tokenizer *t) { return t->vocab; }
+
+int ink2_is_special(const Ink2Tokenizer *t, int32_t id) {
+    for (size_t i = 0; i < t->n_specials; i++) if (t->specials[i].id == id) return 1;
+    return 0;
+}
 int32_t ink2_eos_id(const Ink2Tokenizer *t) { return t->eos; }
