@@ -33,7 +33,19 @@ build/ink2_forward: $(INK2_FORWARD_SRC) $(INK2_FORWARD_HDR)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Werror -Isrc -o $@ $(INK2_FORWARD_SRC) $(LDFLAGS)
 
-test-ink2: build/ink2/tiny.gguf build/test_ink2_config build/test_loop_schedule build/ink2_tokenize build/ink2_forward_asan
+# Metal: a library of its own, so the qwen4 kernels (picoforge.metallib) stay untouched
+build/ink2/ink2.metallib: src/ink2.metal
+	@mkdir -p build/ink2
+	xcrun -sdk macosx metal -std=metal4.0 -fno-fast-math -ffp-contract=off -c $< -o build/ink2/ink2.air
+	xcrun -sdk macosx metallib build/ink2/ink2.air -o $@
+
+INK2_GPU_SRC := src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
+
+build/test_ink2_gpu_ops: tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(INK2_FORWARD_HDR)
+	@mkdir -p build
+	$(CC) $(INK2_CFLAGS) -fobjc-arc -o $@ tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(LDFLAGS) $(FRAMEWORKS)
+
+test-ink2: build/ink2/tiny.gguf build/test_ink2_config build/test_loop_schedule build/ink2_tokenize build/ink2_forward_asan build/ink2/ink2.metallib build/test_ink2_gpu_ops
 	@$(PYTHON) -I tests/test_ink2_safetensors.py
 	@$(PYTHON) -I tests/test_ink2_formats.py
 	@$(PYTHON) -I tests/test_ink2_convert.py
@@ -42,7 +54,9 @@ test-ink2: build/ink2/tiny.gguf build/test_ink2_config build/test_loop_schedule 
 	@$(PYTHON) -I tests/test_ink2_reference.py
 	@$(PYTHON) -I tests/test_ink2_tokenizer.py
 	@$(PYTHON) -I tests/test_ink2_forward.py
+	@$(QW4_LOCK) build/test_ink2_gpu_ops build/ink2/tiny.gguf build/ink2/ink2.metallib > /dev/null
 
-test-ink2-model: build/ink2_forward
+test-ink2-model: build/ink2_forward build/ink2/ink2.metallib build/test_ink2_gpu_ops
 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_forward.py RealG3Tests -v
+	$(QW4_LOCK) build/test_ink2_gpu_ops models/Inkling-2-Mini/Inkling-2-Mini.gguf build/ink2/ink2.metallib
 .PHONY: test-ink2 test-ink2-model
