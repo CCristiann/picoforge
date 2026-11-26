@@ -9,6 +9,10 @@ typedef struct Ink2Gpu Ink2Gpu;
 /* The model stays owned by the caller and must outlive the Ink2Gpu. 0 on success. */
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t errcap);
 void ink2_gpu_close(Ink2Gpu *g);
+/* A new conversation: position 0 and empty short-conv histories (keys/values need no clearing:
+ * attention only reads positions written since). */
+void ink2_gpu_reset(Ink2Gpu *g);
+uint32_t ink2_gpu_position(const Ink2Gpu *g);
 /* Decode one token at the next position: logits [vocab_unpadded]; trace as in ink2_cpu_token. */
 int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace);
 

@@ -37,6 +37,7 @@
 #include "pf_cache.h"
 #include "pf_http.h"
 #include "pf_session.h"
+#include "pf_ink.h"
 #include <errno.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -290,7 +291,56 @@ static bool checkpoint(Server *sv, size_t *held, size_t upto, size_t *prefilled,
     return true;
 }
 
+/* An Inkling 2 model (src/pf_ink.c): the conversation rendered in its template, the cache reused
+ * when the prompt extends what it holds (our last reply swapped back to the generated tokens),
+ * else rebuilt; the reply goes through the same splitter and reply builder as qwen4's. No disk
+ * checkpoints yet. */
+static void chat_ink(Server *sv, PfArena *a, const PfChatRequest *rq) {
+    PfSession *s = &sv->s;
+    bool thinking = rq->thinking == QW4_OMITTED ? sv->thinking : rq->thinking == QW4_TRUE;
+    size_t total = pf_ink_render(s->ink, &rq->messages, &rq->tools, thinking, sv->next, s->run.capacity);
+    if (total) total = pf_ink_substitute(s->ink, sv->next, total, s->run.capacity);
+    if (!total || total >= s->run.capacity) {
+        Buf body = {0};
+        pf_error_body(&body, rq->protocol, "invalid_request_error", "context_length_exceeded", "the prompt exceeds the context");
+        pf_http_respond(sv->fd, 400, "application/json", body.p, body.n);
+        logf_("400 the prompt exceeds the context\n");
+        buf_free(&body);
+        return;
+    }
+    size_t held = pf_ink_position(s->ink), same = 0;
+    while (same < held && same < total - 1 && sv->next[same] == s->ids[same]) same++;
+    if (same < held) held = 0;                     /* the cache cannot rewind: start over */
+    double start = qw4_now();
+    int32_t *swap = s->ids; s->ids = sv->next; sv->next = swap;
+    s->n = held;
+    uint32_t room = s->run.capacity-(uint32_t)total-1, max_new = rq->max_tokens ? rq->max_tokens : sv->max_tokens;
+    if (!max_new || max_new > room) max_new = room;
+    sv->out = (PfOut){.fd = sv->fd, .protocol = rq->protocol, .stream = rq->stream, .stream_usage = rq->stream_usage,
+                      .model = rq->model ? rq->model : sv->model_id};
+    pf_split_init(&sv->split, thinking, on_delta, sv);
+    pf_out_begin(&sv->out, total, held);
+    sv->gone_check = sv->prefill_start = sv->prefill_note = start; sv->total = total; sv->base = held;
+    if (total-held > 2048) logf_("prefill of %zu new tokens (%zu reused) ...\n", total-held, held);
+    PfReplyStats st;
+    size_t got = pf_ink_generate(s->ink, s->ids, held, total, max_new, on_text, on_progress, sv, &st);
+    s->n = total+got;
+    pf_split_finish(&sv->split);
+    pf_session_dump(s);
+    PfReply reply = {.finish = st.length ? "length" : "stop", .prompt = total, .cached = total-st.prefilled, .generated = got};
+    pf_reply_build(a, &sv->split, &rq->tools, &reply);
+    if (!sv->out.gone) pf_out_end(&sv->out, &reply);
+    Qwen4Json mine = pf_reply_message(a, &reply);
+    pf_ink_remember(s->ink, &mine, s->ids, s->ids+total, got, total);
+    logf_("%s %zu tokens (%zu reused), prefill %.1f t/s, %zu generated at %.1f t/s, %s, %.1f s\n",
+          rq->protocol == PF_ANTHROPIC ? "messages" : "chat", total, reply.cached,
+          st.prefill_s > 0 ? (double)st.prefilled/st.prefill_s : 0.0, got, st.decode_s > 0 && got > 1 ? (double)(got-1)/st.decode_s : 0.0,
+          sv->out.gone ? "client gone" : reply.finish, qw4_now()-start);
+    pf_split_free(&sv->split);
+}
+
 static void chat(Server *sv, PfArena *a, const PfChatRequest *rq) {
+    if (sv->s.ink) { chat_ink(sv, a, rq); return; }
     PfSession *s = &sv->s; char err[512]; size_t reuse = 0;
     bool thinking = rq->thinking == QW4_OMITTED ? sv->thinking : rq->thinking == QW4_TRUE;
     Render r = {.o = {.enable_thinking = thinking ? QW4_TRUE : QW4_FALSE, .reasoning_effort = rq->effort ? rq->effort : sv->effort},
@@ -362,6 +412,14 @@ static void chat(Server *sv, PfArena *a, const PfChatRequest *rq) {
 
 /* /v1/messages/count_tokens: the prompt as rendered, counted. */
 static void count_tokens(Server *sv, const PfChatRequest *rq) {
+    if (sv->s.ink) {
+        bool thinking = rq->thinking == QW4_OMITTED ? sv->thinking : rq->thinking == QW4_TRUE;
+        Buf b = {0};
+        buf_fmt(&b, "{\"input_tokens\":%zu}", pf_ink_render(sv->s.ink, &rq->messages, &rq->tools, thinking, sv->next, sv->s.run.capacity));
+        pf_http_respond(sv->fd, 200, "application/json", b.p, b.n);
+        buf_free(&b);
+        return;
+    }
     Render r = {.o = {.enable_thinking = (rq->thinking == QW4_OMITTED ? sv->thinking : rq->thinking == QW4_TRUE) ? QW4_TRUE : QW4_FALSE,
                       .reasoning_effort = rq->effort ? rq->effort : sv->effort}, .tools = &rq->tools};
     char err[512]; size_t len; bool full; Buf b = {0};
@@ -527,7 +585,8 @@ int main(int argc, char **argv) {
     pf_session_open(&sv.s, &o);
     sv.next = malloc((size_t)sv.s.run.capacity*sizeof *sv.next);
     if (!sv.next) die("pf-server: out of memory");
-    if (cache && !pf_cache_open(&sv.cache, cache_dir, (uint64_t)cache_mb << 20, cache_min)) logf_("kv cache: cannot use %s\n", sv.cache.dir);
+    if (cache && sv.s.ink) logf_("kv cache: not available for Inkling 2 models yet\n");
+    else if (cache && !pf_cache_open(&sv.cache, cache_dir, (uint64_t)cache_mb << 20, cache_min)) logf_("kv cache: cannot use %s\n", sv.cache.dir);
     if (sv.cache.on) logf_("kv cache: %s (budget %u MiB, prefixes of %u+ tokens)\n", sv.cache.dir, cache_mb, cache_min);
     logf_("serving %s on http://%s:%d/v1 (context %u, thinking %s, MTP %s)\n", sv.model_id, host, port,
           sv.s.run.capacity, sv.thinking ? "on" : "off", o.mtp ? "on" : "off");
@@ -542,7 +601,7 @@ int main(int argc, char **argv) {
         close(fd);
     }
     logf_("stopping\n");
-    pf_cache_save(&sv.cache, &sv.s, (size_t)qwen4_gpu_forward_info(sv.s.run.graph).next_pos);   /* the conversation survives a restart */
+    if (!sv.s.ink) pf_cache_save(&sv.cache, &sv.s, (size_t)qwen4_gpu_forward_info(sv.s.run.graph).next_pos);   /* the conversation survives a restart */
     close(listener);
     pf_session_close(&sv.s);
     free(sv.next); free(path); free(script); free((char *)sv.s.ids_path);

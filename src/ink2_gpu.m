@@ -398,6 +398,13 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
     return 0;
 }
 
+void ink2_gpu_reset(Ink2Gpu *g) {
+    g->pos = 0;
+    memset(g->conv.contents, 0, g->conv.length);
+}
+
+uint32_t ink2_gpu_position(const Ink2Gpu *g) { return g->pos; }
+
 void ink2_gpu_close(Ink2Gpu *g) {
     if (!g) return;
     if (g->store) gpu_weights_close(g->store);

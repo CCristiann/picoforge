@@ -33,8 +33,11 @@ typedef struct {
     bool mtp; float temperature; int power;
 } PfSessionOptions;
 
+struct PfInk;                             /* the Inkling 2 backend (src/pf_ink.c) */
+
 typedef struct {
-    QW4Run run;
+    QW4Run run;                           /* qwen4 engine; with an Inkling model only run.capacity is set */
+    struct PfInk *ink;                    /* non-NULL: the model is Inkling 2 and every turn goes there */
     int32_t *ids, *generated; size_t n;   /* the transcript is ids[0..n) */
     int32_t im_end, newline;              /* the end-of-turn token; "\n" */
     bool thinking;                        /* reasoning before each reply */

@@ -59,7 +59,8 @@ test-ink2: build/ink2/tiny.gguf build/test_ink2_config build/test_loop_schedule 
 	@$(PYTHON) -I tests/test_ink2_forward.py
 	@$(QW4_LOCK) build/test_ink2_gpu_ops build/ink2/tiny.gguf build/ink2/ink2.metallib > /dev/null
 
-test-ink2-model: build/ink2_forward build/ink2/ink2.metallib build/test_ink2_gpu_ops
+test-ink2-model: build/ink2_forward build/ink2/ink2.metallib build/test_ink2_gpu_ops pf-server
 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_forward.py RealG3Tests -v
 	$(QW4_LOCK) build/test_ink2_gpu_ops models/Inkling-2-Mini/Inkling-2-Mini.gguf build/ink2/ink2.metallib
+	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_server.py -v
 .PHONY: test-ink2 test-ink2-model
