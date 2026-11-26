@@ -19,8 +19,11 @@ its own keys/values (a 1024-position ring in sliding layers) and short-conv stat
 matches the reference within 3.2e-5, application by application. The fixture's MXFP8 scales were
 unrealistic (activations of 1e5 in its last layers); they now give weights below 0.1.
 
-**Next:** `make test-ink2-model` (G3 on the real goldens, needs AC power); then Metal, the commands,
-and the comparison with Qwen3.8-Flash-Next.
+G3 on the real weights (`make test-ink2-model`, 2026-11-26, run on battery with the human's OK:
+CPU only): logits within 9.3e-5 of the FP32 reference on the chat, code and plain goldens, same
+argmax at every position; ~0.3 s per token on the CPU.
+
+**Next:** L3, decode on Metal; then the commands and the comparison with Qwen3.8-Flash-Next.
 
 ## pf-server on main, a coherence pass (2026-11-25)
 
