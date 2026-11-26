@@ -23,7 +23,13 @@ G3 on the real weights (`make test-ink2-model`, 2026-11-26, run on battery with 
 CPU only): logits within 9.3e-5 of the FP32 reference on the chat, code and plain goldens, same
 argmax at every position; ~0.3 s per token on the CPU.
 
-**Next:** L3, decode on Metal; then the commands and the comparison with Qwen3.8-Flash-Next.
+L3 (2026-11-26): the whole decode on Metal (`src/ink2.metal`, its own `ink2.metallib`; `src/ink2_gpu.m`
+encodes a token as one command buffer, one kernel per operation). On the fixture it matches the C path
+within 2.7e-6 on logits and 4e-7 after every layer application. Not yet run on the real weights (the
+GPU check waits for AC power).
+
+**Next:** `make test-ink2-model` on AC (G3 of the Metal path, including the 1100-token golden); then
+the commands (L4) and speed (L5).
 
 ## pf-server on main, a coherence pass (2026-11-25)
 
