@@ -33,7 +33,12 @@ the FP32 reference is 1.0e-3 off FP64, the CPU path 5.3e-4, Metal 5.3e-6. Past t
 reference itself drifts, so long prompts are gated against an FP64 golden (`golden.py --fp64`), same
 1e-3: Metal 6.5e-4. The CPU path's sequential sums are the least accurate engine at long context.
 
-**Next:** the commands (L4: pf/pf-server/pf-agent pick the Inkling engine from the GGUF) and speed (L5).
+L4a (2026-11-26): `pf -m inkling` answers (-p) and chats with the model's template, effort and
+reasoning display; pf picks the engine from the GGUF's architecture. First real answers: 17 x 23 ->
+391, a two-turn chat that remembers the first turn, 17.5 tok/s decode before any optimization.
+
+**Next:** pf-server and pf-agent (an engine backend in pf_session, Inkling's tool-call format) and
+speed (L5).
 
 ## pf-server on main, a coherence pass (2026-11-25)
 
