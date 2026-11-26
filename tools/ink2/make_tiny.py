@@ -109,7 +109,7 @@ def tensors(rng) -> dict:
                 vals = rng.integers(0, 256, (E, rows, cols), dtype=np.uint8)
                 vals[(vals & 0x7F) == 0x7F] = 0x38                       # no NaN codes
                 t[m] = ("F8_E4M3", vals)
-                t[m + "_scale"] = ("U8", rng.integers(118, 128, (E, rows, cols // 32), dtype=np.uint8))
+                t[m + "_scale"] = ("U8", rng.integers(108, 116, (E, rows, cols // 32), dtype=np.uint8))   # 2^-19..2^-12: weights below ~0.1, like real MXFP8 experts
             else:
                 t[m] = ("U8", rng.integers(0, 256, (E, rows, cols // 2), dtype=np.uint8))
                 t[m + "_scale"] = ("F8_E4M3", rng.integers(0x20, 0x48, (E, rows, cols // 16), dtype=np.uint8))
