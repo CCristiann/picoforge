@@ -341,3 +341,65 @@ kernel void ink2_router(device float *logits [[buffer(0)]], device const float *
     }
     for (uint k = 0; k < a.k; k++) weights[k] = weights[k] / (total + 1e-20f) * a.scale;
 }
+
+/* ------------------------------------------------------------------ prefill: dense GEMM */
+
+/* Y[T, N] = X[T, K] . W[N, K]^T for a block of T tokens, on the Neural Accelerators (Metal 4
+ * matmul2d, the pattern of qwen4's prefill GEMMs): a tile of GM tokens x GN outputs, K in GK-wide
+ * steps. W is BF16 (or F32) widened to float in threadgroup memory and X is float, so every product
+ * is exact and accumulates in FP32: FP32 operands, not half. The tile goes back through
+ * threadgroup memory so partial tiles write only their valid elements. */
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define GM 32u
+#define GN 64u
+#define GK 32u
+#define G_THREADS 128u
+using Ink2Mm = mpp::tensor_ops::matmul2d<
+    mpp::tensor_ops::matmul2d_descriptor(GM, GN, GK, false, true, false,
+                                         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+    execution_simdgroups<4>>;
+
+struct GemmArgs { uint t, n, k, wtype, x_stride, y_stride; };   /* strides in floats */
+
+kernel void ink2_gemm(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                      device float *y [[buffer(2)]], constant GemmArgs &a [[buffer(3)]],
+                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float xs[GM * GK], ws[GN * GK], out[GM * GN];
+    uint n0 = tg.x * GN, t0 = tg.y * GM;
+    if (n0 >= a.n || t0 >= a.t) return;
+    uint nt = min(GN, a.n - n0), mt = min(GM, a.t - t0);
+    auto tx = tensor(xs, dextents<int32_t, 2>(GK, GM));
+    auto tw = tensor(ws, dextents<int32_t, 2>(GK, GN));
+    Ink2Mm mm;
+    auto acc = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    for (uint k0 = 0; k0 < a.k; k0 += GK) {
+        uint kc = min(GK, a.k - k0);
+        for (uint i = tid; i < GM * GK; i += G_THREADS) {
+            uint r = i / GK, c = i % GK;
+            xs[i] = r < mt && c < kc ? x[ulong(t0 + r) * a.x_stride + k0 + c] : 0.0f;
+        }
+        for (uint i = tid; i < GN * GK; i += G_THREADS) {
+            uint r = i / GK, c = i % GK;
+            float v = 0.0f;
+            if (r < nt && c < kc) {
+                ulong at = ulong(n0 + r) * a.k + k0 + c;
+                v = a.wtype == 30 ? bf16(((device const ushort *)w)[at]) : ((device const float *)w)[at];
+            }
+            ws[i] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(0, 0);
+        auto sw = tw.slice(0, 0);
+        mm.run(sx, sw, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    auto to = tensor(out, dextents<int32_t, 2>(GN, GM));
+    acc.store(to);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < GM * GN; i += G_THREADS) {
+        uint r = i / GN, c = i % GN;
+        if (r < mt && c < nt) y[ulong(t0 + r) * a.y_stride + n0 + c] = out[i];
+    }
+}

@@ -10,6 +10,7 @@
 
 typedef struct { uint32_t rows, cols, type; } MatArgs;
 typedef struct { uint32_t type, rows, cols, k; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertArgs;
+typedef struct { uint32_t t, n, k, wtype, x_stride, y_stride; } GemmArgs;
 
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
@@ -38,12 +39,12 @@ static void report(const char *what, const float *gpu, const float *cpu, size_t 
     failures += !ok;
 }
 
-static void run(id<MTLComputePipelineState> p, void (^bind)(id<MTLComputeCommandEncoder>), MTLSize grid) {
+static void run(id<MTLComputePipelineState> p, void (^bind)(id<MTLComputeCommandEncoder>), MTLSize grid, NSUInteger threads) {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:p];
     bind(enc);
-    [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -64,7 +65,8 @@ int main(int argc, char **argv) {
         id<MTLComputePipelineState> pm = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ink2_matvec"] error:&e];
         id<MTLComputePipelineState> pg = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ink2_expert_gate_up"] error:&e];
         id<MTLComputePipelineState> pd = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ink2_expert_down"] error:&e];
-        if (!pm || !pg || !pd) { fprintf(stderr, "pipelines: %s\n", e.localizedDescription.UTF8String); return 1; }
+        id<MTLComputePipelineState> pgemm = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ink2_gemm"] error:&e];
+        if (!pm || !pg || !pd || !pgemm) { fprintf(stderr, "pipelines: %s\n", e.localizedDescription.UTF8String); return 1; }
         store = gpu_weights_open((__bridge void *)dev, &m.g, 0);
         const Ink2Config *c = &m.c;
         uint32_t H = c->hidden, F = c->ffn, K = c->top_k;
@@ -78,6 +80,31 @@ int main(int argc, char **argv) {
             const Ink2Layer *y = &m.layer[i];
             struct { const char *suffix; const Ink2Mat *w; const float *in; } mats[] = {
                 {"attn_q.weight", &y->q, x}, {"attn_output.weight", &y->o, x}, {"ffn_gate_inp.weight", &y->router, x}};
+            /* prefill GEMM: T = 37 rows of x (partial tiles), the same matrices plus a K = rank one */
+            const uint32_t T = 37;
+            const Ink2Mat *rank_mat = c->loop_rank && i >= c->loop_start && i < c->loop_end ? &y->ctrl_forget[0] : NULL;
+            struct { const char *name; const Ink2Mat *w; } gm[4] = {{"attn_q.weight", &y->q}, {"attn_output.weight", &y->o},
+                {"attn_sink_proj.weight", &y->sink}, {"loop_q_ctrl_forget.weight", rank_mat}};
+            for (int k = 0; k < 4; k++) {
+                if (!gm[k].w) continue;
+                char name[96], what[96];
+                snprintf(name, sizeof name, "blk.%u.%s", i, gm[k].name);
+                NSUInteger off;
+                id<MTLBuffer> wb = weight(name, &off);
+                uint32_t N = gm[k].w->rows, Kd = gm[k].w->cols;
+                float *xt = malloc((size_t)T * Kd * sizeof *xt), *want = malloc((size_t)T * N * sizeof *want);
+                for (size_t q = 0; q < (size_t)T * Kd; q++) xt[q] = (float)(rand() % 20001) / 10000.0f - 1.0f;
+                for (uint32_t t = 0; t < T; t++) ink2_matvec(gm[k].w, xt + (size_t)t * Kd, want + (size_t)t * N);
+                id<MTLBuffer> xb = floats(xt, (size_t)T * Kd), yb = floats(NULL, (size_t)T * N);
+                GemmArgs ga = {T, N, Kd, gm[k].w->type, Kd, N};
+                run(pgemm, ^(id<MTLComputeCommandEncoder> enc) {
+                    [enc setBuffer:wb offset:off atIndex:0]; [enc setBuffer:xb offset:0 atIndex:1];
+                    [enc setBuffer:yb offset:0 atIndex:2]; [enc setBytes:&ga length:sizeof ga atIndex:3];
+                }, MTLSizeMake((N + 63) / 64, (T + 31) / 32, 1), 128);
+                snprintf(what, sizeof what, "gemm T=%u %s", T, name);
+                report(what, yb.contents, want, (size_t)T * N);
+                free(xt); free(want);
+            }
             for (int k = 0; k < 3; k++) {
                 char name[96], what[96];
                 snprintf(name, sizeof name, "blk.%u.%s", i, mats[k].suffix);
@@ -88,7 +115,7 @@ int main(int argc, char **argv) {
                 run(pm, ^(id<MTLComputeCommandEncoder> enc) {
                     [enc setBuffer:wb offset:off atIndex:0]; [enc setBuffer:xb offset:0 atIndex:1];
                     [enc setBuffer:yb offset:0 atIndex:2]; [enc setBytes:&a length:sizeof a atIndex:3];
-                }, MTLSizeMake(a.rows, 1, 1));
+                }, MTLSizeMake(a.rows, 1, 1), 32);
                 ink2_matvec(mats[k].w, mats[k].in, cpu);
                 snprintf(what, sizeof what, "matvec %s", name);
                 report(what, yb.contents, cpu, a.rows);
@@ -117,13 +144,13 @@ int main(int argc, char **argv) {
                 [enc setBuffer:gw offset:goff atIndex:0]; [enc setBuffer:(gf ? gf : gw) offset:(gf ? foff : 0) atIndex:1];
                 [enc setBuffer:idb offset:0 atIndex:2]; [enc setBuffer:xb offset:0 atIndex:3];
                 [enc setBuffer:actb offset:0 atIndex:4]; [enc setBytes:&ga length:sizeof ga atIndex:5];
-            }, MTLSizeMake(F, K, 1));
+            }, MTLSizeMake(F, K, 1), 32);
             run(pd, ^(id<MTLComputeCommandEncoder> enc) {
                 [enc setBuffer:dw offset:doff atIndex:0]; [enc setBuffer:(df ? df : dw) offset:(df ? fdoff : 0) atIndex:1];
                 [enc setBuffer:idb offset:0 atIndex:2]; [enc setBuffer:actb offset:0 atIndex:3];
                 [enc setBuffer:wtb offset:0 atIndex:4]; [enc setBuffer:outb offset:0 atIndex:5];
                 [enc setBytes:&da length:sizeof da atIndex:6];
-            }, MTLSizeMake(H, 1, 1));
+            }, MTLSizeMake(H, 1, 1), 32);
             float *gu = malloc(2 * F * sizeof *gu), *act = malloc((size_t)K * F * sizeof *act), *ey = malloc(H * sizeof *ey);
             memset(cpu, 0, H * sizeof *cpu);
             for (uint32_t k = 0; k < K; k++) {
