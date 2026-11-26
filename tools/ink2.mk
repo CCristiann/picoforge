@@ -21,17 +21,17 @@ build/ink2_tokenize: tests/ink2_tokenize.c src/ink2_tokenizer.c src/ink2_tokeniz
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -o $@ tests/ink2_tokenize.c src/ink2_tokenizer.c src/ink2_unicode.c src/qwen4_bpe.c src/gguf.c src/gguf_reader.c src/common.c $(LDFLAGS)
 
-INK2_FORWARD_SRC := tests/ink2_forward.c src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/gguf.c src/gguf_reader.c src/common.c
-INK2_FORWARD_HDR := src/ink2_model.h src/ink2_ops.h src/ink2_config.h src/loop_schedule.h src/gguf.h src/common.h
+INK2_FORWARD_SRC := tests/ink2_forward.c src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/ink2_gpu.m src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
+INK2_FORWARD_HDR := src/ink2_model.h src/ink2_ops.h src/ink2_config.h src/loop_schedule.h src/ink2_gpu.h src/gguf.h src/common.h
 
 build/ink2_forward_asan: $(INK2_FORWARD_SRC) $(INK2_FORWARD_HDR)
 	@mkdir -p build
-	$(CC) $(INK2_CFLAGS) -o $@ $(INK2_FORWARD_SRC) $(LDFLAGS)
+	$(CC) $(INK2_CFLAGS) -fobjc-arc -o $@ $(INK2_FORWARD_SRC) $(LDFLAGS) $(FRAMEWORKS)
 
 # the same driver without sanitizers, fast enough for real-weight goldens
 build/ink2_forward: $(INK2_FORWARD_SRC) $(INK2_FORWARD_HDR)
 	@mkdir -p build
-	$(CC) $(CFLAGS) -Werror -Isrc -o $@ $(INK2_FORWARD_SRC) $(LDFLAGS)
+	$(CC) $(CFLAGS) -Werror -fobjc-arc -Isrc -o $@ $(INK2_FORWARD_SRC) $(LDFLAGS) $(FRAMEWORKS)
 
 # Metal: a library of its own, so the qwen4 kernels (picoforge.metallib) stay untouched
 build/ink2/ink2.metallib: src/ink2.metal

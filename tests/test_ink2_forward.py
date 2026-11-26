@@ -21,11 +21,15 @@ REAL = ROOT / "models/Inkling-2-Mini/Inkling-2-Mini.gguf"
 ORACLE = ROOT / "build/ink2/oracle"
 
 
-def run_driver(binary, gguf, ids, keep):
+METALLIB = ROOT / "build/ink2/ink2.metallib"
+
+
+def run_driver(binary, gguf, ids, keep, gpu=False):
     with tempfile.TemporaryDirectory() as d:
         ids_path, out = Path(d) / "ids.txt", Path(d) / "out.bin"
         ids_path.write_text(" ".join(map(str, ids)))
-        r = subprocess.run([str(binary), str(gguf), str(ids_path), str(out), str(keep)], capture_output=True, text=True)
+        args = [str(binary), str(gguf), str(ids_path), str(out), str(keep)] + ([str(METALLIB)] if gpu else [])
+        r = subprocess.run(args, capture_output=True, text=True)
         if r.returncode:
             raise AssertionError(r.stderr[-2000:])
         b = out.read_bytes()
@@ -57,16 +61,30 @@ class TinyForwardTests(unittest.TestCase):
             e = np.abs(c_trace[k] - ref_trace[k]).max() / max(1.0, np.abs(ref_trace[k]).max())
             self.assertLess(e, 1e-5, f"layer application {k} ({trace[k][0]}, pass {trace[k][1]}): relative {e}")
 
+    @unittest.skipUnless(METALLIB.exists(), "ink2.metallib missing")
+    def test_metal_matches_cpu(self):
+        """The Metal decode against the C CPU path: measured 2.7e-6 on logits, 4e-7 per application."""
+        import torch
+        torch.manual_seed(0)
+        ids = torch.randint(0, 300, (40,)).tolist()
+        cpu = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids))
+        gpu = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids), gpu=True)
+        self.assertLess(np.abs(gpu[1] - cpu[1]).max(), 1e-4)
+        np.testing.assert_array_equal(gpu[0], cpu[0])
+        for k in range(len(cpu[2])):
+            e = np.abs(gpu[2][k] - cpu[2][k]).max() / max(1.0, np.abs(cpu[2][k]).max())
+            self.assertLess(e, 1e-5, f"layer application {k}: relative {e}")
+
 
 @unittest.skipUnless(os.environ.get("INK2_REAL") == "1" and REAL.exists() and ORACLE.exists(),
                      "real-weight G3: INK2_REAL=1 under the GPU lock (make test-ink2-model)")
 class RealG3Tests(unittest.TestCase):
-    def check(self, name):
+    def check(self, name, gpu=False):
         z = np.load(ORACLE / f"{name}.npz")
-        argmax, logits, trace = run_driver(ROOT / "build/ink2_forward", REAL, z["ids"].tolist(), len(z["logits_last"]))
+        argmax, logits, trace = run_driver(ROOT / "build/ink2_forward", REAL, z["ids"].tolist(), len(z["logits_last"]), gpu)
         err = float(np.abs(logits - z["logits_last"]).max())
         steps = np.abs(trace - z["hidden_last"]).max(axis=1)
-        print(f"{name}: {len(z['ids'])} tokens, max |C - FP32| logits {err:.2e}, hidden {steps.max():.2e}")
+        print(f"{name} ({'Metal' if gpu else 'CPU'}): {len(z['ids'])} tokens, max |engine - FP32| logits {err:.2e}, hidden {steps.max():.2e}")
         self.assertLess(err, 1e-3, f"{name}: G3 logits {err}")
         np.testing.assert_array_equal(argmax, z["argmax"], err_msg=f"{name}: argmax")
 
@@ -78,6 +96,19 @@ class RealG3Tests(unittest.TestCase):
 
     def test_code(self):
         self.check("code")
+
+    def test_metal_france(self):
+        self.check("france", gpu=True)
+
+    def test_metal_chat(self):
+        self.check("chat", gpu=True)
+
+    def test_metal_code(self):
+        self.check("code", gpu=True)
+
+    def test_metal_long(self):
+        """1100 tokens: past the sliding window and the relative extent, ring buffer wrapped."""
+        self.check("long", gpu=True)
 
 
 if __name__ == "__main__":

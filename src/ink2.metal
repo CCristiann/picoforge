@@ -117,3 +117,227 @@ kernel void ink2_expert_down(device const uchar *w [[buffer(0)]], device const f
     }
     if (lane == 0) out[r] = total;
 }
+
+/* ------------------------------------------------------------------ small vector ops */
+
+/* Sum over the threadgroup in a fixed order (simdgroup sums, then simdgroups in index order), the
+ * same value in every thread. tmp: 32 floats of threadgroup memory. */
+static inline float tg_sum(float v, threadgroup float *tmp, uint tid, uint nt) {
+    v = simd_sum(v);
+    if ((tid & 31) == 0) tmp[tid >> 5] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0;
+    for (uint i = 0; i < (nt + 31) / 32; i++) total += tmp[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+static inline float tg_max(float v, threadgroup float *tmp, uint tid, uint nt) {
+    v = simd_max(v);
+    if ((tid & 31) == 0) tmp[tid >> 5] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = -INFINITY;
+    for (uint i = 0; i < (nt + 31) / 32; i++) m = max(m, tmp[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return m;
+}
+
+/* y = rms(x) (* w): one threadgroup per row of n; wtype 0 = unweighted, 30 BF16, 1 F32.
+ * y may be x: every read happens before the reduction's barrier. */
+struct RmsArgs { uint n, wtype; float eps; };
+kernel void ink2_rms(device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]], device float *y [[buffer(2)]],
+                     constant RmsArgs &a [[buffer(3)]], uint row [[threadgroup_position_in_grid]],
+                     uint tid [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32];
+    device const float *xr = x + ulong(row) * a.n;
+    device float *yr = y + ulong(row) * a.n;
+    float ss = 0;
+    for (uint i = tid; i < a.n; i += nt) ss += xr[i] * xr[i];
+    float inv = 1.0f / sqrt(tg_sum(ss, tmp, tid, nt) / float(a.n) + a.eps);
+    for (uint i = tid; i < a.n; i += nt) {
+        float v = xr[i] * inv;
+        yr[i] = a.wtype == 0 ? v : v * (a.wtype == 30 ? bf16(((device const ushort *)w)[i]) : ((device const float *)w)[i]);
+    }
+}
+
+/* Per head of d values: x *= scale (BF16 [rows, d], when has_scale), then scale down to
+ * `threshold` when longer, then x *= tau. One threadgroup per head. */
+struct ClipArgs { uint d, has_scale; float threshold, tau; };
+kernel void ink2_head_clip(device float *x [[buffer(0)]], device const ushort *scale [[buffer(1)]],
+                           constant ClipArgs &a [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32];
+    device float *xr = x + ulong(row) * a.d;
+    float ss = 0;
+    for (uint i = tid; i < a.d; i += nt) {
+        float v = a.has_scale ? xr[i] * bf16(scale[ulong(row) * a.d + i]) : xr[i];
+        ss += v * v;
+    }
+    float s = a.threshold / (sqrt(tg_sum(ss, tmp, tid, nt)) + 1e-6f);
+    for (uint i = tid; i < a.d; i += nt) {
+        float v = a.has_scale ? xr[i] * bf16(scale[ulong(row) * a.d + i]) : xr[i];
+        if (s < 1.0f) v *= s;
+        xr[i] = v * a.tau;
+    }
+}
+
+struct VecArgs { uint n; float value; };
+kernel void ink2_copy(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]], constant VecArgs &a [[buffer(2)]],
+                      uint i [[thread_position_in_grid]]) { if (i < a.n) dst[i] = src[i]; }
+kernel void ink2_add(device const float *x [[buffer(0)]], device const float *y [[buffer(1)]], device float *out [[buffer(2)]],
+                     constant VecArgs &a [[buffer(3)]], uint i [[thread_position_in_grid]]) { if (i < a.n) out[i] = x[i] + y[i]; }
+kernel void ink2_mul_sigmoid(device float *x [[buffer(0)]], device const float *g [[buffer(1)]], constant VecArgs &a [[buffer(2)]],
+                             uint i [[thread_position_in_grid]]) { if (i < a.n) x[i] *= 1.0f / (1.0f + exp(-g[i])); }
+kernel void ink2_softcap(device float *x [[buffer(0)]], constant VecArgs &a [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    if (i < a.n) x[i] = tanh(x[i] / a.value) * a.value;
+}
+/* (1 - tanh f) h + tanh g m, in place on h (the loop's message gate) */
+kernel void ink2_gate_mix(device float *h [[buffer(0)]], device const float *m [[buffer(1)]], device const float *f [[buffer(2)]],
+                          device const float *g [[buffer(3)]], constant VecArgs &a [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i < a.n) h[i] = (1.0f - tanh(f[i])) * h[i] + tanh(g[i]) * m[i];
+}
+/* one embedding row (BF16 table) widened to float */
+struct EmbedArgs { uint n; int token; };
+kernel void ink2_embed(device const ushort *table [[buffer(0)]], device float *out [[buffer(1)]], constant EmbedArgs &a [[buffer(2)]],
+                       uint i [[thread_position_in_grid]]) { if (i < a.n) out[i] = bf16(table[ulong(a.token) * a.n + i]); }
+
+/* ------------------------------------------------------------------ attention over depth */
+
+/* out[q] = sum_s softmax_s(<query_q, rms(state_s)> / sqrt(n)) rms(state_s): the block attention
+ * residuals and the loop messages. states: ns rows of n (contiguous); one threadgroup per query. */
+#define INK2_MAX_STATES 64
+struct DepthArgs { uint n, ns; };
+kernel void ink2_depth(device const float *queries [[buffer(0)]], device const float *states [[buffer(1)]],
+                       device float *out [[buffer(2)]], constant DepthArgs &a [[buffer(3)]],
+                       uint q [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                       uint nt [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32], inv[INK2_MAX_STATES], p[INK2_MAX_STATES];
+    device const float *qv = queries + ulong(q) * a.n;
+    for (uint s = 0; s < a.ns; s++) {
+        device const float *st = states + ulong(s) * a.n;
+        float ss = 0;
+        for (uint i = tid; i < a.n; i += nt) ss += st[i] * st[i];
+        float r = 1.0f / sqrt(tg_sum(ss, tmp, tid, nt) / float(a.n) + 1e-6f);
+        float dot = 0;
+        for (uint i = tid; i < a.n; i += nt) dot += qv[i] * (st[i] * r);
+        dot = tg_sum(dot, tmp, tid, nt);
+        if (tid == 0) { inv[s] = r; p[s] = dot / sqrt(float(a.n)); }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = -INFINITY, sum = 0;
+    for (uint s = 0; s < a.ns; s++) mx = max(mx, p[s]);
+    for (uint s = 0; s < a.ns; s++) sum += exp(p[s] - mx);
+    for (uint i = tid; i < a.n; i += nt) {
+        float o = 0;
+        for (uint s = 0; s < a.ns; s++) o += exp(p[s] - mx) / sum * (states[ulong(s) * a.n + i] * inv[s]);
+        out[ulong(q) * a.n + i] = o;
+    }
+}
+
+/* ------------------------------------------------------------------ short convolutions */
+
+/* Depthwise causal conv with residual, w BF16 [C, taps] (last tap = current token); hist holds the
+ * previous taps-1 inputs, oldest first, and is shifted in place. One thread per channel. */
+struct ConvArgs { uint C, taps, head_dim; };
+kernel void ink2_short_conv(device const ushort *w [[buffer(0)]], device float *hist [[buffer(1)]],
+                            device const float *x [[buffer(2)]], device float *out [[buffer(3)]],
+                            constant ConvArgs &a [[buffer(4)]], uint ch [[thread_position_in_grid]]) {
+    if (ch >= a.C) return;
+    float acc = bf16(w[ulong(ch) * a.taps + a.taps - 1]) * x[ch];
+    for (uint j = 0; j + 1 < a.taps; j++) acc += bf16(w[ulong(ch) * a.taps + j]) * hist[ulong(j) * a.C + ch];
+    out[ch] = (acc + x[ch]) * (1.0f / sqrt(float(a.taps + 1)));
+    for (uint j = 0; j + 2 < a.taps; j++) hist[ulong(j) * a.C + ch] = hist[ulong(j + 1) * a.C + ch];
+    hist[ulong(a.taps - 2) * a.C + ch] = x[ch];
+}
+
+/* Dynamic conv of the full layers: taps = static BF16 [taps, C] (tap 0 = current token) plus
+ * per-token dyn [kv_heads, taps] shared by the channels of each kv head. */
+kernel void ink2_dynamic_conv(device const ushort *stat [[buffer(0)]], device const float *dyn [[buffer(1)]],
+                              device float *hist [[buffer(2)]], device const float *x [[buffer(3)]],
+                              device float *out [[buffer(4)]], constant ConvArgs &a [[buffer(5)]],
+                              uint ch [[thread_position_in_grid]]) {
+    if (ch >= a.C) return;
+    device const float *d = dyn + ulong(ch / a.head_dim) * a.taps;
+    float acc = 0;
+    for (uint lag = 0; lag < a.taps; lag++) {
+        float past = lag == 0 ? x[ch] : hist[ulong(a.taps - 1 - lag) * a.C + ch];
+        acc += (bf16(stat[ulong(lag) * a.C + ch]) + d[lag]) * past;
+    }
+    out[ch] = (acc + x[ch]) * (1.0f / sqrt(float(2 * a.taps + 1)));
+    for (uint j = 0; j + 2 < a.taps; j++) hist[ulong(j) * a.C + ch] = hist[ulong(j + 1) * a.C + ch];
+    hist[ulong(a.taps - 2) * a.C + ch] = x[ch];
+}
+
+/* ------------------------------------------------------------------ attention (decode) */
+
+/* profile[h, d] = sum_i rel[h, i] * bank[i, d] for distances d < reach (bank BF16 [d_rel, extent]) */
+struct RelArgs { uint heads, rel_dim, extent, reach; };
+kernel void ink2_rel_profile(device const float *rel [[buffer(0)]], device const ushort *bank [[buffer(1)]],
+                             device float *profile [[buffer(2)]], constant RelArgs &a [[buffer(3)]],
+                             uint2 g [[thread_position_in_grid]]) {
+    uint d = g.x, h = g.y;
+    if (d >= a.reach || h >= a.heads) return;
+    float acc = 0;
+    for (uint i = 0; i < a.rel_dim; i++) acc += rel[h * a.rel_dim + i] * bf16(bank[ulong(i) * a.extent + d]);
+    profile[ulong(h) * a.extent + d] = acc;
+}
+
+/* One head per threadgroup: scores over keys lo..t (keys at p % cap in the cache), plus the
+ * relative bias for distances < extent, plus a sink logit with no value; then the weighted sum of
+ * the values. scores: scratch [heads, n_ctx]. */
+struct AttnArgs { uint heads, kv_heads, head_dim, t, lo, cap, extent, n_ctx; };
+kernel void ink2_attend(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
+                        device const float *vc [[buffer(2)]], device const float *profile [[buffer(3)]],
+                        device const float *sink [[buffer(4)]], device float *scores [[buffer(5)]],
+                        device float *out [[buffer(6)]], constant AttnArgs &a [[buffer(7)]],
+                        uint h [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                        uint nt [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32];
+    uint g = h / (a.heads / a.kv_heads), kv = a.kv_heads * a.head_dim;
+    device const float *qh = q + ulong(h) * a.head_dim;
+    device float *sc = scores + ulong(h) * a.n_ctx;
+    float inv = 1.0f / sqrt(float(a.head_dim)), local_max = -INFINITY;
+    for (uint p = a.lo + tid; p <= a.t; p += nt) {
+        device const float *kp = kc + ulong(p % a.cap) * kv + ulong(g) * a.head_dim;
+        float dot = 0;
+        for (uint d = 0; d < a.head_dim; d++) dot += qh[d] * kp[d];
+        uint dist = a.t - p;
+        float s = dot * inv + (dist < a.extent ? profile[ulong(h) * a.extent + dist] : 0.0f);
+        sc[p] = s;
+        local_max = max(local_max, s);
+    }
+    float mx = max(tg_max(local_max, tmp, tid, nt), sink[h]);
+    float local_sum = 0;
+    for (uint p = a.lo + tid; p <= a.t; p += nt) local_sum += (sc[p] = exp(sc[p] - mx));
+    float sum = tg_sum(local_sum, tmp, tid, nt) + exp(sink[h] - mx);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint d = tid; d < a.head_dim; d += nt) {
+        float o = 0;
+        for (uint p = a.lo; p <= a.t; p++) o += sc[p] / sum * vc[ulong(p % a.cap) * kv + ulong(g) * a.head_dim + d];
+        out[ulong(h) * a.head_dim + d] = o;
+    }
+}
+
+/* ------------------------------------------------------------------ router */
+
+/* Sigmoid scores; top-k by score + bias (the lower index wins a tie), weights = chosen scores
+ * normalized and scaled. A single thread: 128 experts, 8 picks. */
+struct RouterArgs { uint experts, k; float scale; };
+kernel void ink2_router(device float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
+                        device int *ids [[buffer(2)]], device float *weights [[buffer(3)]],
+                        constant RouterArgs &a [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
+    for (uint e = 0; e < a.experts; e++) logits[e] = 1.0f / (1.0f + exp(-logits[e]));
+    float total = 0;
+    for (uint k = 0; k < a.k; k++) {
+        int best = -1;
+        for (uint e = 0; e < a.experts; e++) {
+            bool taken = false;
+            for (uint j = 0; j < k; j++) taken = taken || ids[j] == int(e);
+            if (!taken && (best < 0 || logits[e] + bias[e] > logits[best] + bias[best])) best = int(e);
+        }
+        ids[k] = best;
+        total += weights[k] = logits[best];
+    }
+    for (uint k = 0; k < a.k; k++) weights[k] = weights[k] / (total + 1e-20f) * a.scale;
+}

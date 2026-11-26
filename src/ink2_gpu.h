@@ -1,0 +1,15 @@
+/* Inkling 2 decode on Metal (L3: correctness first, one kernel per operation, one command buffer
+ * per token). Same contract as ink2_cpu_token, against which it is tested. */
+#ifndef PICOFORGE_INK2_GPU_H
+#define PICOFORGE_INK2_GPU_H
+#include "ink2_model.h"
+
+typedef struct Ink2Gpu Ink2Gpu;
+
+/* The model stays owned by the caller and must outlive the Ink2Gpu. 0 on success. */
+int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t errcap);
+void ink2_gpu_close(Ink2Gpu *g);
+/* Decode one token at the next position: logits [vocab_unpadded]; trace as in ink2_cpu_token. */
+int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace);
+
+#endif
