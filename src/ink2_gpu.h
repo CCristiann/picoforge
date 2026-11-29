@@ -13,7 +13,7 @@ void ink2_gpu_close(Ink2Gpu *g);
  * attention only reads positions written since). */
 void ink2_gpu_reset(Ink2Gpu *g);
 uint32_t ink2_gpu_position(const Ink2Gpu *g);
-/* `count` tokens from the next position, in blocks of up to PICOFORGE_INK2_CHUNK (default 512):
+/* `count` tokens from the next position, in blocks of up to PICOFORGE_INK2_CHUNK (default 2048):
  * GEMMs and grouped experts on the Neural Accelerators for a block, the decode kernels for one
  * token. logits and trace (when not NULL) are those of the last token. progress after each block. */
 int ink2_gpu_forward(Ink2Gpu *g, const int32_t *tokens, size_t count, float *logits, float *trace,

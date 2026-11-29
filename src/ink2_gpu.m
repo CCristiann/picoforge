@@ -404,8 +404,11 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
         const Ink2Config *c = &m->c;
         g->m = m;
         g->n_ctx = n_ctx;
-        const char *chunk = getenv("PICOFORGE_INK2_CHUNK");      /* prefill block size (default 512) */
-        g->t_max = chunk ? (uint32_t)strtoul(chunk, NULL, 10) : 512;
+        /* prefill block size: 3668-token prompt, AC (2026-11-29): 256 -> 202 tok/s, 512 -> 246,
+         * 1024 -> 285, 2048 -> 306 (more rows per expert tile); ~1 GB of activations and ~1 GB of
+         * sliding rings at 2048 */
+        const char *chunk = getenv("PICOFORGE_INK2_CHUNK");
+        g->t_max = chunk ? (uint32_t)strtoul(chunk, NULL, 10) : 2048;
         if (g->t_max < 1) g->t_max = 1;
         if (g->t_max > n_ctx) g->t_max = n_ctx;
         g->max_blocks = c->layers / c->block + 2;
