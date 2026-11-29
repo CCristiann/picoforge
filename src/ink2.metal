@@ -1339,3 +1339,36 @@ kernel void ink2_expert_down16(device const uchar *w [[buffer(0)]], device const
     }
     if (lane == 0) out[r] = total;
 }
+
+/* ink2_matvec8 with 4 rows per simdgroup (16 per threadgroup): x is loaded once per step and used
+ * for the four rows, so the x traffic (32 bytes per 8 columns) is shared by 64 bytes of weights. */
+static inline float dot8(uint4 p, float4 x0, float4 x1) {
+    return as_type<float>(p.x << 16) * x0.x + as_type<float>(p.x & 0xFFFF0000u) * x0.y
+         + as_type<float>(p.y << 16) * x0.z + as_type<float>(p.y & 0xFFFF0000u) * x0.w
+         + as_type<float>(p.z << 16) * x1.x + as_type<float>(p.z & 0xFFFF0000u) * x1.y
+         + as_type<float>(p.w << 16) * x1.z + as_type<float>(p.w & 0xFFFF0000u) * x1.w;
+}
+kernel void ink2_matvec8x4(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]], constant MatArgs &a [[buffer(3)]],
+                           uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint lane = tid % 32, row0 = (tg * 4 + tid / 32) * 4;
+    if (row0 >= a.rows) return;
+    float acc[4] = {0, 0, 0, 0};
+    uint body = a.type == 30 && (a.cols % 8) == 0 ? a.cols / 256 * 256 : 0;
+    device const ushort *wr = (device const ushort *)w;
+    for (uint c = lane * 8; c < body; c += 256) {
+        float4 x0 = *(device const float4 *)(x + c), x1 = *(device const float4 *)(x + c + 4);
+        for (uint j = 0; j < 4; j++)
+            if (row0 + j < a.rows) acc[j] += dot8(*(device const uint4 *)(wr + ulong(row0 + j) * a.cols + c), x0, x1);
+    }
+    for (uint c = body + lane; c < a.cols; c += 32)
+        for (uint j = 0; j < 4; j++)
+            if (row0 + j < a.rows) {
+                ulong at = ulong(row0 + j) * a.cols + c;
+                acc[j] += (a.type == 30 ? bf16(wr[at]) : ((device const float *)w)[at]) * x[c];
+            }
+    for (uint j = 0; j < 4; j++) {
+        float s = simd_sum(acc[j]);
+        if (lane == 0 && row0 + j < a.rows) y[row0 + j] = s;
+    }
+}

@@ -125,6 +125,8 @@ static void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
         struct { uint32_t rows, cols, type; } a = {shape->rows, shape->cols, shape->type};
         if (getenv("PICOFORGE_INK2_MATVEC1"))     /* one row per threadgroup, scalar loads (A/B) */
             go(e, "ink2_matvec", MTLSizeMake(shape->rows, 1, 1), 32, 3, (Buf[]){w, x, y}, &a, sizeof a);
+        else if (getenv("PICOFORGE_INK2_MATVEC_X4"))    /* 4 rows per simdgroup: measured slower (to be removed) */
+            go(e, "ink2_matvec8x4", MTLSizeMake((shape->rows + 15) / 16, 1, 1), 128, 3, (Buf[]){w, x, y}, &a, sizeof a);
         else
             go(e, "ink2_matvec8", MTLSizeMake((shape->rows + 3) / 4, 1, 1), 128, 3, (Buf[]){w, x, y}, &a, sizeof a);
     } else {
@@ -482,7 +484,7 @@ static const char *const KERNELS[] = {
     "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_gate_up_batch", "ink2_expert_down_batch",
     "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
     "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
-    "ink2_attend_merge", "ink2_matvec8", "ink2_matvec8_norm", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16"};
+    "ink2_attend_merge", "ink2_matvec8", "ink2_matvec8_norm", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16", "ink2_matvec8x4"};
 
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t cap) {
     @autoreleasepool {
