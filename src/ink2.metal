@@ -1390,6 +1390,10 @@ kernel void ink2_expert_gate_up_pair(device const uchar *w [[buffer(0)]], device
     }
 }
 
+/* The k experts of an output row laid end to end, so the 32 lanes share k * units sub-blocks evenly
+ * (NVFP4, 8 experts of 72 sub-blocks: 18 turns per lane, against 8 x 3 one expert at a time) with one
+ * simd_sum. Short-prompt decode 35.2 -> 35.9 tok/s (GPU -0.54 ms, 7 pairs of 7, 2026-11-30). The sum
+ * order differs from ink2_expert_down16, which PICOFORGE_INK2_EXPERT_ROW=1 selects. */
 kernel void ink2_expert_down4(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
                               device const int *ids [[buffer(2)]], device const float *act [[buffer(3)]],
                               device const float *weights [[buffer(4)]], device float *out [[buffer(5)]],
@@ -1398,12 +1402,24 @@ kernel void ink2_expert_down4(device const uchar *w [[buffer(0)]], device const 
     uint lane = tid % 32, r = tg * 4 + tid / 32;
     if (r >= a.rows) return;
     ulong rb = row_bytes(a.type, a.cols);
+    bool nv = a.type == INK2_NVFP4;
+    uint units = nv ? a.cols / 16 : a.cols / 8;      /* per expert: NVFP4 sub-blocks or MXFP8 groups */
     float total = 0;
-    for (uint k = 0; k < a.k; k++) {
-        uint e = uint(ids[k]);
-        float y = expert_row16(w + ulong(e) * a.expert_bytes + ulong(r) * rb, act + ulong(k) * a.cols, a.type, a.cols, lane);
-        if (a.type == INK2_NVFP4) y *= factor[e];
-        total += weights[k] * y;
+    for (uint n = lane; n < a.k * units; n += 32) {
+        uint k = n / units, j = n % units, e = uint(ids[k]);
+        device const uchar *row = w + ulong(e) * a.expert_bytes + ulong(r) * rb;
+        device const float *xs = act + ulong(k) * a.cols + ulong(j) * (nv ? 16 : 8);
+        if (nv) {
+            float4 x0 = *(device const float4 *)(xs), x1 = *(device const float4 *)(xs + 4);
+            float4 x2 = *(device const float4 *)(xs + 8), x3 = *(device const float4 *)(xs + 12);
+            total += nvfp4_sub(row, j, x0, x1, x2, x3) * (weights[k] * factor[e]);
+        } else {
+            device const uchar *blk = row + ulong(j / 4) * 33, *v = blk + 1 + 8 * (j % 4);
+            float part = 0;
+            for (uint i = 0; i < 8; i++) part += e4m3(v[i]) * xs[i];
+            total += part * exp2(float(blk[0]) - 127.0f) * weights[k];
+        }
     }
+    total = simd_sum(total);
     if (lane == 0) out[r] = total;
 }
