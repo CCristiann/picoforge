@@ -47,7 +47,17 @@ it, the swap now also requires the same prompt before it. Not yet for Inkling: s
 compaction, disk KV checkpoints. Prefill is one token at a time (~13 tok/s): an agent's first turn
 (~2.3K tokens of instructions and tools) takes about three minutes.
 
-**Next:** speed (L5): batched prefill first, then decode.
+L5 prefill (2026-11-26..29): one T-generic Metal path, the decode being T = 1. A block of up to 2048
+tokens goes through Neural Accelerator GEMMs (FP32 operands; the dense ones equal the CPU path bit
+for bit), grouped experts, a two-pass accelerator attention, and blocked convs and depth attention.
+Protocol bench (`bench/ink2/l5_20261129`): 353.3 tok/s on a 3668-token prompt, from ~16 one token at a
+time. Two bugs on the way, both caught by the tests: keys left unscored when head_dim < 64 (the
+fixture's 16-wide heads) and a threadgroup buffer sized by the output tile only (the real-weight G3
+saw logits 39 off, and the 'speedup' it gave was garbage computed fast). 64-row expert tiles measured
+slower than 32 and stay opt-in.
+
+**Next:** decode speed (10.5 tok/s after a 3.7K prompt, 17 on a short one), then the comparison with
+Qwen3.8-Flash-Next.
 
 ## pf-server on main, a coherence pass (2026-11-25)
 
