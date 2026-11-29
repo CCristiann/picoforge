@@ -205,11 +205,20 @@ static void attention(Enc *e, uint32_t i, uint32_t slot) {
     lin(e, W(g, "blk.%u.attn_rel.weight", i), &y->rel, hidden, A(g, r->rel));
     head_clip(e, A(g, r->rel), W(g, "blk.%u.attn_rel_clip.weight", i), heads, c->rel_dim, c->rel_clip, full);
     lin(e, W(g, "blk.%u.attn_sink_proj.weight", i), &y->sink, hidden, A(g, r->sink));
-    struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim; } aa = {
-        heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, full ? c->rel_extent : c->window, c->rel_dim};
-    bind(e, "ink2_attend_t", 7, (Buf[]){A(g, r->q), kc, vc, A(g, r->rel), W(g, "blk.%u.attn_rel_bias.weight", i), A(g, r->sink), A(g, r->att)},
-         &aa, sizeof aa);
-    [e->enc dispatchThreadgroups:MTLSizeMake(heads, e->t, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+    Buf ab[7] = {A(g, r->q), kc, vc, A(g, r->rel), W(g, "blk.%u.attn_rel_bias.weight", i), A(g, r->sink), A(g, r->att)};
+    uint32_t extent = full ? c->rel_extent : c->window;
+    if (e->t > 1 && hd <= 128 && c->rel_dim <= 16 && !getenv("PICOFORGE_INK2_SIMPLE_ATTN")) {
+        /* a block: Q K^T and P V on the Neural Accelerators, 32 tokens of one head per threadgroup */
+        struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t; } aa = {
+            heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim, e->t};
+        bind(e, "ink2_attend_mm", 7, ab, &aa, sizeof aa);
+        [e->enc dispatchThreadgroups:MTLSizeMake(heads, (e->t + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim; } aa = {
+            heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim};
+        bind(e, "ink2_attend_t", 7, ab, &aa, sizeof aa);
+        [e->enc dispatchThreadgroups:MTLSizeMake(heads, e->t, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+    }
     lin(e, W(g, "blk.%u.attn_gate.weight", i), &y->gate, hidden, A(g, r->gate));
     elems(e, "ink2_mul_sigmoid", (size_t)e->t * heads * hd, 2, (Buf[]){A(g, r->att), A(g, r->gate)}, 0);
     lin(e, W(g, "blk.%u.attn_output.weight", i), &y->o, A(g, r->att), A(g, r->tmp));
@@ -382,7 +391,7 @@ static const char *const KERNELS[] = {
     "ink2_matvec", "ink2_expert_gate_up", "ink2_expert_down", "ink2_copy", "ink2_add", "ink2_mul_sigmoid", "ink2_softcap",
     "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_gate_up_batch", "ink2_expert_down_batch",
     "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
-    "ink2_embed_t"};
+    "ink2_embed_t", "ink2_attend_mm"};
 
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t cap) {
     @autoreleasepool {
