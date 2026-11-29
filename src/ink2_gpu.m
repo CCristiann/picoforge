@@ -41,6 +41,10 @@ struct Ink2Gpu {
     Regions r;
     size_t *k_off, *v_off, *conv_off[4];         /* per slot, in floats */
     uint32_t n_ctx, pos, t_max, max_blocks;
+    /* the next decode token's command buffer, encoded on the CPU while the GPU runs the current
+     * one (it reads its token id from `tokens` when it runs); valid only at position next_pos */
+    id<MTLCommandBuffer> next;
+    uint32_t next_pos;
     /* host-side lookups, built once: weight name -> binding (open addressing, FNV-1a) and kernel
      * name -> pipeline (keyed by the literal's address). A linear strcmp over 733 tensors per
      * dispatch and an NSString per pipeline lookup cost ~2 ms of CPU per decoded token. */
@@ -412,68 +416,90 @@ static void layer(Enc *e, uint32_t i, uint32_t slot, uint32_t nb, int with_msgs)
 
 /* ------------------------------------------------------------------ a block of tokens */
 
+/* One block's command buffer at position g->pos: the tokens are read from `tokens` when it runs. */
+static id<MTLCommandBuffer> encode_block(Ink2Gpu *g, uint32_t T, bool trace) {
+    const Ink2Model *m = g->m;
+    const Ink2Config *c = &m->c;
+    const Regions *r = &g->r;
+    uint32_t H = c->hidden, nb = 0, pre_nb = 0, prev_nb = 0;
+    size_t n = (size_t)T * H, last = (size_t)(T - 1) * H, st[MAX_STATES];
+    id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+    Enc e = {g, [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent], T, 0};
+    struct { uint32_t n; float value; } ea = {H, 0};
+    bind(&e, "ink2_embed_t", 3, (Buf[]){W(g, "token_embd.weight"), (Buf){g->tokens, 0}, A(g, r->tmp)}, &ea, sizeof ea);
+    [e.enc dispatchThreads:MTLSizeMake(H, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    fence(&e);
+    rms(&e, A(g, r->tmp), W(g, "token_embd_norm.weight"), A(g, r->h), T, H, H, H, c->eps);
+    for (size_t k = 0; k < m->n_steps; k++) {
+        const LoopStep *step = &m->steps[k];
+        if (step->first_of_pass) {          /* keep the finished pass for the messages, restart from pre-loop */
+            prev_nb = nb > pre_nb + 1 ? nb - pre_nb - 1 : 0;
+            for (uint32_t b = 0; b < prev_nb; b++) copy(&e, Aplus(g, r->blocks, (pre_nb + 1 + b) * TH(g)), Aplus(g, r->prev_blocks, b * TH(g)), n);
+            copy(&e, A(g, r->h), A(g, r->prev_h), n);
+            copy(&e, A(g, r->pre_h), A(g, r->h), n);
+            for (uint32_t b = 0; b < pre_nb; b++) copy(&e, Aplus(g, r->pre_blocks, b * TH(g)), Aplus(g, r->blocks, b * TH(g)), n);
+            nb = pre_nb;
+        }
+        if (step->layer == c->loop_start && step->pass == 0) {
+            copy(&e, A(g, r->h), A(g, r->pre_h), n);
+            for (uint32_t b = 0; b < nb; b++) copy(&e, Aplus(g, r->blocks, b * TH(g)), Aplus(g, r->pre_blocks, b * TH(g)), n);
+            pre_nb = nb;
+        }
+        if (step->pass > 0) {
+            uint32_t ns = states(g, r->prev_blocks, prev_nb, 1, (size_t[]){r->prev_h}, st);
+            Buf q = W(g, "loop_msg_query.weight");
+            q.off += (NSUInteger)(step->layer - c->loop_start) * 4 * H * sizeof(float);
+            depth(&e, q, 4, st, ns, A(g, r->msgs), T);
+        }
+        layer(&e, step->layer, step->slot, nb, step->pass > 0);
+        if (step->layer % c->block == 0) { copy(&e, A(g, r->h), Aplus(g, r->blocks, nb * TH(g)), n); nb++; }
+        copy(&e, A(g, r->new_h), A(g, r->h), n);
+        if (trace) copy(&e, Aplus(g, r->h, last), Aplus(g, r->trace, k * H), H);
+    }
+    /* the output head, for the block's last token only */
+    uint32_t ns = states(g, r->blocks, nb, 1, (size_t[]){r->h}, st);
+    for (uint32_t s = 0; s < ns; s++) st[s] += last;
+    e.t = 1;
+    depth(&e, W(g, "output_res_query.weight"), 1, st, ns, A(g, r->tmp), 1);
+    rms(&e, A(g, r->tmp), W(g, "output_norm.weight"), A(g, r->x), 1, H, H, H, c->eps);
+    lin(&e, W(g, "output.weight"), &m->output, A(g, r->x), A(g, r->logits));
+    elems(&e, "ink2_softcap", c->vocab_unpadded, 1, (Buf[]){A(g, r->logits)}, c->logit_softcap);
+    [e.enc endEncoding];
+    return cb;
+}
+
 static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *logits, float *trace) {
     @autoreleasepool {
-        const Ink2Model *m = g->m;
-        const Ink2Config *c = &m->c;
-        const Regions *r = &g->r;
-        uint32_t H = c->hidden, nb = 0, pre_nb = 0, prev_nb = 0;
-        size_t n = (size_t)T * H, last = (size_t)(T - 1) * H, st[MAX_STATES];
+        const Ink2Config *c = &g->m->c;
         CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
-        memcpy(g->tokens.contents, tokens, T * sizeof *tokens);
-        id<MTLCommandBuffer> cb = [g->queue commandBuffer];
-        Enc e = {g, [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent], T, 0};
-        struct { uint32_t n; float value; } ea = {H, 0};
-        bind(&e, "ink2_embed_t", 3, (Buf[]){W(g, "token_embd.weight"), (Buf){g->tokens, 0}, A(g, r->tmp)}, &ea, sizeof ea);
-        [e.enc dispatchThreads:MTLSizeMake(H, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        fence(&e);
-        rms(&e, A(g, r->tmp), W(g, "token_embd_norm.weight"), A(g, r->h), T, H, H, H, c->eps);
-        for (size_t k = 0; k < m->n_steps; k++) {
-            const LoopStep *step = &m->steps[k];
-            if (step->first_of_pass) {          /* keep the finished pass for the messages, restart from pre-loop */
-                prev_nb = nb > pre_nb + 1 ? nb - pre_nb - 1 : 0;
-                for (uint32_t b = 0; b < prev_nb; b++) copy(&e, Aplus(g, r->blocks, (pre_nb + 1 + b) * TH(g)), Aplus(g, r->prev_blocks, b * TH(g)), n);
-                copy(&e, A(g, r->h), A(g, r->prev_h), n);
-                copy(&e, A(g, r->pre_h), A(g, r->h), n);
-                for (uint32_t b = 0; b < pre_nb; b++) copy(&e, Aplus(g, r->pre_blocks, b * TH(g)), Aplus(g, r->blocks, b * TH(g)), n);
-                nb = pre_nb;
-            }
-            if (step->layer == c->loop_start && step->pass == 0) {
-                copy(&e, A(g, r->h), A(g, r->pre_h), n);
-                for (uint32_t b = 0; b < nb; b++) copy(&e, Aplus(g, r->blocks, b * TH(g)), Aplus(g, r->pre_blocks, b * TH(g)), n);
-                pre_nb = nb;
-            }
-            if (step->pass > 0) {
-                uint32_t ns = states(g, r->prev_blocks, prev_nb, 1, (size_t[]){r->prev_h}, st);
-                Buf q = W(g, "loop_msg_query.weight");
-                q.off += (NSUInteger)(step->layer - c->loop_start) * 4 * H * sizeof(float);
-                depth(&e, q, 4, st, ns, A(g, r->msgs), T);
-            }
-            layer(&e, step->layer, step->slot, nb, step->pass > 0);
-            if (step->layer % c->block == 0) { copy(&e, A(g, r->h), Aplus(g, r->blocks, nb * TH(g)), n); nb++; }
-            copy(&e, A(g, r->new_h), A(g, r->h), n);
-            if (trace) copy(&e, Aplus(g, r->h, last), Aplus(g, r->trace, k * H), H);
-        }
-        /* the output head, for the block's last token only */
-        uint32_t ns = states(g, r->blocks, nb, 1, (size_t[]){r->h}, st);
-        for (uint32_t s = 0; s < ns; s++) st[s] += last;
-        e.t = 1;
-        depth(&e, W(g, "output_res_query.weight"), 1, st, ns, A(g, r->tmp), 1);
-        rms(&e, A(g, r->tmp), W(g, "output_norm.weight"), A(g, r->x), 1, H, H, H, c->eps);
-        lin(&e, W(g, "output.weight"), &m->output, A(g, r->x), A(g, r->logits));
-        elems(&e, "ink2_softcap", c->vocab_unpadded, 1, (Buf[]){A(g, r->logits)}, c->logit_softcap);
-        [e.enc endEncoding];
+        id<MTLCommandBuffer> cb = g->next;
+        bool reused = cb && T == 1 && !trace && g->next_pos == g->pos;
+        g->next = nil;                              /* an unused pre-encoded buffer is dropped, never committed */
+        if (!reused) cb = encode_block(g, T, trace != NULL);
         CFAbsoluteTime encoded = CFAbsoluteTimeGetCurrent();
+        memcpy(g->tokens.contents, tokens, T * sizeof *tokens);   /* the previous block has finished reading them */
         [cb commit];
+        uint32_t pos0 = g->pos;
+        g->pos += T;
+        /* a caller that wanted logits samples a token and decodes it next: encode that token's
+         * buffer now, hidden behind this one's GPU time (~0.9 ms of CPU per token) */
+        if (logits && !trace && g->pos < g->n_ctx && !getenv("PICOFORGE_INK2_NO_PREENCODE")) {
+            g->next = encode_block(g, 1, false);
+            g->next_pos = g->pos;
+        }
         [cb waitUntilCompleted];
         if (getenv("PICOFORGE_INK2_TIMING"))      /* where a block's time goes: CPU encoding, GPU work */
-            fprintf(stderr, "ink2 timing: T %u, encode %.2f ms, GPU %.2f ms, wall %.2f ms\n", T, (encoded - began) * 1e3,
-                    (cb.GPUEndTime - cb.GPUStartTime) * 1e3, (CFAbsoluteTimeGetCurrent() - began) * 1e3);
-        if (cb.error) { fprintf(stderr, "ink2 gpu: %s\n", cb.error.localizedDescription.UTF8String); return -1; }
+            fprintf(stderr, "ink2 timing: T %u, encode %.2f ms%s, GPU %.2f ms, wall %.2f ms\n", T, (encoded - began) * 1e3,
+                    reused ? " (pre-encoded)" : "", (cb.GPUEndTime - cb.GPUStartTime) * 1e3, (CFAbsoluteTimeGetCurrent() - began) * 1e3);
+        if (cb.error) {
+            fprintf(stderr, "ink2 gpu: %s\n", cb.error.localizedDescription.UTF8String);
+            g->next = nil;
+            g->pos = pos0;
+            return -1;
+        }
         const float *base = g->act.contents;
-        if (logits) memcpy(logits, base + r->logits, c->vocab_unpadded * sizeof(float));
-        if (trace) memcpy(trace, base + r->trace, m->n_steps * H * sizeof(float));
-        g->pos += T;
+        if (logits) memcpy(logits, base + g->r.logits, c->vocab_unpadded * sizeof(float));
+        if (trace) memcpy(trace, base + g->r.trace, g->m->n_steps * c->hidden * sizeof(float));
     }
     return 0;
 }
@@ -589,6 +615,7 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
 
 void ink2_gpu_reset(Ink2Gpu *g) {
     g->pos = 0;
+    g->next = nil;
     memset(g->conv.contents, 0, g->conv.length);
 }
 
@@ -601,6 +628,6 @@ void ink2_gpu_close(Ink2Gpu *g) {
     free(g->k_off); free(g->v_off);
     for (int j = 0; j < 4; j++) free(g->conv_off[j]);
     g->act = nil; g->kv = nil; g->conv = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
-    g->pipes = nil; g->queue = nil; g->dev = nil;
+    g->pipes = nil; g->queue = nil; g->dev = nil; g->next = nil;
     free(g);
 }
