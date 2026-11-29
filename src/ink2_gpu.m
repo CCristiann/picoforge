@@ -163,7 +163,12 @@ static void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
 /* y = rms(x) (* w) for `rows` rows; w.b nil = unweighted */
 static void rms(Enc *e, Buf x, Buf w, Buf y, uint32_t rows, uint32_t n, uint32_t x_stride, uint32_t y_stride, float eps) {
     struct { uint32_t n, wtype, rows, x_stride, y_stride; float eps; } a = {n, w.b ? 30u : 0u, rows, x_stride, y_stride, eps};
-    go(e, "ink2_rms_t", MTLSizeMake(rows, 1, 1), n < 256 ? (n + 31) / 32 * 32 : 256, 3, (Buf[]){x, w.b ? w : x, y}, &a, sizeof a);
+    NSUInteger tg = n < 256 ? (n + 31) / 32 * 32 : 256;
+    /* decode: 512 threads (short-prompt decode, alternating: 32 -> 22.0, 256 -> 32.9, 512 -> 33.7,
+     * 1024 -> 32.4 tok/s); PICOFORGE_INK2_SMALL_TG overrides it for A/B */
+    const char *wd = getenv("PICOFORGE_INK2_SMALL_TG");
+    if (e->t == 1) tg = wd ? (NSUInteger)atoi(wd) : 512;
+    go(e, "ink2_rms_t", MTLSizeMake(rows, 1, 1), tg, 3, (Buf[]){x, w.b ? w : x, y}, &a, sizeof a);
 }
 
 static void head_clip(Enc *e, Buf x, Buf scale, uint32_t heads, uint32_t d, float threshold, int log_scale) {
@@ -179,7 +184,9 @@ static void depth(Enc *e, Buf queries, uint32_t nq, const size_t *states, uint32
     struct { uint32_t n, ns, q_stride; uint32_t off[MAX_STATES]; } a = {e->g->m->c.hidden, ns, (uint32_t)TH(e->g), {0}};
     if (ns > MAX_STATES) { fprintf(stderr, "ink2 gpu: %u depth states\n", ns); abort(); }
     for (uint32_t s = 0; s < ns; s++) a.off[s] = (uint32_t)states[s];
-    go(e, "ink2_depth_t", MTLSizeMake(nq, rows, 1), 256, 3, (Buf[]){queries, (Buf){e->g->act, 0}, out}, &a, sizeof a);
+    const char *wd = getenv("PICOFORGE_INK2_SMALL_TG");             /* decode 512, as ink2_rms_t */
+    NSUInteger tg = e->t == 1 ? (wd ? (NSUInteger)atoi(wd) : 512) : 256;
+    go(e, "ink2_depth_t", MTLSizeMake(nq, rows, 1), tg, 3, (Buf[]){queries, (Buf){e->g->act, 0}, out}, &a, sizeof a);
 }
 
 /* block regions blocks[0..nb) followed by the extra regions */
