@@ -1181,3 +1181,40 @@ kernel void ink2_matvec8(device const uchar *w [[buffer(0)]], device const float
     acc = simd_sum(acc);
     if (lane == 0) y[row] = acc;
 }
+
+/* ink2_matvec8 of rms(x) * nw (BF16 norm weights): each simdgroup forms the norm of x itself (the
+ * same sum as ink2_rms_t up to order), so the norm kernel before the projections disappears. */
+struct MatNormArgs { uint rows, cols, type; float eps; };
+kernel void ink2_matvec8_norm(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                              device float *y [[buffer(2)]], device const ushort *nw [[buffer(3)]],
+                              constant MatNormArgs &a [[buffer(4)]],
+                              uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint lane = tid % 32, row = tg * 4 + tid / 32;
+    if (row >= a.rows) return;
+    float ss = 0;
+    for (uint c = lane; c < a.cols; c += 32) ss += x[c] * x[c];
+    float inv = 1.0f / sqrt(simd_sum(ss) / float(a.cols) + a.eps);
+    float acc = 0;
+    uint body = a.cols / 256 * 256;
+    bool aligned = a.type == 30 && (a.cols % 8) == 0;
+    device const ushort *wr = (device const ushort *)w + ulong(row) * a.cols;
+    device const float *wf = (device const float *)w + ulong(row) * a.cols;
+    if (aligned)
+        for (uint c = lane * 8; c < body; c += 256) {
+            uint4 p = *(device const uint4 *)(wr + c);
+            uint4 n = *(device const uint4 *)(nw + c);
+            float4 x0 = *(device const float4 *)(x + c) * inv, x1 = *(device const float4 *)(x + c + 4) * inv;
+            x0 *= float4(as_type<float>(n.x << 16), as_type<float>(n.x & 0xFFFF0000u), as_type<float>(n.y << 16), as_type<float>(n.y & 0xFFFF0000u));
+            x1 *= float4(as_type<float>(n.z << 16), as_type<float>(n.z & 0xFFFF0000u), as_type<float>(n.w << 16), as_type<float>(n.w & 0xFFFF0000u));
+            acc += as_type<float>(p.x << 16) * x0.x + as_type<float>(p.x & 0xFFFF0000u) * x0.y
+                 + as_type<float>(p.y << 16) * x0.z + as_type<float>(p.y & 0xFFFF0000u) * x0.w
+                 + as_type<float>(p.z << 16) * x1.x + as_type<float>(p.z & 0xFFFF0000u) * x1.y
+                 + as_type<float>(p.w << 16) * x1.z + as_type<float>(p.w & 0xFFFF0000u) * x1.w;
+        }
+    for (uint c = (aligned ? body : 0) + lane; c < a.cols; c += 32) {
+        float xv = x[c] * inv * bf16(nw[c]);
+        acc += (a.type == 30 ? bf16(wr[c]) : wf[c]) * xv;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) y[row] = acc;
+}

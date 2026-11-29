@@ -136,6 +136,13 @@ static void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
     }
 }
 
+/* decode: Y = W (rms(x) * nw), the norm formed inside the matvec; a block norms first (rms) */
+static void lin_norm(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y, Buf nw) {
+    if (!nw.b) { lin(e, w, shape, x, y); return; }
+    struct { uint32_t rows, cols, type; float eps; } a = {shape->rows, shape->cols, shape->type, e->g->m->c.eps};
+    go(e, "ink2_matvec8_norm", MTLSizeMake((shape->rows + 3) / 4, 1, 1), 128, 4, (Buf[]){w, x, y, nw}, &a, sizeof a);
+}
+
 /* y = rms(x) (* w) for `rows` rows; w.b nil = unweighted */
 static void rms(Enc *e, Buf x, Buf w, Buf y, uint32_t rows, uint32_t n, uint32_t x_stride, uint32_t y_stride, float eps) {
     struct { uint32_t n, wtype, rows, x_stride, y_stride; float eps; } a = {n, w.b ? 30u : 0u, rows, x_stride, y_stride, eps};
@@ -195,7 +202,8 @@ static uint32_t ring_cap(const Ink2Gpu *g, int full) {
     return full ? g->n_ctx : (sliding < g->n_ctx ? sliding : g->n_ctx);
 }
 
-static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t v_region) {
+/* qn/kn/vn: when set (decode), the inputs are not normed yet and the projections norm them */
+static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t v_region, Buf qn, Buf kn, Buf vn) {
     Ink2Gpu *g = e->g;
     const Ink2Config *c = &g->m->c;
     const Ink2Layer *y = &g->m->layer[i];
@@ -208,16 +216,16 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
     Buf hk = {g->conv, g->conv_off[0][slot] * sizeof(float)}, hv = {g->conv, g->conv_off[1][slot] * sizeof(float)};
     /* every projection reads the layer's inputs only */
     parallel_begin(e);
-    lin(e, W(g, "blk.%u.attn_q.weight", i), &y->q, hidden, A(g, r->q));
-    lin(e, W(g, "blk.%u.attn_k.weight", i), &y->k, k_in, A(g, r->k));
-    lin(e, W(g, "blk.%u.attn_v.weight", i), &y->v, v_in, A(g, r->v));
+    lin_norm(e, W(g, "blk.%u.attn_q.weight", i), &y->q, hidden, A(g, r->q), qn);
+    lin_norm(e, W(g, "blk.%u.attn_k.weight", i), &y->k, k_in, A(g, r->k), kn);
+    lin_norm(e, W(g, "blk.%u.attn_v.weight", i), &y->v, v_in, A(g, r->v), vn);
     if (full) {
-        lin(e, W(g, "blk.%u.attn_k_conv_proj.weight", i), &y->k_conv_proj, k_in, A(g, r->dyn));
-        lin(e, W(g, "blk.%u.attn_v_conv_proj.weight", i), &y->v_conv_proj, v_in, A(g, r->dyn2));
+        lin_norm(e, W(g, "blk.%u.attn_k_conv_proj.weight", i), &y->k_conv_proj, k_in, A(g, r->dyn), kn);
+        lin_norm(e, W(g, "blk.%u.attn_v_conv_proj.weight", i), &y->v_conv_proj, v_in, A(g, r->dyn2), vn);
     }
-    lin(e, W(g, "blk.%u.attn_rel.weight", i), &y->rel, hidden, A(g, r->rel));
-    lin(e, W(g, "blk.%u.attn_sink_proj.weight", i), &y->sink, hidden, A(g, r->sink));
-    lin(e, W(g, "blk.%u.attn_gate.weight", i), &y->gate, hidden, A(g, r->gate));
+    lin_norm(e, W(g, "blk.%u.attn_rel.weight", i), &y->rel, hidden, A(g, r->rel), qn);
+    lin_norm(e, W(g, "blk.%u.attn_sink_proj.weight", i), &y->sink, hidden, A(g, r->sink), qn);
+    lin_norm(e, W(g, "blk.%u.attn_gate.weight", i), &y->gate, hidden, A(g, r->gate), qn);
     parallel_end(e);
     /* per-head clips and the convs into the cache, independent of each other */
     parallel_begin(e);
@@ -343,11 +351,20 @@ static void layer(Enc *e, uint32_t i, uint32_t slot, uint32_t nb, int with_msgs)
     }
     const char *norms[3] = {"attn_q_inp_norm", "attn_k_inp_norm", "attn_v_inp_norm"};
     size_t ins[3] = {q_in, k_in, v_in};
-    parallel_begin(e);
-    for (int k = 0; k < (same ? 1 : 3); k++)
-        rms(e, A(g, ins[k]), W(g, "blk.%u.%s.weight", i, c->full[i] ? norms[k] : "attn_norm"), A(g, ins[k]), e->t, H, H, H, c->eps);
-    parallel_end(e);
-    attention(e, i, slot, k_in, v_in);
+    Buf nw[3] = {{nil, 0}, {nil, 0}, {nil, 0}};
+    for (int k = 0; k < 3; k++) nw[k] = W(g, "blk.%u.%s.weight", i, c->full[i] ? norms[k] : "attn_norm");
+    /* PICOFORGE_INK2_FUSE_NORM: the decode projections norm their input themselves. Measured slower
+     * (2026-11-29, short-prompt decode, alternating runs: 20.1 / 20.1 fused, 20.6 / 20.5 not): every
+     * simdgroup re-reads x and the norm weights, which costs more than the norm kernel it saves. */
+    int fused = e->t == 1 && getenv("PICOFORGE_INK2_FUSE_NORM");
+    if (!fused) {
+        parallel_begin(e);
+        for (int k = 0; k < (same ? 1 : 3); k++) rms(e, A(g, ins[k]), nw[k], A(g, ins[k]), e->t, H, H, H, c->eps);
+        parallel_end(e);
+    }
+    Buf none = {nil, 0};
+    if (fused) attention(e, i, slot, k_in, v_in, nw[0], same ? nw[0] : nw[1], same ? nw[0] : nw[2]);
+    else attention(e, i, slot, k_in, v_in, none, none, none);
     conv(e, W(g, "blk.%u.attn_post_conv.weight", i), (Buf){nil, 0}, (Buf){g->conv, g->conv_off[2][slot] * sizeof(float)},
          A(g, r->tmp), A(g, r->a), H, H, 0, 0, 0, 0);
     uint32_t ns;
@@ -460,7 +477,7 @@ static const char *const KERNELS[] = {
     "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_gate_up_batch", "ink2_expert_down_batch",
     "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
     "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
-    "ink2_attend_merge", "ink2_matvec8"};
+    "ink2_attend_merge", "ink2_matvec8", "ink2_matvec8_norm"};
 
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t cap) {
     @autoreleasepool {
