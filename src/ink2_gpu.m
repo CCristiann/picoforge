@@ -41,6 +41,14 @@ struct Ink2Gpu {
     Regions r;
     size_t *k_off, *v_off, *conv_off[4];         /* per slot, in floats */
     uint32_t n_ctx, pos, t_max, max_blocks;
+    /* host-side lookups, built once: weight name -> binding (open addressing, FNV-1a) and kernel
+     * name -> pipeline (keyed by the literal's address). A linear strcmp over 733 tensors per
+     * dispatch and an NSString per pipeline lookup cost ~2 ms of CPU per decoded token. */
+    const GgufBinding **wtab;
+    size_t wmask;
+    const char *pnames[64];
+    void *pstates[64];
+    size_t npipes;
 };
 
 static int fail(char *err, size_t cap, const char *fmt, ...) {
@@ -90,19 +98,35 @@ static Buf A(Ink2Gpu *g, size_t region) { return (Buf){g->act, region * sizeof(f
 static Buf Aplus(Ink2Gpu *g, size_t region, size_t floats) { return (Buf){g->act, (region + floats) * sizeof(float)}; }
 static size_t TH(const Ink2Gpu *g) { return (size_t)g->t_max * g->m->c.hidden; }   /* a [T_max, H] region */
 
+static uint64_t fnv(const char *s) {
+    uint64_t h = 1469598103934665603ull;
+    for (; *s; s++) h = (h ^ (unsigned char)*s) * 1099511628211ull;
+    return h;
+}
+
 static Buf W(Ink2Gpu *g, const char *fmt, ...) {
     char name[128];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(name, sizeof name, fmt, ap);
     va_end(ap);
-    const GgufBinding *b = gpu_weights_find(g->store, name);
-    if (!b) { fprintf(stderr, "ink2 gpu: no weight %s\n", name); abort(); }
-    return (Buf){(__bridge id<MTLBuffer>)gpu_weights_buffer(g->store, b), b->offset};
+    for (size_t i = fnv(name) & g->wmask;; i = (i + 1) & g->wmask) {
+        const GgufBinding *b = g->wtab[i];
+        if (!b) { fprintf(stderr, "ink2 gpu: no weight %s\n", name); abort(); }
+        if (!strcmp(b->tensor.name, name)) return (Buf){(__bridge id<MTLBuffer>)gpu_weights_buffer(g->store, b), b->offset};
+    }
+}
+
+static id<MTLComputePipelineState> pipeline(Ink2Gpu *g, const char *kernel) {
+    for (size_t i = 0; i < g->npipes; i++) if (g->pnames[i] == kernel) return (__bridge id<MTLComputePipelineState>)g->pstates[i];
+    for (size_t i = 0; i < g->npipes; i++)
+        if (!strcmp(g->pnames[i], kernel)) return (__bridge id<MTLComputePipelineState>)g->pstates[i];
+    fprintf(stderr, "ink2 gpu: no pipeline %s\n", kernel);
+    abort();
 }
 
 static void bind(Enc *e, const char *kernel, int nbuf, const Buf *bufs, const void *args, size_t len) {
-    [e->enc setComputePipelineState:e->g->pipes[@(kernel)]];
+    [e->enc setComputePipelineState:pipeline(e->g, kernel)];
     for (int i = 0; i < nbuf; i++) [e->enc setBuffer:bufs[i].b offset:bufs[i].off atIndex:(NSUInteger)i];
     if (args) [e->enc setBytes:args length:len atIndex:(NSUInteger)nbuf];
 }
@@ -496,8 +520,21 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
             id<MTLComputePipelineState> p = f ? [g->dev newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!p) { free(g); return fail(err, cap, "ink2 gpu: kernel %s missing from %s", KERNELS[i], metallib); }
             g->pipes[@(KERNELS[i])] = p;
+            g->pnames[g->npipes] = KERNELS[i];
+            g->pstates[g->npipes++] = (__bridge void *)p;    /* retained by g->pipes */
         }
         g->store = gpu_weights_open((__bridge void *)g->dev, &m->g, 0);
+        const GgufPlan *plan = gpu_weights_plan(g->store);
+        size_t cap2 = 1;
+        while (cap2 < 2 * plan->weight_count) cap2 <<= 1;
+        g->wtab = calloc(cap2, sizeof *g->wtab);
+        g->wmask = cap2 - 1;
+        if (!g->wtab) { free(g); return fail(err, cap, "ink2 gpu: out of memory"); }
+        for (size_t i = 0; i < plan->weight_count; i++) {
+            size_t at = fnv(plan->weights[i].tensor.name) & g->wmask;
+            while (g->wtab[at]) at = (at + 1) & g->wmask;
+            g->wtab[at] = &plan->weights[i];
+        }
         carve(c, g->t_max, g->max_blocks, m->n_steps, n_ctx, &g->r);
         g->act = [g->dev newBufferWithLength:g->r.total * sizeof(float) options:MTLResourceStorageModeShared];
         /* caches per slot: keys and values (a ring of window + T_max in sliding layers), four conv histories */
@@ -545,6 +582,7 @@ uint32_t ink2_gpu_position(const Ink2Gpu *g) { return g->pos; }
 void ink2_gpu_close(Ink2Gpu *g) {
     if (!g) return;
     if (g->store) gpu_weights_close(g->store);
+    free(g->wtab);
     free(g->k_off); free(g->v_off);
     for (int j = 0; j < 4; j++) free(g->conv_off[j]);
     g->act = nil; g->kv = nil; g->conv = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
