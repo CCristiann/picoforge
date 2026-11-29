@@ -1065,3 +1065,86 @@ kernel void ink2_gemm64(device const uchar *w [[buffer(0)]], device const float 
         if (r < mt && c < nt) y[ulong(t0 + r) * a.y_stride + n0 + c] = smem[i];
     }
 }
+
+/* ------------------------------------------------------------------ decode: split-key attention */
+
+/* One token (decode), keys split across threadgroups ("flash decoding"): grid (heads, splits), each
+ * threadgroup takes DSPLIT consecutive keys of the head's range; its 4 simdgroups walk them, one key
+ * at a time per simdgroup, the 32 lanes holding 4 dims each (head_dim <= 128) so a key's dot product
+ * is one float4 load per lane and a simd_sum. Each simdgroup keeps an online softmax (max, sum, the
+ * lane's 4 output dims); the 4 are merged in threadgroup memory and the split's (max, sum, out[d])
+ * goes to `part`. ink2_attend_merge then joins the splits with the sink (logit sink, value 0). */
+#define DSPLIT 256u
+struct AttnDecArgs { uint heads, kv_heads, head_dim, pos, window, full, cap, extent, rel_dim, splits; };
+
+kernel void ink2_attend_split(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
+                              device const float *vc [[buffer(2)]], device const float *rel [[buffer(3)]],
+                              device const ushort *bank [[buffer(4)]], device float *part [[buffer(5)]],
+                              constant AttnDecArgs &a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                              uint2 tid2 [[thread_position_in_threadgroup]]) {
+    threadgroup float sm[4], sl[4], so[4 * 128], rs[16];
+    uint tid = tid2.x, lane = tid % 32, sg = tid / 32, h = tg.x, split = tg.y;
+    uint grp = h / (a.heads / a.kv_heads), kv = a.kv_heads * a.head_dim;
+    uint lo = a.full ? 0 : (a.pos + 1 > a.window ? a.pos + 1 - a.window : 0);
+    uint k0 = lo + split * DSPLIT, k1 = min(a.pos + 1, k0 + DSPLIT);
+    if (tid < a.rel_dim) rs[tid] = rel[ulong(h) * a.rel_dim + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint d = lane * 4;
+    bool have = d < a.head_dim;
+    float4 qv = have ? *(device const float4 *)(q + ulong(h) * a.head_dim + d) : float4(0.0f);
+    float inv = 1.0f / sqrt(float(a.head_dim)), m = -INFINITY, l = 0.0f;
+    float4 o = float4(0.0f);
+    for (uint p = k0 + sg; p < k1; p += 4) {
+        ulong row = ulong(p % a.cap) * kv + ulong(grp) * a.head_dim;
+        float4 kk = have ? *(device const float4 *)(kc + row + d) : float4(0.0f);
+        float s = simd_sum(dot(qv, kk)) * inv;
+        uint dist = a.pos - p;
+        if (dist < a.extent) {
+            float b = lane < a.rel_dim ? rs[lane] * bf16(bank[ulong(lane) * a.extent + dist]) : 0.0f;
+            s += simd_sum(b);
+        }
+        float mn = max(m, s), sc = exp(m - mn), e = exp(s - mn);
+        float4 vv = have ? *(device const float4 *)(vc + row + d) : float4(0.0f);
+        o = o * sc + e * vv;
+        l = l * sc + e;
+        m = mn;
+    }
+    if (lane == 0) { sm[sg] = m; sl[sg] = l; }
+    if (have) *(threadgroup float4 *)(so + sg * 128 + d) = o;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {                                    /* merge the 4 simdgroups */
+        float mm = max(max(sm[0], sm[1]), max(sm[2], sm[3])), ll = 0.0f;
+        float4 oo = float4(0.0f);
+        for (uint g = 0; g < 4; g++) {
+            float w = sm[g] == -INFINITY ? 0.0f : exp(sm[g] - mm);
+            ll += sl[g] * w;
+            if (have) oo += *(threadgroup float4 *)(so + g * 128 + d) * w;
+        }
+        device float *dst = part + (ulong(h) * a.splits + split) * (a.head_dim + 2);
+        if (lane == 0) { dst[0] = mm; dst[1] = ll; }
+        if (have) *(device float4 *)(dst + 2 + d) = oo;
+    }
+}
+
+/* out[h] = the splits' outputs joined with the sink: max over the splits and the sink logit,
+ * sum = exp(sink - max) + sum of l * exp(m - max). One threadgroup of 32 lanes per head. */
+kernel void ink2_attend_merge(device const float *part [[buffer(0)]], device const float *sink [[buffer(1)]],
+                              device float *out [[buffer(2)]], constant AttnDecArgs &a [[buffer(3)]],
+                              uint h [[threadgroup_position_in_grid]], uint lane [[thread_position_in_threadgroup]]) {
+    device const float *ph = part + ulong(h) * a.splits * (a.head_dim + 2);
+    float mx = sink[h];
+    for (uint s = 0; s < a.splits; s++) mx = max(mx, ph[s * (a.head_dim + 2)]);
+    float total = exp(sink[h] - mx);
+    for (uint s = 0; s < a.splits; s++) {
+        float m = ph[s * (a.head_dim + 2)];
+        if (m != -INFINITY) total += ph[s * (a.head_dim + 2) + 1] * exp(m - mx);
+    }
+    for (uint d = lane; d < a.head_dim; d += 32) {
+        float o = 0.0f;
+        for (uint s = 0; s < a.splits; s++) {
+            float m = ph[s * (a.head_dim + 2)];
+            if (m != -INFINITY) o += ph[s * (a.head_dim + 2) + 2 + d] * exp(m - mx);
+        }
+        out[ulong(h) * a.head_dim + d] = o / total;
+    }
+}

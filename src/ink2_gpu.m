@@ -27,7 +27,7 @@ typedef struct { uint32_t type, n, k, experts, kslots; uint64_t expert_bytes; fl
 typedef struct {
     size_t h, new_h, qkv, a, resid, m_in, x, moe_out, tmp, cat, z, f, g, msgs;
     size_t blocks, pre_h, pre_blocks, prev_h, prev_blocks;
-    size_t q, k, v, rel, sink, att, gate, dyn, router, weights, act, ypair, logits, trace;
+    size_t q, k, v, rel, sink, att, gate, dyn, router, weights, act, ypair, logits, trace, part;
     size_t total;
 } Regions;
 
@@ -53,7 +53,9 @@ static int fail(char *err, size_t cap, const char *fmt, ...) {
 
 static uint32_t max_u(uint32_t a, uint32_t b) { return a > b ? a : b; }
 
-static void carve(const Ink2Config *c, uint32_t t, uint32_t blocks, size_t steps, Regions *r) {
+#define DSPLIT 256u              /* ink2.metal: keys per threadgroup of the decode attention */
+
+static void carve(const Ink2Config *c, uint32_t t, uint32_t blocks, size_t steps, uint32_t n_ctx, Regions *r) {
     uint32_t H = c->hidden, A = max_u(c->heads * c->head_dim, c->heads_swa * c->head_dim_swa);
     uint32_t heads = max_u(c->heads, c->heads_swa), kv = max_u(c->kv_heads * c->head_dim, c->kv_heads_swa * c->head_dim_swa);
     size_t at = 0, TH = (size_t)t * H;
@@ -67,6 +69,7 @@ static void carve(const Ink2Config *c, uint32_t t, uint32_t blocks, size_t steps
     TAKE(dyn, (size_t)t * max_u(c->kv_heads, c->kv_heads_swa) * c->conv_taps); TAKE(router, (size_t)t * c->experts);
     TAKE(weights, (size_t)t * c->top_k); TAKE(act, (size_t)t * c->top_k * c->ffn); TAKE(ypair, (size_t)t * c->top_k * H);
     TAKE(logits, c->vocab_unpadded); TAKE(trace, steps * H);
+    TAKE(part, (size_t)heads * ((n_ctx + DSPLIT - 1) / DSPLIT) * (max_u(c->head_dim, c->head_dim_swa) + 2));
 #undef TAKE
     r->total = at;
 }
@@ -216,6 +219,15 @@ static void attention(Enc *e, uint32_t i, uint32_t slot) {
             heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim, e->t};
         bind(e, "ink2_attend_mm", 7, ab, &aa, sizeof aa);
         [e->enc dispatchThreadgroups:MTLSizeMake(heads, (e->t + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (e->t == 1 && hd <= 128 && hd % 4 == 0 && c->rel_dim <= 16 && !getenv("PICOFORGE_INK2_SIMPLE_ATTN")) {
+        /* decode: the keys split across threadgroups of 256, then merged with the sink */
+        uint32_t lo = full ? 0 : (g->pos + 1 > c->window ? g->pos + 1 - c->window : 0);
+        uint32_t splits = (g->pos + 1 - lo + DSPLIT - 1) / DSPLIT;
+        struct { uint32_t heads, kv_heads, head_dim, pos, window, full, cap, extent, rel_dim, splits; } da = {
+            heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim, splits};
+        bind(e, "ink2_attend_split", 6, (Buf[]){A(g, r->q), kc, vc, A(g, r->rel), ab[4], A(g, r->part)}, &da, sizeof da);
+        [e->enc dispatchThreadgroups:MTLSizeMake(heads, splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        go(e, "ink2_attend_merge", MTLSizeMake(heads, 1, 1), 32, 3, (Buf[]){A(g, r->part), A(g, r->sink), A(g, r->att)}, &da, sizeof da);
     } else {
         struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim; } aa = {
             heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim};
@@ -400,7 +412,8 @@ static const char *const KERNELS[] = {
     "ink2_matvec", "ink2_expert_gate_up", "ink2_expert_down", "ink2_copy", "ink2_add", "ink2_mul_sigmoid", "ink2_softcap",
     "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_gate_up_batch", "ink2_expert_down_batch",
     "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
-    "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64"};
+    "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
+    "ink2_attend_merge"};
 
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t cap) {
     @autoreleasepool {
@@ -433,7 +446,7 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
             g->pipes[@(KERNELS[i])] = p;
         }
         g->store = gpu_weights_open((__bridge void *)g->dev, &m->g, 0);
-        carve(c, g->t_max, g->max_blocks, m->n_steps, &g->r);
+        carve(c, g->t_max, g->max_blocks, m->n_steps, n_ctx, &g->r);
         g->act = [g->dev newBufferWithLength:g->r.total * sizeof(float) options:MTLResourceStorageModeShared];
         /* caches per slot: keys and values (a ring of window + T_max in sliding layers), four conv histories */
         g->k_off = calloc(m->n_steps, sizeof *g->k_off);
