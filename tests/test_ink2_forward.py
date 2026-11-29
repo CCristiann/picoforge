@@ -107,10 +107,19 @@ class TinyForwardTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("INK2_REAL") == "1" and REAL.exists() and ORACLE.exists(),
                      "real-weight G3: INK2_REAL=1 under the GPU lock (make test-ink2-model)")
 class RealG3Tests(unittest.TestCase):
-    def check(self, name, gpu=False, block=0):
+    def check(self, name, gpu=False, block=0, back=0):
+        """back > 0 (prefill only): the prompt without its last `back` tokens. The model is causal, so
+        its last logits are a kept row of the golden (the golden has no trace for that position)."""
         z = np.load(ORACLE / f"{name}.npz")       # long prompts: the float64 golden (tools/ink2/golden.py --fp64)
         keep = 1 if block else len(z["logits_last"])
-        argmax, logits, trace = run_driver(ROOT / "build/ink2_forward", REAL, z["ids"].tolist(), keep, gpu, block)
+        ids = z["ids"].tolist()
+        argmax, logits, trace = run_driver(ROOT / "build/ink2_forward", REAL, ids[:len(ids) - back], keep, gpu, block)
+        if back:
+            err = float(np.abs(logits[0] - z["logits_last"][-1 - back]).max())
+            print(f"{name} (prefill blocks): first {len(ids) - back} tokens, max |engine - reference| logits {err:.2e}")
+            self.assertLess(err, 1e-3, f"{name} without {back} tokens: G3 logits {err}")
+            self.assertEqual(argmax[-1], z["argmax"][-1 - back])
+            return
         if block:                                  # the prefill path gives the last position only
             argmax, z = argmax[-1:], {**z, "argmax": z["argmax"][-1:], "logits_last": z["logits_last"][-1:]}
         err = float(np.abs(logits - z["logits_last"]).max())
@@ -143,6 +152,13 @@ class RealG3Tests(unittest.TestCase):
     def test_prefill_long(self):
         """1100 tokens in blocks of 512: past the window, ring wrapped across blocks."""
         self.check("long_fp64", block=512)
+
+    def test_prefill_long_prefixes(self):
+        """The prefill path gives one row per run, and one row can miss a routing flip: a depth kernel
+        that flipped a near tie at token 1041 passed at 1100 (8.7e-4) and failed at the other three
+        (1.2e-3, 1.6e-3, 1.2e-3; the kept kernel 6.1e-4, 3.0e-4, 1.3e-4; 2026-11-30)."""
+        for back in (5, 13, 15):
+            self.check("long_fp64", block=512, back=back)
 
     def test_metal_long(self):
         """1100 tokens: past the sliding window and the relative extent, ring buffer wrapped. Gated

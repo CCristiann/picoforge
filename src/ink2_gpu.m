@@ -190,7 +190,8 @@ static void depth(Enc *e, Buf queries, uint32_t nq, const size_t *states, uint32
     for (uint32_t s = 0; s < ns; s++) a.off[s] = (uint32_t)states[s];
     const char *wd = getenv("PICOFORGE_INK2_SMALL_TG");             /* decode 512, as ink2_rms_t */
     NSUInteger tg = e->t == 1 ? (wd ? (NSUInteger)atoi(wd) : 512) : 256;
-    go(e, "ink2_depth_t", MTLSizeMake(nq, rows, 1), tg, 3, (Buf[]){queries, (Buf){e->g->act, 0}, out}, &a, sizeof a);
+    int fast = rows == 1 && e->t == 1 && !getenv("PICOFORGE_INK2_DEPTH_SERIAL");   /* A/B */
+    go(e, fast ? "ink2_depth1" : "ink2_depth_t", MTLSizeMake(nq, rows, 1), tg, 3, (Buf[]){queries, (Buf){e->g->act, 0}, out}, &a, sizeof a);
 }
 
 /* block regions blocks[0..nb) followed by the extra regions */
@@ -530,7 +531,7 @@ static const char *const KERNELS[] = {
     "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
     "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
     "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16",
-    "ink2_expert_gate_up_pair", "ink2_expert_down4"};
+    "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1"};
 
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t cap) {
     @autoreleasepool {

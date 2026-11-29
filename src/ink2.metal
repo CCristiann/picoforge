@@ -765,6 +765,47 @@ kernel void ink2_depth_t(device const float *queries [[buffer(0)]], device const
     }
 }
 
+/* The decode version (one token): one simdgroup scores one state in a single pass (q . (r s) =
+ * r (q . s), so the sum of squares and the query dot share the loads) and the states are scored in
+ * parallel; ink2_depth_t walks them in series with two threadgroup reductions each. Short-prompt
+ * decode 35.3 -> 36.2 tok/s (5 alternating pairs, 2026-11-30). n is a multiple of 64 (ink2_config.c)
+ * and every state 64-float aligned.
+ * Decode only: on average it is as accurate as ink2_depth_t (router logits of the 1100-token golden
+ * against FP64: median error 8.2e-6 for both), but in prefill its rounding flips a near tie of the
+ * router (layer 18, token 1041, FP64 margin 9.4e-5) and 3 of the 4 gated positions exceed 1e-3. */
+kernel void ink2_depth1(device const float *queries [[buffer(0)]], device const float *act [[buffer(1)]],
+                        device float *out [[buffer(2)]], constant DepthTArgs &a [[buffer(3)]],
+                        uint2 g [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]],
+                        uint2 nt2 [[threads_per_threadgroup]]) {
+    uint tid = tid2.x, nt = nt2.x, lane = tid & 31, nsg = (nt + 31) / 32, n4 = a.n / 4;
+    threadgroup float p[INK2_MAX_STATES], inv[INK2_MAX_STATES], coef[INK2_MAX_STATES];
+    uint q = g.x, t = g.y;
+    device const float4 *qv = (device const float4 *)(queries + ulong(q) * a.n);
+    for (uint s = tid >> 5; s < a.ns; s += nsg) {
+        device const float4 *st = (device const float4 *)(act + a.off[s] + ulong(t) * a.n);
+        float ss = 0, qd = 0;
+        for (uint i = lane; i < n4; i += 32) { float4 v = st[i]; ss += dot(v, v); qd += dot(qv[i], v); }
+        ss = simd_sum(ss);
+        qd = simd_sum(qd);
+        float r = 1.0f / sqrt(ss / float(a.n) + 1e-6f);
+        if (lane == 0) { inv[s] = r; p[s] = qd * r / sqrt(float(a.n)); }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < a.ns) {
+        float mx = -INFINITY, sum = 0;
+        for (uint s = 0; s < a.ns; s++) mx = max(mx, p[s]);
+        for (uint s = 0; s < a.ns; s++) sum += exp(p[s] - mx);
+        coef[tid] = exp(p[tid] - mx) / sum * inv[tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float4 *o = (device float4 *)(out + ulong(q) * a.q_stride + ulong(t) * a.n);
+    for (uint i = tid; i < n4; i += nt) {
+        float4 acc = 0;
+        for (uint s = 0; s < a.ns; s++) acc += coef[s] * ((device const float4 *)(act + a.off[s] + ulong(t) * a.n))[i];
+        o[i] = acc;
+    }
+}
+
 /* Short convolutions over T tokens, one thread per channel walking the tokens in order with its
  * history (the previous taps-1 inputs; at most 8 taps). Static (w BF16 [C, taps], last tap = current
  * token) or dynamic (stat BF16 [taps, C], tap 0 = current, plus dyn [T, kv_heads, taps]). The
