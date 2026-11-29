@@ -288,7 +288,10 @@ static void moe(Enc *e, uint32_t i) {
     Buf bias = W(g, "blk.%u.exp_probs_b.bias", i), ids = {g->ids, 0};
     lin(e, W(g, "blk.%u.ffn_gate_inp.weight", i), &y->router, A(g, r->x), A(g, r->router));
     struct { uint32_t t, experts, k; float scale; } ra = {e->t, E, K, c->route_scale};
-    go(e, "ink2_router_batch", MTLSizeMake((e->t + 63) / 64, 1, 1), 64, 4, (Buf[]){A(g, r->router), bias, ids, A(g, r->weights)}, &ra, sizeof ra);
+    if (getenv("PICOFORGE_INK2_SERIAL_ROUTER"))  /* one thread per token (A/B): 13.4 ms of a 45 ms decode token */
+        go(e, "ink2_router_batch", MTLSizeMake((e->t + 63) / 64, 1, 1), 64, 4, (Buf[]){A(g, r->router), bias, ids, A(g, r->weights)}, &ra, sizeof ra);
+    else
+        go(e, "ink2_router_par", MTLSizeMake(e->t, 1, 1), 128, 4, (Buf[]){A(g, r->router), bias, ids, A(g, r->weights)}, &ra, sizeof ra);
     if (e->t == 1) {                                           /* decode: the k experts of one token */
         ExpertArgs ga = {y->gate_up.type, 2 * F, H, K, gbytes, c->gate_softcap, c->up_softcap};
         go(e, "ink2_expert_gate_up", MTLSizeMake(F, K, 1), 32, 5, (Buf[]){gw, gf, ids, A(g, r->x), A(g, r->act)}, &ga, sizeof ga);
@@ -477,7 +480,7 @@ static const char *const KERNELS[] = {
     "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_gate_up_batch", "ink2_expert_down_batch",
     "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
     "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
-    "ink2_attend_merge", "ink2_matvec8", "ink2_matvec8_norm"};
+    "ink2_attend_merge", "ink2_matvec8", "ink2_matvec8_norm", "ink2_router_par"};
 
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t cap) {
     @autoreleasepool {

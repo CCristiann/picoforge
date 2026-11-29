@@ -1218,3 +1218,53 @@ kernel void ink2_matvec8_norm(device const uchar *w [[buffer(0)]], device const 
     acc = simd_sum(acc);
     if (lane == 0) y[row] = acc;
 }
+
+/* ------------------------------------------------------------------ router, in parallel */
+
+/* One threadgroup per token, a thread per expert (experts <= 4 * 32 * 8 handled by striding):
+ * sigmoid scores in parallel, then k rounds of an argmax of score + bias (the lower index wins a
+ * tie, as in the serial router) by simdgroup reductions and one combine. Weights = chosen scores
+ * normalized and scaled, summed in slot order as before. */
+kernel void ink2_router_par(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
+                            device int *ids [[buffer(2)]], device float *weights [[buffer(3)]],
+                            constant RouterBatchArgs &a [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float score[1024], key[1024], best_v[32];
+    threadgroup uint best_i[32];
+    threadgroup int chosen[64];
+    device const float *l = logits + ulong(t) * a.experts;
+    for (uint e = tid; e < a.experts; e += nt) {
+        float s = 1.0f / (1.0f + exp(-l[e]));
+        score[e] = s;
+        key[e] = s + bias[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint lane = tid % 32, sg = tid / 32, nsg = (nt + 31) / 32;
+    for (uint k = 0; k < a.k; k++) {
+        float v = -INFINITY;
+        uint idx = 0xFFFFFFFFu;
+        for (uint e = tid; e < a.experts; e += nt)
+            if (key[e] > v || (key[e] == v && e < idx)) { v = key[e]; idx = e; }
+        float m = simd_max(v);
+        uint mi = simd_min(v == m ? idx : 0xFFFFFFFFu);
+        if (lane == 0) { best_v[sg] = m; best_i[sg] = mi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float bv = -INFINITY;
+            uint bi = 0xFFFFFFFFu;
+            for (uint s = 0; s < nsg; s++)
+                if (best_v[s] > bv || (best_v[s] == bv && best_i[s] < bi)) { bv = best_v[s]; bi = best_i[s]; }
+            chosen[k] = int(bi);
+            key[bi] = -INFINITY;                     /* taken */
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        float total = 0;
+        for (uint k = 0; k < a.k; k++) total += score[chosen[k]];
+        for (uint k = 0; k < a.k; k++) {
+            ids[ulong(t) * a.k + k] = chosen[k];
+            weights[ulong(t) * a.k + k] = score[chosen[k]] / (total + 1e-20f) * a.scale;
+        }
+    }
+}
