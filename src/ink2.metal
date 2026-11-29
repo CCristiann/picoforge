@@ -938,3 +938,75 @@ kernel void ink2_attend_mm(device const float *q [[buffer(0)]], device const flo
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+/* ink2_gemm with 64-token tiles (each weight tile serves twice the tokens) and 4-wide loads when the
+ * shapes allow them (K a multiple of 4, full K steps); same products and K order as ink2_gemm. */
+#define GM2 64u
+using Ink2Mm64 = mpp::tensor_ops::matmul2d<
+    mpp::tensor_ops::matmul2d_descriptor(GM2, GN, GK, false, true, false,
+                                         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+    execution_simdgroups<4>>;
+
+kernel void ink2_gemm64(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                        device float *y [[buffer(2)]], constant GemmArgs &a [[buffer(3)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float smem[GM2 * GN];                 /* staging (xs 64x32 + ws 64x32), then the output tile */
+    threadgroup float *xs = smem, *ws = smem + GM2 * GK;
+    uint n0 = tg.x * GN, t0 = tg.y * GM2;
+    if (n0 >= a.n || t0 >= a.t) return;
+    uint nt = min(GN, a.n - n0), mt = min(GM2, a.t - t0);
+    bool vec = a.k % 4 == 0 && a.x_stride % 4 == 0;
+    auto tx = tensor(xs, dextents<int32_t, 2>(GK, GM2));
+    auto tw = tensor(ws, dextents<int32_t, 2>(GK, GN));
+    Ink2Mm64 mm;
+    auto acc = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    for (uint k0 = 0; k0 < a.k; k0 += GK) {
+        uint kc = min(GK, a.k - k0);
+        if (vec && kc == GK) {
+            for (uint i = tid; i < GM2 * GK / 4; i += G_THREADS) {
+                uint r = i / (GK / 4), c = (i % (GK / 4)) * 4;
+                float4 v = r < mt ? *(device const float4 *)(x + ulong(t0 + r) * a.x_stride + k0 + c) : float4(0.0f);
+                *(threadgroup float4 *)(xs + r * GK + c) = v;
+            }
+            for (uint i = tid; i < GN * GK / 4; i += G_THREADS) {
+                uint r = i / (GK / 4), c = (i % (GK / 4)) * 4;
+                float4 v = float4(0.0f);
+                if (r < nt) {
+                    ulong at = ulong(n0 + r) * a.k + k0 + c;
+                    if (a.wtype == 30) {
+                        ushort4 b = *(device const ushort4 *)((device const ushort *)w + at);
+                        v = float4(bf16(b.x), bf16(b.y), bf16(b.z), bf16(b.w));
+                    } else v = *(device const float4 *)((device const float *)w + at);
+                }
+                *(threadgroup float4 *)(ws + r * GK + c) = v;
+            }
+        } else {
+            for (uint i = tid; i < GM2 * GK; i += G_THREADS) {
+                uint r = i / GK, c = i % GK;
+                xs[i] = r < mt && c < kc ? x[ulong(t0 + r) * a.x_stride + k0 + c] : 0.0f;
+            }
+            for (uint i = tid; i < GN * GK; i += G_THREADS) {
+                uint r = i / GK, c = i % GK;
+                float v = 0.0f;
+                if (r < nt && c < kc) {
+                    ulong at = ulong(n0 + r) * a.k + k0 + c;
+                    v = a.wtype == 30 ? bf16(((device const ushort *)w)[at]) : ((device const float *)w)[at];
+                }
+                ws[i] = v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(0, 0);
+        auto sw = tw.slice(0, 0);
+        mm.run(sx, sw, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    auto to = tensor(smem, dextents<int32_t, 2>(GN, GM2));
+    acc.store(to);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < GM2 * GN; i += G_THREADS) {
+        uint r = i / GN, c = i % GN;
+        if (r < mt && c < nt) y[ulong(t0 + r) * a.y_stride + n0 + c] = smem[i];
+    }
+}
