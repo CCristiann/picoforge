@@ -90,8 +90,13 @@ class TinyForwardTests(unittest.TestCase):
         torch.manual_seed(0)
         ids = torch.randint(0, 300, (40,)).tolist()
         cpu = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids))
-        for block in (7, 16, 40):
-            argmax, logits, trace = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, 1, block=block)
+        for block, expert64 in ((7, False), (16, False), (40, False), (40, True)):
+            if expert64:                       # the 64-row expert tiles, which a fixture block never reaches by itself
+                os.environ["PICOFORGE_INK2_EXPERT64"] = "1"
+            try:
+                argmax, logits, trace = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, 1, block=block)
+            finally:
+                os.environ.pop("PICOFORGE_INK2_EXPERT64", None)
             self.assertLess(np.abs(logits[0] - cpu[1][-1]).max(), 1e-4, f"block {block}")
             self.assertEqual(argmax[-1], cpu[0][-1])
             for k in range(len(cpu[2])):

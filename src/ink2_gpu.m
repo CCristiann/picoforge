@@ -249,14 +249,20 @@ static void moe(Enc *e, uint32_t i) {
         return;
     }
     /* prefill: pairs grouped by expert, grouped GEMMs, then each token's k experts in slot order */
-    struct { uint32_t pairs, experts; } gra = {e->t * K, E};
+    /* tiles of 32 rows: 64-row tiles measured slower (3668-token prompt, 2048 blocks, AC: 354 vs 340
+     * tok/s; rows per expert vary a lot, so bigger tiles carry more empty rows); PICOFORGE_INK2_EXPERT64
+     * keeps them for A/B */
+    uint32_t rows = getenv("PICOFORGE_INK2_EXPERT64") ? 64 : 32;
+    struct { uint32_t pairs, experts, tile_rows; } gra = {e->t * K, E, rows};
     Buf grp = {g->group, 0}, ord = {g->order, 0}, whr = {g->where, 0};
     go(e, "ink2_group", MTLSizeMake(1, 1, 1), 128, 4, (Buf[]){ids, grp, ord, whr}, &gra, sizeof gra);
-    uint32_t tiles = (e->t * K + 31) / 32 + E;                 /* an upper bound; the kernels read the real count */
+    uint32_t tiles = (e->t * K + rows - 1) / rows + E;           /* an upper bound; the kernels read the real count */
     ExpertGemmArgs gga = {y->gate_up.type, 2 * F, H, E, K, gbytes, c->gate_softcap, c->up_softcap};
-    go(e, "ink2_expert_gate_up_batch", MTLSizeMake((F + 63) / 64, tiles, 1), 128, 6, (Buf[]){gw, gf, grp, ord, A(g, r->x), A(g, r->act)}, &gga, sizeof gga);
+    go(e, rows == 64 ? "ink2_expert_gate_up_batch64" : "ink2_expert_gate_up_batch", MTLSizeMake((F + 63) / 64, tiles, 1), 128, 6,
+       (Buf[]){gw, gf, grp, ord, A(g, r->x), A(g, r->act)}, &gga, sizeof gga);
     ExpertGemmArgs dga = {y->down.type, H, F, E, K, dbytes, c->gate_softcap, c->up_softcap};
-    go(e, "ink2_expert_down_batch", MTLSizeMake((H + 63) / 64, tiles, 1), 128, 5, (Buf[]){dw, df, grp, A(g, r->act), A(g, r->ypair)}, &dga, sizeof dga);
+    go(e, rows == 64 ? "ink2_expert_down_batch64" : "ink2_expert_down_batch", MTLSizeMake((H + 63) / 64, tiles, 1), 128, 5,
+       (Buf[]){dw, df, grp, A(g, r->act), A(g, r->ypair)}, &dga, sizeof dga);
     struct { uint32_t t, n, k; } ca = {e->t, H, K};
     bind(e, "ink2_expert_combine", 4, (Buf[]){A(g, r->ypair), whr, A(g, r->weights), A(g, r->moe_out)}, &ca, sizeof ca);
     [e->enc dispatchThreads:MTLSizeMake(H, e->t, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -394,7 +400,7 @@ static const char *const KERNELS[] = {
     "ink2_matvec", "ink2_expert_gate_up", "ink2_expert_down", "ink2_copy", "ink2_add", "ink2_mul_sigmoid", "ink2_softcap",
     "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_gate_up_batch", "ink2_expert_down_batch",
     "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
-    "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64"};
+    "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64"};
 
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t cap) {
     @autoreleasepool {

@@ -12,7 +12,7 @@ typedef struct { uint32_t rows, cols, type; } MatArgs;
 typedef struct { uint32_t type, rows, cols, k; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertArgs;
 typedef struct { uint32_t t, n, k, wtype, x_stride, y_stride; } GemmArgs;
 typedef struct { uint32_t t, experts, k; float scale; } RouterBatchArgs;
-typedef struct { uint32_t pairs, experts; } GroupArgs;
+typedef struct { uint32_t pairs, experts, tile_rows; } GroupArgs;
 typedef struct { uint32_t type, n, k, experts, kslots; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
 typedef struct { uint32_t t, n, k; } CombineArgs;
 
@@ -221,7 +221,7 @@ int main(int argc, char **argv) {
                     [enc setBuffer:lb offset:0 atIndex:0]; [enc setBuffer:bias offset:boff atIndex:1];
                     [enc setBuffer:idb2 offset:0 atIndex:2]; [enc setBuffer:wb2 offset:0 atIndex:3]; [enc setBytes:&ra length:sizeof ra atIndex:4];
                 }, MTLSizeMake((T2 + 63) / 64, 1, 1), 64);
-                GroupArgs gra = {T2 * K, E};
+                GroupArgs gra = {T2 * K, E, 32};
                 run(kernel_pipe("ink2_group"), ^(id<MTLComputeCommandEncoder> enc) {
                     [enc setBuffer:idb2 offset:0 atIndex:0]; [enc setBuffer:grp offset:0 atIndex:1];
                     [enc setBuffer:ord offset:0 atIndex:2]; [enc setBuffer:whr offset:0 atIndex:3]; [enc setBytes:&gra length:sizeof gra atIndex:4];
