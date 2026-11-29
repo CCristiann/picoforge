@@ -27,7 +27,7 @@ typedef struct { uint32_t type, n, k, experts, kslots; uint64_t expert_bytes; fl
 typedef struct {
     size_t h, new_h, qkv, a, resid, m_in, x, moe_out, tmp, cat, z, f, g, msgs;
     size_t blocks, pre_h, pre_blocks, prev_h, prev_blocks;
-    size_t q, k, v, rel, sink, att, gate, dyn, router, weights, act, ypair, logits, trace, part;
+    size_t q, k, v, rel, sink, att, gate, dyn, dyn2, router, weights, act, ypair, logits, trace, part;
     size_t total;
 } Regions;
 
@@ -66,7 +66,8 @@ static void carve(const Ink2Config *c, uint32_t t, uint32_t blocks, size_t steps
     TAKE(prev_blocks, blocks * TH);
     TAKE(q, (size_t)t * A); TAKE(k, (size_t)t * kv); TAKE(v, (size_t)t * kv); TAKE(rel, (size_t)t * heads * c->rel_dim);
     TAKE(sink, (size_t)t * heads); TAKE(att, (size_t)t * A); TAKE(gate, (size_t)t * A);
-    TAKE(dyn, (size_t)t * max_u(c->kv_heads, c->kv_heads_swa) * c->conv_taps); TAKE(router, (size_t)t * c->experts);
+    TAKE(dyn, (size_t)t * max_u(c->kv_heads, c->kv_heads_swa) * c->conv_taps);
+    TAKE(dyn2, (size_t)t * max_u(c->kv_heads, c->kv_heads_swa) * c->conv_taps); TAKE(router, (size_t)t * c->experts);
     TAKE(weights, (size_t)t * c->top_k); TAKE(act, (size_t)t * c->top_k * c->ffn); TAKE(ypair, (size_t)t * c->top_k * H);
     TAKE(logits, c->vocab_unpadded); TAKE(trace, steps * H);
     TAKE(part, (size_t)heads * ((n_ctx + DSPLIT - 1) / DSPLIT) * (max_u(c->head_dim, c->head_dim_swa) + 2));
@@ -76,7 +77,14 @@ static void carve(const Ink2Config *c, uint32_t t, uint32_t blocks, size_t steps
 
 /* ------------------------------------------------------------------ encoding helpers */
 
-typedef struct { Ink2Gpu *g; id<MTLComputeCommandEncoder> enc; uint32_t t; } Enc;
+/* A concurrent compute encoder: dispatches only wait on each other at barriers. fence() follows
+ * every dispatch (the serial semantics) except inside a parallel group, which the code opens around
+ * dispatches that read the same inputs and write disjoint outputs, and closes with one barrier. */
+typedef struct { Ink2Gpu *g; id<MTLComputeCommandEncoder> enc; uint32_t t; int parallel; } Enc;
+
+static void fence(Enc *e) { if (!e->parallel) [e->enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+static void parallel_begin(Enc *e) { e->parallel = 1; }
+static void parallel_end(Enc *e) { e->parallel = 0; fence(e); }
 
 static Buf A(Ink2Gpu *g, size_t region) { return (Buf){g->act, region * sizeof(float)}; }
 static Buf Aplus(Ink2Gpu *g, size_t region, size_t floats) { return (Buf){g->act, (region + floats) * sizeof(float)}; }
@@ -101,6 +109,7 @@ static void bind(Enc *e, const char *kernel, int nbuf, const Buf *bufs, const vo
 static void go(Enc *e, const char *kernel, MTLSize grid, NSUInteger tg, int nbuf, const Buf *bufs, const void *args, size_t len) {
     bind(e, kernel, nbuf, bufs, args, len);
     [e->enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    fence(e);
 }
 
 /* element-wise kernels: one thread per element */
@@ -186,7 +195,7 @@ static uint32_t ring_cap(const Ink2Gpu *g, int full) {
     return full ? g->n_ctx : (sliding < g->n_ctx ? sliding : g->n_ctx);
 }
 
-static void attention(Enc *e, uint32_t i, uint32_t slot) {
+static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t v_region) {
     Ink2Gpu *g = e->g;
     const Ink2Config *c = &g->m->c;
     const Ink2Layer *y = &g->m->layer[i];
@@ -194,26 +203,40 @@ static void attention(Enc *e, uint32_t i, uint32_t slot) {
     int full = c->full[i];
     uint32_t heads = full ? c->heads : c->heads_swa, kvh = full ? c->kv_heads : c->kv_heads_swa;
     uint32_t hd = full ? c->head_dim : c->head_dim_swa, kv = kvh * hd, cap = ring_cap(g, full);
-    Buf hidden = A(g, r->qkv), k_in = Aplus(g, r->qkv, TH(g)), v_in = Aplus(g, r->qkv, 2 * TH(g));
-    lin(e, W(g, "blk.%u.attn_q.weight", i), &y->q, hidden, A(g, r->q));
-    head_clip(e, A(g, r->q), W(g, "blk.%u.attn_q_clip.weight", i), heads, hd, c->qk_clip, full);
+    Buf hidden = A(g, r->qkv), k_in = A(g, k_region), v_in = A(g, v_region);
     Buf kc = {g->kv, g->k_off[slot] * sizeof(float)}, vc = {g->kv, g->v_off[slot] * sizeof(float)};
-    for (int side = 0; side < 2; side++) {                       /* keys, then values, into the cache */
-        const char *n = side ? "v" : "k";
-        Buf in = side ? v_in : k_in, linr = A(g, side ? r->v : r->k), hist = {g->conv, g->conv_off[side][slot] * sizeof(float)};
-        lin(e, W(g, "blk.%u.attn_%s.weight", i, n), side ? &y->v : &y->k, in, linr);
-        if (full) {
-            lin(e, W(g, "blk.%u.attn_%s_conv_proj.weight", i, n), side ? &y->v_conv_proj : &y->k_conv_proj, in, A(g, r->dyn));
-            conv(e, W(g, "blk.%u.attn_%s_conv_static.weight", i, n), A(g, r->dyn), hist, linr, side ? vc : kc, kv, kv, 1, cap, 1, hd);
-        } else {
-            conv(e, W(g, "blk.%u.attn_%s_conv.weight", i, n), (Buf){nil, 0}, hist, linr, side ? vc : kc, kv, kv, 1, cap, 0, hd);
-        }
+    Buf hk = {g->conv, g->conv_off[0][slot] * sizeof(float)}, hv = {g->conv, g->conv_off[1][slot] * sizeof(float)};
+    /* every projection reads the layer's inputs only */
+    parallel_begin(e);
+    lin(e, W(g, "blk.%u.attn_q.weight", i), &y->q, hidden, A(g, r->q));
+    lin(e, W(g, "blk.%u.attn_k.weight", i), &y->k, k_in, A(g, r->k));
+    lin(e, W(g, "blk.%u.attn_v.weight", i), &y->v, v_in, A(g, r->v));
+    if (full) {
+        lin(e, W(g, "blk.%u.attn_k_conv_proj.weight", i), &y->k_conv_proj, k_in, A(g, r->dyn));
+        lin(e, W(g, "blk.%u.attn_v_conv_proj.weight", i), &y->v_conv_proj, v_in, A(g, r->dyn2));
+    }
+    lin(e, W(g, "blk.%u.attn_rel.weight", i), &y->rel, hidden, A(g, r->rel));
+    lin(e, W(g, "blk.%u.attn_sink_proj.weight", i), &y->sink, hidden, A(g, r->sink));
+    lin(e, W(g, "blk.%u.attn_gate.weight", i), &y->gate, hidden, A(g, r->gate));
+    parallel_end(e);
+    /* per-head clips and the convs into the cache, independent of each other */
+    parallel_begin(e);
+    head_clip(e, A(g, r->q), W(g, "blk.%u.attn_q_clip.weight", i), heads, hd, c->qk_clip, full);
+    head_clip(e, A(g, r->rel), W(g, "blk.%u.attn_rel_clip.weight", i), heads, c->rel_dim, c->rel_clip, full);
+    if (full) {
+        conv(e, W(g, "blk.%u.attn_k_conv_static.weight", i), A(g, r->dyn), hk, A(g, r->k), kc, kv, kv, 1, cap, 1, hd);
+        conv(e, W(g, "blk.%u.attn_v_conv_static.weight", i), A(g, r->dyn2), hv, A(g, r->v), vc, kv, kv, 1, cap, 1, hd);
+    } else {
+        conv(e, W(g, "blk.%u.attn_k_conv.weight", i), (Buf){nil, 0}, hk, A(g, r->k), kc, kv, kv, 1, cap, 0, hd);
+        conv(e, W(g, "blk.%u.attn_v_conv.weight", i), (Buf){nil, 0}, hv, A(g, r->v), vc, kv, kv, 1, cap, 0, hd);
+    }
+    parallel_end(e);
+    parallel_begin(e);
+    for (int side = 0; side < 2; side++) {
         struct { uint32_t kv_heads, head_dim, pos0, cap, mode; float threshold, eps; } pa = {kvh, hd, g->pos, cap, (uint32_t)side, c->qk_clip, c->eps};
         go(e, "ink2_kv_post", MTLSizeMake(kvh, e->t, 1), hd < 256 ? hd : 256, 1, (Buf[]){side ? vc : kc}, &pa, sizeof pa);
     }
-    lin(e, W(g, "blk.%u.attn_rel.weight", i), &y->rel, hidden, A(g, r->rel));
-    head_clip(e, A(g, r->rel), W(g, "blk.%u.attn_rel_clip.weight", i), heads, c->rel_dim, c->rel_clip, full);
-    lin(e, W(g, "blk.%u.attn_sink_proj.weight", i), &y->sink, hidden, A(g, r->sink));
+    parallel_end(e);
     Buf ab[7] = {A(g, r->q), kc, vc, A(g, r->rel), W(g, "blk.%u.attn_rel_bias.weight", i), A(g, r->sink), A(g, r->att)};
     uint32_t extent = full ? c->rel_extent : c->window;
     if (e->t > 1 && hd <= 128 && c->rel_dim <= 16 && !getenv("PICOFORGE_INK2_SIMPLE_ATTN")) {
@@ -222,6 +245,7 @@ static void attention(Enc *e, uint32_t i, uint32_t slot) {
             heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim, e->t};
         bind(e, "ink2_attend_mm", 7, ab, &aa, sizeof aa);
         [e->enc dispatchThreadgroups:MTLSizeMake(heads, (e->t + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        fence(e);
     } else if (e->t == 1 && hd <= 128 && hd % 4 == 0 && c->rel_dim <= 16 && !getenv("PICOFORGE_INK2_SIMPLE_ATTN")) {
         /* decode: the keys split across threadgroups of 256, then merged with the sink */
         uint32_t lo = full ? 0 : (g->pos + 1 > c->window ? g->pos + 1 - c->window : 0);
@@ -230,14 +254,15 @@ static void attention(Enc *e, uint32_t i, uint32_t slot) {
             heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim, splits};
         bind(e, "ink2_attend_split", 6, (Buf[]){A(g, r->q), kc, vc, A(g, r->rel), ab[4], A(g, r->part)}, &da, sizeof da);
         [e->enc dispatchThreadgroups:MTLSizeMake(heads, splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        fence(e);
         go(e, "ink2_attend_merge", MTLSizeMake(heads, 1, 1), 32, 3, (Buf[]){A(g, r->part), A(g, r->sink), A(g, r->att)}, &da, sizeof da);
     } else {
         struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim; } aa = {
             heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim};
         bind(e, "ink2_attend_t", 7, ab, &aa, sizeof aa);
         [e->enc dispatchThreadgroups:MTLSizeMake(heads, e->t, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+        fence(e);
     }
-    lin(e, W(g, "blk.%u.attn_gate.weight", i), &y->gate, hidden, A(g, r->gate));
     elems(e, "ink2_mul_sigmoid", (size_t)e->t * heads * hd, 2, (Buf[]){A(g, r->att), A(g, r->gate)}, 0);
     lin(e, W(g, "blk.%u.attn_output.weight", i), &y->o, A(g, r->att), A(g, r->tmp));
 }
@@ -281,6 +306,7 @@ static void moe(Enc *e, uint32_t i) {
     struct { uint32_t t, n, k; } ca = {e->t, H, K};
     bind(e, "ink2_expert_combine", 4, (Buf[]){A(g, r->ypair), whr, A(g, r->weights), A(g, r->moe_out)}, &ca, sizeof ca);
     [e->enc dispatchThreads:MTLSizeMake(H, e->t, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    fence(e);
 }
 
 static void layer(Enc *e, uint32_t i, uint32_t slot, uint32_t nb, int with_msgs) {
@@ -290,14 +316,24 @@ static void layer(Enc *e, uint32_t i, uint32_t slot, uint32_t nb, int with_msgs)
     uint32_t H = c->hidden;
     size_t n = (size_t)e->t * H, st[MAX_STATES];
     size_t q_in = r->qkv, k_in = r->qkv + TH(g), v_in = r->qkv + 2 * TH(g);
+    /* a sliding layer without loop messages feeds the same normed input to q, k and v */
+    int same = !c->full[i] && !with_msgs;
+    if (same) k_in = v_in = q_in;
     if (i == 0) {
-        copy(e, A(g, r->h), A(g, q_in), n); copy(e, A(g, r->h), A(g, k_in), n); copy(e, A(g, r->h), A(g, v_in), n);
+        parallel_begin(e);
+        copy(e, A(g, r->h), A(g, q_in), n);
+        if (!same) { copy(e, A(g, r->h), A(g, k_in), n); copy(e, A(g, r->h), A(g, v_in), n); }
+        parallel_end(e);
     } else {
         uint32_t ns = states(g, r->blocks, nb, 1, (size_t[]){r->h}, st);
         if (c->full[i]) depth(e, W(g, "blk.%u.attn_res_query.weight", i), 3, st, ns, A(g, r->qkv), e->t);   /* q, k, v regions */
         else {
             depth(e, W(g, "blk.%u.attn_res_query.weight", i), 1, st, ns, A(g, q_in), e->t);
-            copy(e, A(g, q_in), A(g, k_in), n); copy(e, A(g, q_in), A(g, v_in), n);
+            if (!same) {
+                parallel_begin(e);
+                copy(e, A(g, q_in), A(g, k_in), n); copy(e, A(g, q_in), A(g, v_in), n);
+                parallel_end(e);
+            }
         }
     }
     if (with_msgs) {
@@ -307,9 +343,11 @@ static void layer(Enc *e, uint32_t i, uint32_t slot, uint32_t nb, int with_msgs)
     }
     const char *norms[3] = {"attn_q_inp_norm", "attn_k_inp_norm", "attn_v_inp_norm"};
     size_t ins[3] = {q_in, k_in, v_in};
-    for (int k = 0; k < 3; k++)
+    parallel_begin(e);
+    for (int k = 0; k < (same ? 1 : 3); k++)
         rms(e, A(g, ins[k]), W(g, "blk.%u.%s.weight", i, c->full[i] ? norms[k] : "attn_norm"), A(g, ins[k]), e->t, H, H, H, c->eps);
-    attention(e, i, slot);
+    parallel_end(e);
+    attention(e, i, slot, k_in, v_in);
     conv(e, W(g, "blk.%u.attn_post_conv.weight", i), (Buf){nil, 0}, (Buf){g->conv, g->conv_off[2][slot] * sizeof(float)},
          A(g, r->tmp), A(g, r->a), H, H, 0, 0, 0, 0);
     uint32_t ns;
@@ -338,12 +376,14 @@ static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *l
         const Regions *r = &g->r;
         uint32_t H = c->hidden, nb = 0, pre_nb = 0, prev_nb = 0;
         size_t n = (size_t)T * H, last = (size_t)(T - 1) * H, st[MAX_STATES];
+        CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
         memcpy(g->tokens.contents, tokens, T * sizeof *tokens);
         id<MTLCommandBuffer> cb = [g->queue commandBuffer];
-        Enc e = {g, [cb computeCommandEncoder], T};
+        Enc e = {g, [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent], T, 0};
         struct { uint32_t n; float value; } ea = {H, 0};
         bind(&e, "ink2_embed_t", 3, (Buf[]){W(g, "token_embd.weight"), (Buf){g->tokens, 0}, A(g, r->tmp)}, &ea, sizeof ea);
         [e.enc dispatchThreads:MTLSizeMake(H, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        fence(&e);
         rms(&e, A(g, r->tmp), W(g, "token_embd_norm.weight"), A(g, r->h), T, H, H, H, c->eps);
         for (size_t k = 0; k < m->n_steps; k++) {
             const LoopStep *step = &m->steps[k];
@@ -380,8 +420,12 @@ static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *l
         lin(&e, W(g, "output.weight"), &m->output, A(g, r->x), A(g, r->logits));
         elems(&e, "ink2_softcap", c->vocab_unpadded, 1, (Buf[]){A(g, r->logits)}, c->logit_softcap);
         [e.enc endEncoding];
+        CFAbsoluteTime encoded = CFAbsoluteTimeGetCurrent();
         [cb commit];
         [cb waitUntilCompleted];
+        if (getenv("PICOFORGE_INK2_TIMING"))      /* where a block's time goes: CPU encoding, GPU work */
+            fprintf(stderr, "ink2 timing: T %u, encode %.2f ms, GPU %.2f ms, wall %.2f ms\n", T, (encoded - began) * 1e3,
+                    (cb.GPUEndTime - cb.GPUStartTime) * 1e3, (CFAbsoluteTimeGetCurrent() - began) * 1e3);
         if (cb.error) { fprintf(stderr, "ink2 gpu: %s\n", cb.error.localizedDescription.UTF8String); return -1; }
         const float *base = g->act.contents;
         if (logits) memcpy(logits, base + r->logits, c->vocab_unpadded * sizeof(float));
