@@ -1268,3 +1268,74 @@ kernel void ink2_router_par(device const float *logits [[buffer(0)]], device con
         }
     }
 }
+
+/* ------------------------------------------------------------------ decode experts, finer lane work */
+
+/* expert_row with finer units, so the 32 lanes stay busy on short rows (a gate_up row has 36 NVFP4
+ * blocks, a down row 18): NVFP4 lane work = one 16-value sub-block (its scale byte, 8 code bytes in
+ * one load); MXFP8 = 8 values of a block (8 bytes) with the block's scale. */
+static inline float expert_row16(device const uchar *row, device const float *x, uint type, uint cols, uint lane) {
+    float acc = 0;
+    if (type == INK2_NVFP4) {
+        for (uint j = lane; j < cols / 16; j += 32) {
+            device const uchar *blk = row + ulong(j / 4) * 36;
+            uint s = j % 4;
+            float d = e4m3(blk[s]);
+            uint2 q = *(device const uint2 *)(blk + 4 + 8 * s);
+            device const float *xs = x + 16 * j;
+            float4 x0 = *(device const float4 *)(xs), x1 = *(device const float4 *)(xs + 4);
+            float4 x2 = *(device const float4 *)(xs + 8), x3 = *(device const float4 *)(xs + 12);
+            float part = E2M1[q.x & 15] * x0.x + E2M1[(q.x >> 8) & 15] * x0.y + E2M1[(q.x >> 16) & 15] * x0.z + E2M1[(q.x >> 24) & 15] * x0.w
+                       + E2M1[q.y & 15] * x1.x + E2M1[(q.y >> 8) & 15] * x1.y + E2M1[(q.y >> 16) & 15] * x1.z + E2M1[(q.y >> 24) & 15] * x1.w
+                       + E2M1[(q.x >> 4) & 15] * x2.x + E2M1[(q.x >> 12) & 15] * x2.y + E2M1[(q.x >> 20) & 15] * x2.z + E2M1[(q.x >> 28) & 15] * x2.w
+                       + E2M1[(q.y >> 4) & 15] * x3.x + E2M1[(q.y >> 12) & 15] * x3.y + E2M1[(q.y >> 20) & 15] * x3.z + E2M1[(q.y >> 28) & 15] * x3.w;
+            acc += part * d;
+        }
+    } else {
+        for (uint j = lane; j < cols / 8; j += 32) {
+            device const uchar *blk = row + ulong(j / 4) * 33;
+            float sc = exp2(float(blk[0]) - 127.0f);
+            device const uchar *v = blk + 1 + 8 * (j % 4);
+            device const float *xs = x + 8 * j;
+            float part = 0;
+            for (uint i = 0; i < 8; i++) part += e4m3(v[i]) * xs[i];
+            acc += part * sc;
+        }
+    }
+    return simd_sum(acc);
+}
+
+kernel void ink2_expert_gate_up16(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
+                                  device const int *ids [[buffer(2)]], device const float *x [[buffer(3)]],
+                                  device float *act [[buffer(4)]], constant ExpertArgs &a [[buffer(5)]],
+                                  uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint half_rows = a.rows / 2, j = tg.x, k = tg.y;
+    if (j >= half_rows || k >= a.k) return;
+    uint e = uint(ids[k]);
+    device const uchar *base = w + ulong(e) * a.expert_bytes;
+    ulong rb = row_bytes(a.type, a.cols);
+    float g = expert_row16(base + ulong(j) * rb, x, a.type, a.cols, lane);
+    float u = expert_row16(base + ulong(j + half_rows) * rb, x, a.type, a.cols, lane);
+    if (a.type == INK2_NVFP4) { g *= factor[e]; u *= factor[e]; }
+    if (lane == 0) {
+        float sg = 1.0f / (1.0f + exp(-g));
+        act[ulong(k) * half_rows + j] = tanh(g / a.gate_softcap) * a.gate_softcap * sg * (tanh(u / a.up_softcap) * a.up_softcap);
+    }
+}
+
+kernel void ink2_expert_down16(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
+                               device const int *ids [[buffer(2)]], device const float *act [[buffer(3)]],
+                               device const float *weights [[buffer(4)]], device float *out [[buffer(5)]],
+                               constant ExpertArgs &a [[buffer(6)]],
+                               uint r [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (r >= a.rows) return;
+    ulong rb = row_bytes(a.type, a.cols);
+    float total = 0;
+    for (uint k = 0; k < a.k; k++) {
+        uint e = uint(ids[k]);
+        float y = expert_row16(w + ulong(e) * a.expert_bytes + ulong(r) * rb, act + ulong(k) * a.cols, a.type, a.cols, lane);
+        if (a.type == INK2_NVFP4) y *= factor[e];
+        total += weights[k] * y;
+    }
+    if (lane == 0) out[r] = total;
+}
