@@ -114,7 +114,10 @@ static void copy(Enc *e, Buf src, Buf dst, size_t n) { elems(e, "ink2_copy", n, 
 static void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
     if (e->t == 1) {
         struct { uint32_t rows, cols, type; } a = {shape->rows, shape->cols, shape->type};
-        go(e, "ink2_matvec", MTLSizeMake(shape->rows, 1, 1), 32, 3, (Buf[]){w, x, y}, &a, sizeof a);
+        if (getenv("PICOFORGE_INK2_MATVEC1"))     /* one row per threadgroup, scalar loads (A/B) */
+            go(e, "ink2_matvec", MTLSizeMake(shape->rows, 1, 1), 32, 3, (Buf[]){w, x, y}, &a, sizeof a);
+        else
+            go(e, "ink2_matvec8", MTLSizeMake((shape->rows + 3) / 4, 1, 1), 128, 3, (Buf[]){w, x, y}, &a, sizeof a);
     } else {
         struct { uint32_t t, n, k, wtype, x_stride, y_stride; } a = {e->t, shape->rows, shape->cols, shape->type, shape->cols, shape->rows};
         if (getenv("PICOFORGE_INK2_GEMM32"))      /* the 32-token tile (A/B) */
@@ -413,7 +416,7 @@ static const char *const KERNELS[] = {
     "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_gate_up_batch", "ink2_expert_down_batch",
     "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
     "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
-    "ink2_attend_merge"};
+    "ink2_attend_merge", "ink2_matvec8"};
 
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t cap) {
     @autoreleasepool {

@@ -1148,3 +1148,36 @@ kernel void ink2_attend_merge(device const float *part [[buffer(0)]], device con
         out[ulong(h) * a.head_dim + d] = o / total;
     }
 }
+
+/* ------------------------------------------------------------------ decode: wide matvec */
+
+/* y[r] = sum_c W[r, c] x[c] with 4 rows per threadgroup (one per simdgroup); each lane takes 8
+ * columns per step: 8 BF16 weights in one 16-byte load, x as two float4. Columns past the last
+ * multiple of 256 go one at a time. */
+kernel void ink2_matvec8(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]], constant MatArgs &a [[buffer(3)]],
+                         uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint lane = tid % 32, row = tg * 4 + tid / 32;
+    if (row >= a.rows) return;
+    float acc = 0;
+    uint body = a.cols / 256 * 256;
+    if (a.type == 30) {
+        device const ushort *wr = (device const ushort *)w + ulong(row) * a.cols;
+        bool aligned = (a.cols % 8) == 0;
+        if (aligned)
+            for (uint c = lane * 8; c < body; c += 256) {
+                uint4 p = *(device const uint4 *)(wr + c);
+                float4 x0 = *(device const float4 *)(x + c), x1 = *(device const float4 *)(x + c + 4);
+                acc += as_type<float>(p.x << 16) * x0.x + as_type<float>(p.x & 0xFFFF0000u) * x0.y
+                     + as_type<float>(p.y << 16) * x0.z + as_type<float>(p.y & 0xFFFF0000u) * x0.w
+                     + as_type<float>(p.z << 16) * x1.x + as_type<float>(p.z & 0xFFFF0000u) * x1.y
+                     + as_type<float>(p.w << 16) * x1.z + as_type<float>(p.w & 0xFFFF0000u) * x1.w;
+            }
+        for (uint c = (aligned ? body : 0) + lane; c < a.cols; c += 32) acc += bf16(wr[c]) * x[c];
+    } else {
+        device const float *wr = (device const float *)w + ulong(row) * a.cols;
+        for (uint c = lane; c < a.cols; c += 32) acc += wr[c] * x[c];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
