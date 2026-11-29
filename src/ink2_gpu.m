@@ -312,9 +312,16 @@ static void moe(Enc *e, uint32_t i) {
         /* lanes on 16-value sub-blocks (NVFP4) / 8-value groups (MXFP8); PICOFORGE_INK2_EXPERT_BLOCKS: whole blocks (A/B) */
         int whole = getenv("PICOFORGE_INK2_EXPERT_BLOCKS") != NULL;
         ExpertArgs ga = {y->gate_up.type, 2 * F, H, K, gbytes, c->gate_softcap, c->up_softcap};
-        go(e, whole ? "ink2_expert_gate_up" : "ink2_expert_gate_up16", MTLSizeMake(F, K, 1), 32, 5, (Buf[]){gw, gf, ids, A(g, r->x), A(g, r->act)}, &ga, sizeof ga);
+        int single = getenv("PICOFORGE_INK2_EXPERT_ROW") != NULL;   /* one row per threadgroup (A/B) */
+        if (whole || single)
+            go(e, whole ? "ink2_expert_gate_up" : "ink2_expert_gate_up16", MTLSizeMake(F, K, 1), 32, 5, (Buf[]){gw, gf, ids, A(g, r->x), A(g, r->act)}, &ga, sizeof ga);
+        else    /* gate and up rows in one pass, 4 rows per threadgroup */
+            go(e, "ink2_expert_gate_up_pair", MTLSizeMake((F + 3) / 4, K, 1), 128, 5, (Buf[]){gw, gf, ids, A(g, r->x), A(g, r->act)}, &ga, sizeof ga);
         ExpertArgs da = {y->down.type, H, F, K, dbytes, c->gate_softcap, c->up_softcap};
-        go(e, whole ? "ink2_expert_down" : "ink2_expert_down16", MTLSizeMake(H, 1, 1), 32, 6, (Buf[]){dw, df, ids, A(g, r->act), A(g, r->weights), A(g, r->moe_out)}, &da, sizeof da);
+        if (whole || single)
+            go(e, whole ? "ink2_expert_down" : "ink2_expert_down16", MTLSizeMake(H, 1, 1), 32, 6, (Buf[]){dw, df, ids, A(g, r->act), A(g, r->weights), A(g, r->moe_out)}, &da, sizeof da);
+        else
+            go(e, "ink2_expert_down4", MTLSizeMake((H + 3) / 4, 1, 1), 128, 6, (Buf[]){dw, df, ids, A(g, r->act), A(g, r->weights), A(g, r->moe_out)}, &da, sizeof da);
         return;
     }
     /* prefill: pairs grouped by expert, grouped GEMMs, then each token's k experts in slot order */
@@ -489,7 +496,8 @@ static const char *const KERNELS[] = {
     "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_gate_up_batch", "ink2_expert_down_batch",
     "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
     "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
-    "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16"};
+    "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16",
+    "ink2_expert_gate_up_pair", "ink2_expert_down4"};
 
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t cap) {
     @autoreleasepool {
