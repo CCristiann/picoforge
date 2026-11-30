@@ -55,6 +55,7 @@ test-ink2: build/ink2/tiny.gguf build/test_ink2_config build/test_loop_schedule 
 	@build/test_ink2_config build/ink2/tiny.gguf
 	@build/test_loop_schedule
 	@$(PYTHON) -I tests/test_ink2_reference.py
+	@$(PYTHON) -I tests/test_ink2_dspark.py
 	@$(PYTHON) -I tests/test_ink2_tokenizer.py
 	@$(PYTHON) -I tests/test_ink2_forward.py
 	@$(QW4_LOCK) build/test_ink2_gpu_ops build/ink2/tiny.gguf build/ink2/ink2.metallib > /dev/null

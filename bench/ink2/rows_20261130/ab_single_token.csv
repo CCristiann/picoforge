@@ -1,0 +1,11 @@
+test,pair,config,tok_s,gpu_median_ms
+build,1,head,41.8,23.55
+build,1,new,41.8,23.55
+build,2,new,41.7,23.64
+build,2,head,41.8,23.55
+build,3,head,41.8,23.52
+build,3,new,41.7,23.59
+build,4,new,41.7,23.59
+build,4,head,41.8,23.55
+build,5,head,41.8,23.58
+build,5,new,41.6,23.67

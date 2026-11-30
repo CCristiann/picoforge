@@ -680,21 +680,26 @@ kernel void ink2_depth1(device const float *queries [[buffer(0)]], device const 
  * first tokens' threads touch the history: they read it, then write the block's last inputs. Static (w BF16 [C, taps], last tap = current
  * token) or dynamic (stat BF16 [taps, C], tap 0 = current, plus dyn [T, kv_heads, taps]). The
  * output row of token t is out + t * out_stride, or the cache ring row (pos0 + t) % cap. add: plus
- * the row of `base` (strided as out), the residual sum that follows the post convs. */
+ * the row of `base` (strided as out), the residual sum that follows the post convs.
+ * LOG (ink2_conv_log, for ink2_gpu_rows, at most CONV_T tokens): the old history and then the T inputs
+ * also go to `log` [taps - 1 + T, C], oldest first. After n of the tokens the history is its rows
+ * n .. n + taps - 2, so any number of them can be taken back. Plain decode and prefill compile
+ * without it. */
 #define CONV_T 64u
 struct ConvTArgs { uint C, taps, head_dim, t, x_stride, out_stride, ring, pos0, cap, dynamic, dyn_stride, add; };
-kernel void ink2_conv_t(device const ushort *w [[buffer(0)]], device const float *dyn [[buffer(1)]],
-                        device float *hist [[buffer(2)]], device const float *x [[buffer(3)]],
-                        device float *out [[buffer(4)]], device const float *base [[buffer(5)]],
-                        constant ConvTArgs &a [[buffer(6)]], uint2 g [[thread_position_in_grid]]) {
+template <bool LOG>
+static inline void conv_impl(device const ushort *w, device const float *dyn, device float *hist, device const float *x,
+                             device float *out, device const float *base, device float *log, constant ConvTArgs &a, uint2 g) {
     uint ch = g.x, t0 = g.y * CONV_T;
     if (ch >= a.C) return;
     float past[8], before[8];                        /* past[j]: input j+1 tokens back */
     for (uint j = 0; j + 1 < a.taps; j++)
         past[j] = before[j] = t0 ? x[ulong(t0 - 1 - j) * a.x_stride + ch] : hist[ulong(a.taps - 2 - j) * a.C + ch];
+    if (LOG) for (uint r = 0; r + 1 < a.taps; r++) log[ulong(r) * a.C + ch] = hist[ulong(r) * a.C + ch];
     float sc = a.dynamic ? 1.0f / sqrt(float(2 * a.taps + 1)) : 1.0f / sqrt(float(a.taps + 1));
     for (uint t = t0; t < min(t0 + CONV_T, a.t); t++) {
         float xv = x[ulong(t) * a.x_stride + ch], acc;
+        if (LOG) log[ulong(a.taps - 1 + t) * a.C + ch] = xv;
         if (a.dynamic) {
             device const float *d = dyn + ulong(t) * a.dyn_stride + ulong(ch / a.head_dim) * a.taps;
             acc = (bf16(w[ch]) + d[0]) * xv;
@@ -712,6 +717,20 @@ kernel void ink2_conv_t(device const ushort *w [[buffer(0)]], device const float
     if (!t0)
         for (uint j = 0; j + 1 < a.taps; j++)
             hist[ulong(a.taps - 2 - j) * a.C + ch] = j < a.t ? x[ulong(a.t - 1 - j) * a.x_stride + ch] : before[j - a.t];
+}
+
+kernel void ink2_conv_t(device const ushort *w [[buffer(0)]], device const float *dyn [[buffer(1)]],
+                        device float *hist [[buffer(2)]], device const float *x [[buffer(3)]],
+                        device float *out [[buffer(4)]], device const float *base [[buffer(5)]],
+                        constant ConvTArgs &a [[buffer(6)]], uint2 g [[thread_position_in_grid]]) {
+    conv_impl<false>(w, dyn, hist, x, out, base, nullptr, a, g);
+}
+kernel void ink2_conv_log(device const ushort *w [[buffer(0)]], device const float *dyn [[buffer(1)]],
+                          device float *hist [[buffer(2)]], device const float *x [[buffer(3)]],
+                          device float *out [[buffer(4)]], device const float *base [[buffer(5)]],
+                          device float *log [[buffer(6)]], constant ConvTArgs &a [[buffer(7)]],
+                          uint2 g [[thread_position_in_grid]]) {
+    conv_impl<true>(w, dyn, hist, x, out, base, log, a, g);
 }
 
 /* Blocked attention: one threadgroup per (head, token), head_dim threads. Keys lo..pos of the token
@@ -1332,18 +1351,21 @@ kernel void ink2_matvec8(device const uchar *w [[buffer(0)]], device const float
 /* ink2_matvec8 on packed weights (ink2_pack.h): the same products in the same order, so the same
  * bits, from 23% fewer bytes. On 1.84 GB of synthetic weights: 6.64 -> 5.05 ms, both at ~279 GB/s
  * of the bytes they read, so unpacking costs nothing measurable (bench/ink2/l6_pack_20261130). An
- * exponent byte of 0 means a block read from the BF16 weights. cols is a multiple of 256. */
-kernel void ink2_matvec12(device const uchar *head [[buffer(0)]], device const packed_uint3 *data [[buffer(1)]],
-                          device const ushort *raw [[buffer(2)]], device const float *x [[buffer(3)]],
-                          device float *y [[buffer(4)]], constant MatArgs &a [[buffer(5)]],
-                          uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+ * exponent byte of 0 means a block read from the BF16 weights. cols is a multiple of 256.
+ * For N tokens (x [N, cols], y [N, rows]) the weights are read once and each token keeps its own
+ * sum, in the same order, so every row has the bits of the one-token kernel: 4 tokens take 2%
+ * longer than one, 8 take 40% (bench/ink2/dspark_20261130). */
+template <uint N>
+static inline void matvec12_impl(device const uchar *head, device const packed_uint3 *data, device const ushort *raw,
+                                 device const float *x, device float *y, constant MatArgs &a, uint tg, uint tid) {
     uint lane = tid % 32, row = tg * 4 + tid / 32;
     if (row >= a.rows) return;
     device const uchar *h = head + ulong(row) * (a.cols / 32);
     device const packed_uint3 *d = data + ulong(row) * (a.cols / 8);
-    float acc = 0;
+    float acc[N];
+    for (uint t = 0; t < N; t++) acc[t] = 0;
     for (uint c = lane * 8; c < a.cols; c += 256) {
-        float4 x0 = *(device const float4 *)(x + c), x1 = *(device const float4 *)(x + c + 4), w0, w1;
+        float4 w0, w1;
         uint e = h[c / 32];
         if (e) {
             uint3 p = uint3(d[c / 8]);
@@ -1356,12 +1378,33 @@ kernel void ink2_matvec12(device const uchar *head [[buffer(0)]], device const p
             w0 = as_type<float4>(uint4(r[0]) << 16);
             w1 = as_type<float4>(uint4(r[1]) << 16);
         }
-        acc += w0.x * x0.x + w0.y * x0.y + w0.z * x0.z + w0.w * x0.w
-             + w1.x * x1.x + w1.y * x1.y + w1.z * x1.z + w1.w * x1.w;
+        for (uint t = 0; t < N; t++) {
+            device const float4 *xt = (device const float4 *)(x + ulong(t) * a.cols + c);
+            float4 x0 = xt[0], x1 = xt[1];
+            acc[t] += w0.x * x0.x + w0.y * x0.y + w0.z * x0.z + w0.w * x0.w
+                    + w1.x * x1.x + w1.y * x1.y + w1.z * x1.z + w1.w * x1.w;
+        }
     }
-    acc = simd_sum(acc);
-    if (lane == 0) y[row] = acc;
+    for (uint t = 0; t < N; t++) {
+        float v = simd_sum(acc[t]);
+        if (lane == 0) y[ulong(t) * a.rows + row] = v;
+    }
 }
+#define MATVEC12_KERNEL(name, N)                                                                                    \
+kernel void name(device const uchar *head [[buffer(0)]], device const packed_uint3 *data [[buffer(1)]],            \
+                 device const ushort *raw [[buffer(2)]], device const float *x [[buffer(3)]],                      \
+                 device float *y [[buffer(4)]], constant MatArgs &a [[buffer(5)]],                                 \
+                 uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {             \
+    matvec12_impl<N>(head, data, raw, x, y, a, tg, tid);                                                           \
+}
+MATVEC12_KERNEL(ink2_matvec12, 1)
+MATVEC12_KERNEL(ink2_matvec12_2, 2)
+MATVEC12_KERNEL(ink2_matvec12_3, 3)
+MATVEC12_KERNEL(ink2_matvec12_4, 4)
+MATVEC12_KERNEL(ink2_matvec12_5, 5)
+MATVEC12_KERNEL(ink2_matvec12_6, 6)
+MATVEC12_KERNEL(ink2_matvec12_7, 7)
+MATVEC12_KERNEL(ink2_matvec12_8, 8)
 
 /* ------------------------------------------------------------------ router, in parallel */
 
