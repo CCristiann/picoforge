@@ -4,6 +4,7 @@
  * random inputs; only the summation order differs, so the bound is a relative 1e-5. */
 #import <Metal/Metal.h>
 #include "ink2_model.h"
+#include "ink2_gpu.h"     /* INK2_ROWS */
 #include "ink2_pack.h"
 #include <math.h>
 #include <stdio.h>
@@ -64,8 +65,8 @@ static void run(id<MTLComputePipelineState> p, void (^bind)(id<MTLComputeCommand
     if (cb.error) { fprintf(stderr, "command buffer: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
 }
 
-/* The packed copy of w: every weight must come back bit for bit, and ink2_matvec12 must give the
- * bits of ink2_matvec8. wb, off: the BF16 weights on the GPU. Returns the blocks left in BF16. */
+/* The packed copy of w: every weight must come back bit for bit, ink2_matvec12 must give the bits of
+ * ink2_matvec8, and its kernels for 2 to 8 tokens the bits of one token at a time. wb, off: the BF16 weights on the GPU. Returns the blocks left in BF16. */
 static size_t check_packed(const char *name, const Ink2Mat *w, id<MTLBuffer> wb, NSUInteger off, const float *x) {
     size_t hb = ink2_pack_head_bytes(w), db = ink2_pack_data_bytes(w), bad = 0;
     id<MTLBuffer> head = [dev newBufferWithLength:hb options:MTLResourceStorageModeShared];
@@ -91,6 +92,28 @@ static size_t check_packed(const char *name, const Ink2Mat *w, id<MTLBuffer> wb,
     const float *p8 = y8.contents, *p12 = y12.contents;
     size_t diff = 0;
     for (uint32_t r = 0; r < a.rows; r++) diff += isnan(p8[r]) ? !isnan(p12[r]) : memcmp(&p8[r], &p12[r], sizeof(float)) != 0;
+    /* rows of x that differ from each other, so a row read in place of another shows */
+    id<MTLBuffer> xs = floats(NULL, (size_t)INK2_ROWS * w->cols), ys = floats(NULL, (size_t)INK2_ROWS * w->rows);
+    float *xr = xs.contents;
+    for (uint32_t t = 0; t < INK2_ROWS; t++)
+        for (uint32_t c = 0; c < w->cols; c++) xr[(size_t)t * w->cols + c] = x[(c + 13 * t) % w->cols] * (1.0f + 0.1f * (float)t);
+    for (uint32_t n = 2; n <= INK2_ROWS; n++) {
+        char kernel[32];
+        snprintf(kernel, sizeof kernel, "ink2_matvec12_%u", n);
+        run(kernel_pipe(kernel), ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:head offset:0 atIndex:0]; [enc setBuffer:data offset:0 atIndex:1]; [enc setBuffer:wb offset:off atIndex:2];
+            [enc setBuffer:xs offset:0 atIndex:3]; [enc setBuffer:ys offset:0 atIndex:4]; [enc setBytes:&a length:sizeof a atIndex:5];
+        }, grid, 128);
+        for (uint32_t t = 0; t < n; t++) {
+            run(kernel_pipe("ink2_matvec12"), ^(id<MTLComputeCommandEncoder> enc) {
+                [enc setBuffer:head offset:0 atIndex:0]; [enc setBuffer:data offset:0 atIndex:1]; [enc setBuffer:wb offset:off atIndex:2];
+                [enc setBuffer:xs offset:(NSUInteger)t * w->cols * sizeof(float) atIndex:3];
+                [enc setBuffer:y12 offset:0 atIndex:4]; [enc setBytes:&a length:sizeof a atIndex:5];
+            }, grid, 128);
+            const float *row = (const float *)ys.contents + (size_t)t * a.rows;
+            for (uint32_t r = 0; r < a.rows; r++) diff += isnan(p12[r]) ? !isnan(row[r]) : memcmp(&p12[r], &row[r], sizeof(float)) != 0;
+        }
+    }
     printf("packed %-37s %zu of %zu blocks in BF16, %zu weights and %zu results differ %s\n", name, raw, hb, bad, diff,
            bad || diff ? "FAIL" : "ok");
     failures += bad || diff;

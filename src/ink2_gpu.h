@@ -20,6 +20,11 @@ void ink2_gpu_memory(const Ink2Gpu *g, uint64_t *in_use, uint64_t *budget);   /*
  * token. logits and trace (when not NULL) are those of the last token. progress after each block. */
 int ink2_gpu_forward(Ink2Gpu *g, const int32_t *tokens, size_t count, float *logits, float *trace,
                      void (*progress)(void *, size_t done, size_t total), void *ctx);
+/* `count` tokens (1 to INK2_ROWS, at most the prefill block) from the next position with the decode
+ * kernels: the logits of every token [count, vocab_unpadded], the same bits as ink2_gpu_token would
+ * give one at a time, and the same caches. trace (when not NULL) is that of the last token. */
+enum { INK2_ROWS = 8 };
+int ink2_gpu_rows(Ink2Gpu *g, const int32_t *tokens, uint32_t count, float *logits, float *trace);
 /* Decode one token at the next position: logits [vocab_unpadded]; trace as in ink2_cpu_token. */
 int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace);
 

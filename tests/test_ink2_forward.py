@@ -24,16 +24,19 @@ ORACLE = ROOT / "build/ink2/oracle"
 METALLIB = ROOT / "build/ink2/ink2.metallib"
 
 
-def run_driver(binary, gguf, ids, keep, gpu=False, block=0):
-    """block > 0: the whole sequence through the prefill path in blocks of `block` tokens."""
+def run_driver(binary, gguf, ids, keep, gpu=False, block=0, rows=None):
+    """block > 0: the whole sequence through the prefill path in blocks of `block` tokens. rows: sizes
+    of the groups decoded by ink2_gpu_rows, repeated (0: a prefill block of 32 tokens)."""
     with tempfile.TemporaryDirectory() as d:
         ids_path, out = Path(d) / "ids.txt", Path(d) / "out.bin"
         ids_path.write_text(" ".join(map(str, ids)))
-        args = [str(binary), str(gguf), str(ids_path), str(out), str(keep)] + ([str(METALLIB)] if gpu or block else [])
+        args = [str(binary), str(gguf), str(ids_path), str(out), str(keep)] + ([str(METALLIB)] if gpu or block or rows else [])
         env = dict(os.environ)
         if block:
             args.append("block")
             env["PICOFORGE_INK2_CHUNK"] = str(block)
+        if rows:
+            args.append("rows:" + ",".join(map(str, rows)))
         r = subprocess.run(args, capture_output=True, text=True, env=env)
         if r.returncode:
             raise AssertionError(r.stderr[-2000:])
@@ -80,6 +83,27 @@ class TinyForwardTests(unittest.TestCase):
             e = np.abs(gpu[2][k] - cpu[2][k]).max() / max(1.0, np.abs(cpu[2][k]).max())
             self.assertLess(e, 1e-5, f"layer application {k}: relative {e}")
 
+
+    @unittest.skipUnless(METALLIB.exists(), "ink2.metallib missing")
+    def test_rows_are_the_single_token_bits(self):
+        """Several tokens at once with the decode kernels: every token's logits, the hidden states and
+        the caches (the groups that follow read them) must be the bits of one token at a time, past
+        the window (8) and its ring. 0 is a prefill block: the groups after it continue from its caches.
+        The fixture's matrices are too narrow to be packed (test_ink2_gpu_ops covers that kernel)."""
+        import torch
+        torch.manual_seed(0)
+        ids = torch.randint(0, 300, (77,)).tolist()
+        one = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids), gpu=True)
+        for rows in ((1,), (2,), (3, 1, 4), (5,), (6, 2), (7,), (8,), (8, 1, 1, 5, 3)):
+            got = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids), rows=rows)
+            for what, a, b in zip(("argmax", "logits", "hidden states"), got, one):
+                np.testing.assert_array_equal(a, b, err_msg=f"groups of {rows}: {what}")
+        # the same prefill block of 32 tokens, then one token at a time or in groups
+        after = [run_driver(ROOT / "build/ink2_forward_asan", TINY, ids[:44], 12, rows=r)
+                 for r in ((0, *(1,) * 12), (0, 5, 3, 4), (0, 8, 4))]
+        for rows, got in zip(("0, 5, 3, 4", "0, 8, 4"), after[1:]):
+            for what, a, b in zip(("argmax", "logits", "hidden states"), got, after[0]):
+                np.testing.assert_array_equal(a, b, err_msg=f"groups of {rows}: {what}")
 
     @unittest.skipUnless(METALLIB.exists(), "ink2.metallib missing")
     def test_block_prefill_matches_cpu(self):
@@ -167,6 +191,21 @@ class RealG3Tests(unittest.TestCase):
         (1.2e-3, 1.6e-3, 1.2e-3; the kept kernel 6.1e-4, 3.0e-4, 1.3e-4; 2026-11-30)."""
         for back in (5, 13, 15):
             self.check("long_fp64", block=512, back=back)
+
+    def test_rows_bits(self):
+        """ink2_gpu_rows on the real weights: logits of every kept position, argmax of every position
+        and the last hidden states are the bits of one token at a time, across the window and its ring.
+        Only the real sizes can show some differences: with the fixture's 64-wide rows a wrong norm
+        width gives the same sums."""
+        for name, patterns in (("chat", ((2,), (3, 1, 8))), ("code", ((5, 4),)), ("long_fp64", ((4,), (8, 1, 6, 3)))):
+            ids = np.load(ORACLE / f"{name}.npz")["ids"].tolist()
+            keep = min(16, len(ids))
+            one = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, gpu=True)
+            for rows in patterns:
+                got = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, rows=rows)
+                for what, x, y in zip(("argmax", "logits", "hidden states"), got, one):
+                    np.testing.assert_array_equal(x, y, err_msg=f"{name}, groups of {rows}: {what}")
+                print(f"{name}: {len(ids)} tokens in groups of {rows}: the bits of one at a time")
 
     def test_metal_long(self):
         """1100 tokens: past the sliding window and the relative extent, ring buffer wrapped. Gated

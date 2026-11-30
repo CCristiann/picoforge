@@ -131,6 +131,16 @@ on edits and corrections, 1.5-2.0x on new code and about 0.8-1.1x in chat, where
 turn itself off. No real speedup has been measured. Next: a decode path for a few tokens at once, with
 the bits of the single-token path, measured on the real weights before the rest is written.
 
+DSpark, step 1 (2026-11-30, on battery): `ink2_gpu_rows` decodes 1 to 8 tokens in one pass with the
+decode kernels, and gives the bits of one token at a time: logits of every token, hidden states and
+caches, on the fixture and on the real weights (1100 tokens, past the window). The packed dense
+weights are read once for all the tokens. 4 tokens cost 47.1 ms of GPU, 2.07 single tokens, against
+113.6 ms with the prefill kernels (`bench/ink2/rows_20261130`). Each token more adds about 8 ms, close
+to its experts' share, so the next step is to read each distinct expert once. With these costs
+and a guess for the drafter, DSpark would run at 1.6-1.9x plain decode on edits and corrections and
+slow chat down. Single-token decode is 0.07 ms (0.3%) slower. One of three deliberate mistakes, a
+wrong norm width, shows only on the real weights: the fixture's rows are too short to tell.
+
 ## pf-server on main, a coherence pass (2026-11-25)
 
 pf-server had stayed on its branch since 11-21, and its old binary broke when the Code5 file
