@@ -823,12 +823,13 @@ kernel void ink2_depth1(device const float *queries [[buffer(0)]], device const 
 /* Short convolutions over T tokens, one thread per channel walking the tokens in order with its
  * history (the previous taps-1 inputs; at most 8 taps). Static (w BF16 [C, taps], last tap = current
  * token) or dynamic (stat BF16 [taps, C], tap 0 = current, plus dyn [T, kv_heads, taps]). The
- * output row of token t is out + t * out_stride, or the cache ring row (pos0 + t) % cap. */
-struct ConvTArgs { uint C, taps, head_dim, t, x_stride, out_stride, ring, pos0, cap, dynamic, dyn_stride; };
+ * output row of token t is out + t * out_stride, or the cache ring row (pos0 + t) % cap. add: plus
+ * the row of `base` (strided as out), the residual sum that follows the post convs. */
+struct ConvTArgs { uint C, taps, head_dim, t, x_stride, out_stride, ring, pos0, cap, dynamic, dyn_stride, add; };
 kernel void ink2_conv_t(device const ushort *w [[buffer(0)]], device const float *dyn [[buffer(1)]],
                         device float *hist [[buffer(2)]], device const float *x [[buffer(3)]],
-                        device float *out [[buffer(4)]], constant ConvTArgs &a [[buffer(5)]],
-                        uint ch [[thread_position_in_grid]]) {
+                        device float *out [[buffer(4)]], device const float *base [[buffer(5)]],
+                        constant ConvTArgs &a [[buffer(6)]], uint ch [[thread_position_in_grid]]) {
     if (ch >= a.C) return;
     float past[8];                                   /* past[j]: input j+1 tokens back */
     for (uint j = 0; j + 1 < a.taps; j++) past[j] = hist[ulong(a.taps - 2 - j) * a.C + ch];
@@ -844,7 +845,8 @@ kernel void ink2_conv_t(device const ushort *w [[buffer(0)]], device const float
             for (uint j = 0; j + 1 < a.taps; j++) acc += bf16(w[ulong(ch) * a.taps + j]) * past[a.taps - 2 - j];
         }
         ulong row = a.ring ? ulong((a.pos0 + t) % a.cap) : ulong(t);
-        out[row * a.out_stride + ch] = (acc + xv) * sc;
+        float v = (acc + xv) * sc;
+        out[row * a.out_stride + ch] = a.add ? base[row * a.out_stride + ch] + v : v;
         for (uint j = a.taps - 2; j > 0; j--) past[j] = past[j - 1];
         past[0] = xv;
     }
@@ -1184,9 +1186,11 @@ kernel void ink2_attend_split(device const float *q [[buffer(0)]], device const 
 }
 
 /* out[h] = the splits' outputs joined with the sink: max over the splits and the sink logit,
- * sum = exp(sink - max) + sum of l * exp(m - max). One threadgroup of 32 lanes per head. */
+ * sum = exp(sink - max) + sum of l * exp(m - max); then times the sigmoid of the output gate (the
+ * ink2_mul_sigmoid of the other attention paths). One threadgroup of 32 lanes per head. */
 kernel void ink2_attend_merge(device const float *part [[buffer(0)]], device const float *sink [[buffer(1)]],
-                              device float *out [[buffer(2)]], constant AttnDecArgs &a [[buffer(3)]],
+                              device float *out [[buffer(2)]], device const float *gate [[buffer(3)]],
+                              constant AttnDecArgs &a [[buffer(4)]],
                               uint h [[threadgroup_position_in_grid]], uint lane [[thread_position_in_threadgroup]]) {
     device const float *ph = part + ulong(h) * a.splits * (a.head_dim + 2);
     float mx = sink[h];
@@ -1202,7 +1206,9 @@ kernel void ink2_attend_merge(device const float *part [[buffer(0)]], device con
             float m = ph[s * (a.head_dim + 2)];
             if (m != -INFINITY) o += ph[s * (a.head_dim + 2) + 2 + d] * exp(m - mx);
         }
-        out[ulong(h) * a.head_dim + d] = o / total;
+        float v = o / total;
+        v *= 1.0f / (1.0f + exp(-gate[ulong(h) * a.head_dim + d]));
+        out[ulong(h) * a.head_dim + d] = v;
     }
 }
 

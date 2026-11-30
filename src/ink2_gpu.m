@@ -27,7 +27,7 @@ typedef struct { uint32_t type, n, k, experts, kslots; uint64_t expert_bytes; fl
 
 /* activation regions, in floats from the start of `act`; each holds T_max rows */
 typedef struct {
-    size_t h, new_h, qkv, a, resid, m_in, x, moe_out, tmp, cat, z, f, g, msgs;
+    size_t h, qkv, resid, m_in, x, moe_out, tmp, cat, z, f, g, msgs;
     size_t blocks, pre_h, pre_blocks, prev_h, prev_blocks;
     size_t q, k, v, rel, sink, att, gate, dyn, dyn2, router, weights, act, ypair, logits, trace, part;
     size_t total;
@@ -137,7 +137,7 @@ static void carve(const Ink2Config *c, uint32_t t, uint32_t blocks, size_t steps
     uint32_t heads = max_u(c->heads, c->heads_swa), kv = max_u(c->kv_heads * c->head_dim, c->kv_heads_swa * c->head_dim_swa);
     size_t at = 0, TH = (size_t)t * H;
 #define TAKE(f, n) do { r->f = at; at += ((size_t)(n) + 63) / 64 * 64; } while (0)
-    TAKE(h, TH); TAKE(new_h, TH); TAKE(qkv, 3 * TH); TAKE(a, TH); TAKE(resid, TH); TAKE(m_in, TH); TAKE(x, TH);
+    TAKE(h, TH); TAKE(qkv, 3 * TH); TAKE(resid, TH); TAKE(m_in, TH); TAKE(x, TH);
     TAKE(moe_out, TH); TAKE(tmp, TH); TAKE(cat, 2 * TH); TAKE(z, (size_t)t * c->loop_rank); TAKE(f, TH); TAKE(g, TH);
     TAKE(msgs, 4 * TH); TAKE(blocks, blocks * TH); TAKE(pre_h, TH); TAKE(pre_blocks, blocks * TH); TAKE(prev_h, TH);
     TAKE(prev_blocks, blocks * TH);
@@ -286,25 +286,47 @@ static uint32_t states(const Ink2Gpu *g, size_t base, uint32_t nb, int extra, co
 }
 
 /* the conv of `x` (T rows of C, stride x_stride) into `out`; ring: the cache rows of the block */
-static void conv(Enc *e, Buf w, Buf dyn, Buf hist, Buf x, Buf out, uint32_t C, uint32_t x_stride, int ring, uint32_t cap, int dynamic, uint32_t head_dim) {
+static void conv(Enc *e, Buf w, Buf dyn, Buf hist, Buf x, Buf out, Buf base, uint32_t C, uint32_t x_stride, int ring, uint32_t cap, int dynamic, uint32_t head_dim) {
     const Ink2Config *c = &e->g->m->c;
-    struct { uint32_t C, taps, head_dim, t, x_stride, out_stride, ring, pos0, cap, dynamic, dyn_stride; } a = {
+    struct { uint32_t C, taps, head_dim, t, x_stride, out_stride, ring, pos0, cap, dynamic, dyn_stride, add; } a = {
         C, c->conv_taps, head_dim ? head_dim : 1, e->t, x_stride, C, (uint32_t)ring, e->g->pos, cap ? cap : 1, (uint32_t)dynamic,
-        max_u(c->kv_heads, c->kv_heads_swa) * c->conv_taps};
-    go(e, "ink2_conv_t", MTLSizeMake((C + 255) / 256, 1, 1), 256, 5, (Buf[]){w, dynamic ? dyn : w, hist, x, out}, &a, sizeof a);
+        max_u(c->kv_heads, c->kv_heads_swa) * c->conv_taps, base.b != nil};
+    go(e, "ink2_conv_t", MTLSizeMake((C + 255) / 256, 1, 1), 256, 6,
+       (Buf[]){w, dynamic ? dyn : w, hist, x, out, base.b ? base : x}, &a, sizeof a);
 }
 
-static void message_gate(Enc *e, uint32_t i, const char *which, int k, size_t h, size_t msg) {
+/* The loop's message gates of `count` inputs: h = (1 - tanh f) h + tanh(g) m, with f and g from the
+ * normed h and message. Their stages run together: gate j works in row j of the scratch regions, so
+ * more than one gate needs a single token (decode). */
+typedef struct { const char *which; int k; size_t h, msg; } Gate;
+static void message_gates(Enc *e, uint32_t i, int count, const Gate *gates) {
     Ink2Gpu *g = e->g;
     const Ink2Config *c = &g->m->c;
     const Ink2Layer *y = &g->m->layer[i];
+    const Regions *r = &g->r;
     uint32_t H = c->hidden;
-    rms(e, A(g, h), (Buf){nil, 0}, A(g, g->r.cat), e->t, H, H, 2 * H, c->eps);
-    rms(e, A(g, msg), (Buf){nil, 0}, Aplus(g, g->r.cat, H), e->t, H, H, 2 * H, c->eps);
-    lin(e, W(g, "blk.%u.loop_%s_ctrl_down.weight", i, which), &y->ctrl_down[k], A(g, g->r.cat), A(g, g->r.z));
-    lin(e, W(g, "blk.%u.loop_%s_ctrl_forget.weight", i, which), &y->ctrl_forget[k], A(g, g->r.z), A(g, g->r.f));
-    lin(e, W(g, "blk.%u.loop_%s_ctrl_gain.weight", i, which), &y->ctrl_gain[k], A(g, g->r.z), A(g, g->r.g));
-    elems(e, "ink2_gate_mix", (size_t)e->t * H, 4, (Buf[]){A(g, h), A(g, msg), A(g, g->r.f), A(g, g->r.g)}, 0);
+#define ROW(region, width) Aplus(g, r->region, (size_t)j * (width))
+    parallel_begin(e);
+    for (int j = 0; j < count; j++) {
+        rms(e, A(g, gates[j].h), (Buf){nil, 0}, ROW(cat, 2 * H), e->t, H, H, 2 * H, c->eps);
+        rms(e, A(g, gates[j].msg), (Buf){nil, 0}, Aplus(g, r->cat, (size_t)j * 2 * H + H), e->t, H, H, 2 * H, c->eps);
+    }
+    parallel_end(e);
+    parallel_begin(e);
+    for (int j = 0; j < count; j++)
+        lin(e, W(g, "blk.%u.loop_%s_ctrl_down.weight", i, gates[j].which), &y->ctrl_down[gates[j].k], ROW(cat, 2 * H), ROW(z, c->loop_rank));
+    parallel_end(e);
+    parallel_begin(e);
+    for (int j = 0; j < count; j++) {
+        lin(e, W(g, "blk.%u.loop_%s_ctrl_forget.weight", i, gates[j].which), &y->ctrl_forget[gates[j].k], ROW(z, c->loop_rank), ROW(f, H));
+        lin(e, W(g, "blk.%u.loop_%s_ctrl_gain.weight", i, gates[j].which), &y->ctrl_gain[gates[j].k], ROW(z, c->loop_rank), ROW(g, H));
+    }
+    parallel_end(e);
+    parallel_begin(e);
+    for (int j = 0; j < count; j++)
+        elems(e, "ink2_gate_mix", (size_t)e->t * H, 4, (Buf[]){A(g, gates[j].h), A(g, gates[j].msg), ROW(f, H), ROW(g, H)}, 0);
+    parallel_end(e);
+#undef ROW
 }
 
 /* ------------------------------------------------------------------ one layer */
@@ -323,7 +345,7 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
     int full = c->full[i];
     uint32_t heads = full ? c->heads : c->heads_swa, kvh = full ? c->kv_heads : c->kv_heads_swa;
     uint32_t hd = full ? c->head_dim : c->head_dim_swa, kv = kvh * hd, cap = ring_cap(g, full);
-    Buf hidden = A(g, r->qkv), k_in = A(g, k_region), v_in = A(g, v_region);
+    Buf hidden = A(g, r->qkv), k_in = A(g, k_region), v_in = A(g, v_region), none = {nil, 0};
     Buf kc = {g->kv, g->k_off[slot] * sizeof(float)}, vc = {g->kv, g->v_off[slot] * sizeof(float)};
     Buf hk = {g->conv, g->conv_off[0][slot] * sizeof(float)}, hv = {g->conv, g->conv_off[1][slot] * sizeof(float)};
     /* every projection reads the layer's inputs only */
@@ -344,11 +366,11 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
     head_clip(e, A(g, r->q), W(g, "blk.%u.attn_q_clip.weight", i), heads, hd, c->qk_clip, full);
     head_clip(e, A(g, r->rel), W(g, "blk.%u.attn_rel_clip.weight", i), heads, c->rel_dim, c->rel_clip, full);
     if (full) {
-        conv(e, W(g, "blk.%u.attn_k_conv_static.weight", i), A(g, r->dyn), hk, A(g, r->k), kc, kv, kv, 1, cap, 1, hd);
-        conv(e, W(g, "blk.%u.attn_v_conv_static.weight", i), A(g, r->dyn2), hv, A(g, r->v), vc, kv, kv, 1, cap, 1, hd);
+        conv(e, W(g, "blk.%u.attn_k_conv_static.weight", i), A(g, r->dyn), hk, A(g, r->k), kc, none, kv, kv, 1, cap, 1, hd);
+        conv(e, W(g, "blk.%u.attn_v_conv_static.weight", i), A(g, r->dyn2), hv, A(g, r->v), vc, none, kv, kv, 1, cap, 1, hd);
     } else {
-        conv(e, W(g, "blk.%u.attn_k_conv.weight", i), (Buf){nil, 0}, hk, A(g, r->k), kc, kv, kv, 1, cap, 0, hd);
-        conv(e, W(g, "blk.%u.attn_v_conv.weight", i), (Buf){nil, 0}, hv, A(g, r->v), vc, kv, kv, 1, cap, 0, hd);
+        conv(e, W(g, "blk.%u.attn_k_conv.weight", i), (Buf){nil, 0}, hk, A(g, r->k), kc, none, kv, kv, 1, cap, 0, hd);
+        conv(e, W(g, "blk.%u.attn_v_conv.weight", i), (Buf){nil, 0}, hv, A(g, r->v), vc, none, kv, kv, 1, cap, 0, hd);
     }
     parallel_end(e);
     parallel_begin(e);
@@ -359,6 +381,7 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
     parallel_end(e);
     Buf ab[7] = {A(g, r->q), kc, vc, A(g, r->rel), W(g, "blk.%u.attn_rel_bias.weight", i), A(g, r->sink), A(g, r->att)};
     uint32_t extent = full ? c->rel_extent : c->window;
+    int gated = 0;
     if (e->t > 1 && hd <= 128 && c->rel_dim <= 16 && !getenv("PICOFORGE_INK2_SIMPLE_ATTN")) {
         /* a block: Q K^T and P V on the Neural Accelerators, 32 tokens of one head per threadgroup */
         struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t; } aa = {
@@ -375,7 +398,9 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
         bind(e, "ink2_attend_split", 6, (Buf[]){A(g, r->q), kc, vc, A(g, r->rel), ab[4], A(g, r->part)}, &da, sizeof da);
         [e->enc dispatchThreadgroups:MTLSizeMake(heads, splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         fence(e);
-        go(e, "ink2_attend_merge", MTLSizeMake(heads, 1, 1), 32, 3, (Buf[]){A(g, r->part), A(g, r->sink), A(g, r->att)}, &da, sizeof da);
+        go(e, "ink2_attend_merge", MTLSizeMake(heads, 1, 1), 32, 4,
+           (Buf[]){A(g, r->part), A(g, r->sink), A(g, r->att), A(g, r->gate)}, &da, sizeof da);   /* and the gate */
+        gated = 1;
     } else {
         struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim; } aa = {
             heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim};
@@ -383,7 +408,7 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
         [e->enc dispatchThreadgroups:MTLSizeMake(heads, e->t, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
         fence(e);
     }
-    elems(e, "ink2_mul_sigmoid", (size_t)e->t * heads * hd, 2, (Buf[]){A(g, r->att), A(g, r->gate)}, 0);
+    if (!gated) elems(e, "ink2_mul_sigmoid", (size_t)e->t * heads * hd, 2, (Buf[]){A(g, r->att), A(g, r->gate)}, 0);
     lin(e, W(g, "blk.%u.attn_output.weight", i), &y->o, A(g, r->att), A(g, r->tmp));
 }
 
@@ -473,9 +498,10 @@ static void layer(Enc *e, uint32_t i, uint32_t slot, uint32_t nb, int with_msgs)
         }
     }
     if (with_msgs) {
-        message_gate(e, i, "q", INK2_CTRL_Q, q_in, r->msgs);
-        message_gate(e, i, "k", INK2_CTRL_K, k_in, r->msgs + TH(g));
-        message_gate(e, i, "v", INK2_CTRL_V, v_in, r->msgs + 2 * TH(g));
+        const Gate qkv[3] = {{"q", INK2_CTRL_Q, q_in, r->msgs}, {"k", INK2_CTRL_K, k_in, r->msgs + TH(g)},
+                             {"v", INK2_CTRL_V, v_in, r->msgs + 2 * TH(g)}};
+        if (e->t == 1 && g->t_max >= 3) message_gates(e, i, 3, qkv);
+        else for (int j = 0; j < 3; j++) message_gates(e, i, 1, &qkv[j]);
     }
     const char *norms[3] = {"attn_q_inp_norm", "attn_k_inp_norm", "attn_v_inp_norm"};
     size_t ins[3] = {q_in, k_in, v_in};
@@ -484,23 +510,22 @@ static void layer(Enc *e, uint32_t i, uint32_t slot, uint32_t nb, int with_msgs)
         rms(e, A(g, ins[k]), W(g, "blk.%u.%s.weight", i, c->full[i] ? norms[k] : "attn_norm"), A(g, ins[k]), e->t, H, H, H, c->eps);
     parallel_end(e);
     attention(e, i, slot, k_in, v_in);
+    /* the residual sum: the layer input plus the attention, or, when the input becomes a residual
+     * source (a new block), the attention alone */
+    int restart = i % c->block == 0;
+    parallel_begin(e);
     conv(e, W(g, "blk.%u.attn_post_conv.weight", i), (Buf){nil, 0}, (Buf){g->conv, g->conv_off[2][slot] * sizeof(float)},
-         A(g, r->tmp), A(g, r->a), H, H, 0, 0, 0, 0);
-    uint32_t ns;
-    if (i % c->block == 0) {               /* the layer input becomes a residual source; the sum restarts */
-        copy(e, A(g, r->a), A(g, r->resid), n);
-        ns = states(g, r->blocks, nb, 2, (size_t[]){r->h, r->resid}, st);
-    } else {
-        elems(e, "ink2_add", n, 3, (Buf[]){A(g, r->h), A(g, r->a), A(g, r->resid)}, 0);
-        ns = states(g, r->blocks, nb, 1, (size_t[]){r->resid}, st);
-    }
+         A(g, r->tmp), A(g, r->resid), restart ? (Buf){nil, 0} : A(g, r->h), H, H, 0, 0, 0, 0);
+    if (restart) copy(e, A(g, r->h), Aplus(g, r->blocks, nb * TH(g)), n);
+    parallel_end(e);
+    uint32_t ns = restart ? states(g, r->blocks, nb, 2, (size_t[]){r->h, r->resid}, st)
+                          : states(g, r->blocks, nb, 1, (size_t[]){r->resid}, st);
     depth(e, W(g, "blk.%u.ffn_res_query.weight", i), 1, st, ns, A(g, r->m_in), e->t);
-    if (with_msgs) message_gate(e, i, "ffn", INK2_CTRL_FFN, r->m_in, r->msgs + 3 * TH(g));
+    if (with_msgs) message_gates(e, i, 1, &(Gate){"ffn", INK2_CTRL_FFN, r->m_in, r->msgs + 3 * TH(g)});
     rms(e, A(g, r->m_in), W(g, "blk.%u.ffn_norm.weight", i), A(g, r->x), e->t, H, H, H, c->eps);
     moe(e, i);
     conv(e, W(g, "blk.%u.ffn_post_conv.weight", i), (Buf){nil, 0}, (Buf){g->conv, g->conv_off[3][slot] * sizeof(float)},
-         A(g, r->moe_out), A(g, r->tmp), H, H, 0, 0, 0, 0);
-    elems(e, "ink2_add", n, 3, (Buf[]){A(g, r->resid), A(g, r->tmp), A(g, r->new_h)}, 0);
+         A(g, r->moe_out), A(g, r->h), A(g, r->resid), H, H, 0, 0, 0, 0);   /* the layer's output, in place of its input */
 }
 
 /* ------------------------------------------------------------------ a block of tokens */
@@ -541,8 +566,7 @@ static id<MTLCommandBuffer> encode_block(Ink2Gpu *g, uint32_t T, bool trace) {
             depth(&e, q, 4, st, ns, A(g, r->msgs), T);
         }
         layer(&e, step->layer, step->slot, nb, step->pass > 0);
-        if (step->layer % c->block == 0) { copy(&e, A(g, r->h), Aplus(g, r->blocks, nb * TH(g)), n); nb++; }
-        copy(&e, A(g, r->new_h), A(g, r->h), n);
+        if (step->layer % c->block == 0) nb++;      /* layer() saved its input there */
         if (trace) copy(&e, Aplus(g, r->h, last), Aplus(g, r->trace, k * H), H);
     }
     /* the output head, for the block's last token only */
