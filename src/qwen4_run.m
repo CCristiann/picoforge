@@ -153,10 +153,10 @@ size_t qw4_policy_choose(const QW4Policy *p,size_t kmax) {
     }
     return best;
 }
-void qw4_power_pause(const QW4Run *r,double *avg,double work) {
-    if (r->power<=0 || r->power>=100 || !(work>0) || !isfinite(work)) return;
+void qw4_power_pause(int power,double *avg,double work) {
+    if (power<=0 || power>=100 || !(work>0) || !isfinite(work)) return;
     *avg=*avg>0 ? *avg*0.875+work*0.125 : work;          /* as ds4: 1/8 of each new step */
-    const double pause=*avg*(100.0-r->power)/r->power;
+    const double pause=*avg*(100.0-power)/power;
     struct timespec ts={(time_t)pause,(long)((pause-(double)(time_t)pause)*1e9)};
     while (nanosleep(&ts,&ts) && errno==EINTR && !qw4_stopped) {}
 }
@@ -187,7 +187,7 @@ static void turn(QW4Run *r,const int32_t *tokens,size_t count,QW4TurnOptions o,i
             if (pairs) accumulate(&t->mtp,graph);
         }
         if (o.progress) o.progress(o.print_ctx,start+n,count,0);
-        if (start+n<count) qw4_power_pause(r,&r->power_prefill_avg,qw4_now()-chunk_start);
+        if (start+n<count) qw4_power_pause(r->power,&r->power_prefill_avg,qw4_now()-chunk_start);
     }
     t->prefill_end=qw4_now(); y->dim[0]=1;
     if (qw4_stopped) t->reason="cancelled";
@@ -218,7 +218,7 @@ static void turn(QW4Run *r,const int32_t *tokens,size_t count,QW4TurnOptions o,i
     double step_mark=qw4_now();
     for (uint32_t step=0;step<MAX(o.max_new,1u) && !qw4_stopped;step++) {
         if (step && r->power>0 && r->power<100) {   /* the previous step, then its pause */
-            qw4_power_pause(r,&r->power_decode_avg,qw4_now()-step_mark); step_mark=qw4_now();
+            qw4_power_pause(r->power,&r->power_decode_avg,qw4_now()-step_mark); step_mark=qw4_now();
         }
         if (got==o.stop_after) { t->reason="cancelled"; break; }
         if (o.logfile && fwrite(logits,4,vocab,o.logfile)!=vocab) die("logits write failed");

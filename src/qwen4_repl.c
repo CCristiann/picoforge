@@ -1,50 +1,21 @@
-/* Interactive multi-turn chat, the shape of ds4's prompt (ds4 fc80bd6, MIT,
+/* Interactive multi-turn chat (its loop and commands: chat_loop.c), the shape of ds4's prompt (ds4 fc80bd6, MIT,
  * ds4_cli.c:run_repl/run_chat_turn): the conversation is an array of token
  * IDs, and the graph always holds a prefix transcript[0..next_pos). A new
  * turn renders and appends only its own suffix; a reply is never
  * re-tokenized, so the history is exactly what the model saw. The GDN state
  * cannot rewind to an arbitrary position, so a rollback is reset + replay. */
+#include "chat.h"
 #include "qwen4_run.h"
-#include <ctype.h>
-#include <errno.h>
 #include <stdlib.h>
 #include <unistd.h>
 
 typedef struct {
     QW4Run *r; int32_t *ids, *generated; size_t n;  /* transcript ids[0..n) */
     bool thinking; uint32_t max_new; int32_t im_end; const char *ids_path;
+    const char *path; double load_s;         /* for the summary */
     size_t replays;                          /* resets + replays so far (tests) */
 } Chat;
 
-/* Ctrl+C only raises the cooperative stop flag (checked between appends).
- * SA_RESTART keeps stdout writes and the line read free of EINTR; at the
- * prompt the terminal already drops the typed line, we just redraw. */
-static volatile sig_atomic_t at_prompt;
-/* The prompt: bold cyan on a terminal that shows colors, plain otherwise. */
-static const char *prompt="picoforge> ";
-static void interrupt(int signum) {
-    (void)signum; qw4_stopped=1;
-    if (at_prompt) { ssize_t ignored=write(STDOUT_FILENO,"\n",1); ignored=write(STDOUT_FILENO,prompt,strlen(prompt)); (void)ignored; }
-}
-static void help(void) {
-    puts("Commands:\n"
-         "  /help          Show this help.\n"
-         "  /info          Model, memory and session settings.\n"
-         "  /read FILE     Send a text file as your message (a paste of several lines is one message too).\n"
-         "  /ctx N         New context size (clears the conversation).\n"
-         "  /reset         Start a new conversation.\n"
-         "  /think, /nothink  Reasoning on or off for the next turns.\n"
-         "  /power [N]     GPU duty cycle 1..100 (100: full speed); no N shows it.\n"
-         "  /quit, /exit   Leave (Ctrl+D too).\n"
-         "  Ctrl+C         Stop the reply and come back here.\n"
-         "Anything else is your next chat message.");
-}
-static char *trim(char *s) {
-    while (isspace((unsigned char)*s)) s++;
-    char *end=s+strlen(s);
-    while (end>s && isspace((unsigned char)end[-1])) *--end=0;
-    return s;
-}
 /* The test oracle: the whole conversation as IDs, and how much the graph holds. */
 static void dump_ids(const Chat *ch) {
     if (!ch->ids_path) return;
@@ -169,120 +140,45 @@ static void reply(Chat *ch, size_t added) {
     bool cancelled=!strcmp(t.reason,"cancelled");
     memcpy(ch->ids+total,ch->generated,t.got*sizeof *ch->ids);
     if (t.got || !cancelled) ch->n=total+t.got;
-    double prefill=t.prefill_end-t.prefill_start,decode=t.end-t.decode_start;
-    if (isatty(STDERR_FILENO)) qw4_ui_turn(stderr,r,&t,prefilled,ch->n,cancelled);
-    else fprintf(stderr,"picoforge: prefill %.2f t/s, generation %.2f t/s, context %zu/%u%s\n",
-        prefill>0 ? (double)prefilled/prefill : 0.0,decode>0 && t.got>1 ? (double)(t.got-1)/decode : 0.0,
-        ch->n,r->capacity,cancelled ? " [interrupted]" : "");
+    chat_stats(&(ChatStats){.prefilled=prefilled,.generated=t.got,.used=ch->n,.capacity=r->capacity,
+        .prefill_s=t.prefill_end-t.prefill_start,.decode_s=t.end-t.decode_start,
+        .accepted=r->mtp && t.proposed ? (double)t.accepted/(double)t.proposed : -1,.cancelled=cancelled});
     dump_ids(ch);
 }
-/* Text file as one message: bounded, NUL-free (UTF-8 is checked by the
- * renderer). Errors are reported, never fatal. */
-static char *read_file(const char *path) {
-    FILE *f=fopen(path,"rb");
-    if (!f) { fprintf(stderr,"picoforge: cannot open %s: %s\n",path,strerror(errno)); return NULL; }
-    size_t limit=4u<<20; char *text=malloc(limit+1); if (!text) die("file allocation");
-    size_t n=fread(text,1,limit+1,f); bool bad=ferror(f) || n>limit || memchr(text,0,n); fclose(f);
-    if (bad) { fprintf(stderr,"picoforge: %s must be NUL-free text <= 4 MiB\n",path); free(text); return NULL; }
-    text[n]=0; return text;
+/* ---- the chat's operations (chat.h) */
+static void summary(void *ctx, FILE *f, bool color) {
+    Chat *ch=ctx; qw4_ui_summary(f,ch->r,ch->path,ch->thinking,ch->load_s,color);
 }
-/* A paste arrives as one message. A terminal in bracketed-paste mode (turned on below) wraps
- * it in ESC[200~ ... ESC[201~; the lines up to the end marker join the first one, and the
- * markers go. Returns the text (owned), or NULL past 4 MiB. */
-static const char paste_open[]="\x1b[200~",paste_close[]="\x1b[201~";
-static void drop_all(char *s, const char *what) {
-    size_t n=strlen(what);
-    for (char *at; (at=strstr(s,what));) memmove(at,at+n,strlen(at+n)+1);
-}
-static char *read_paste(const char *first, FILE *in) {
-    size_t n=strlen(first),cap=n+1; char *all=malloc(cap),*line=NULL; size_t line_cap=0;
-    if (!all) die("paste allocation");
-    memcpy(all,first,n+1);
-    while (!strstr(all,paste_close)) {
-        ssize_t got=getline(&line,&line_cap,in);
-        if (got<0) break;
-        if (n+(size_t)got>(4u<<20)) { fprintf(stderr,"picoforge: paste longer than 4 MiB\n"); free(all); free(line); return NULL; }
-        if (n+(size_t)got+1>cap) { cap=2*(n+(size_t)got+1); char *grown=realloc(all,cap); if (!grown) die("paste allocation"); all=grown; }
-        memcpy(all+n,line,(size_t)got+1); n+=(size_t)got;
-    }
-    free(line);
-    drop_all(all,paste_open); drop_all(all,paste_close);
-    return all;
-}
-static void paste_off(void) { fputs("\x1b[?2004l",stdout); fflush(stdout); }
-static void forget(Chat *ch) {
-    Qwen4Error e; qw4_check(qwen4_gpu_forward_reset(ch->r->graph,&e),&e);
+static void message(void *ctx, const char *text) { size_t added=user_turn(ctx,text); if (added) reply(ctx,added); }
+static void think(void *ctx, bool on) { ((Chat *)ctx)->thinking=on; }
+static void forget(void *ctx) {
+    Chat *ch=ctx; Qwen4Error e; qw4_check(qwen4_gpu_forward_reset(ch->r->graph,&e),&e);
     ch->n=0; ch->r->last_count=0; dump_ids(ch);
 }
-/* A new graph for N tokens. The old one goes first, so peak memory does not
+static void power_changed(void *ctx) { QW4Run *r=((Chat *)ctx)->r; r->power_prefill_avg=r->power_decode_avg=0; }
+/* A new graph for n tokens. The old one goes first, so peak memory does not
  * double; the model weights stay mapped. */
-static void resize(Chat *ch, const char *arg) {
-    char *end; errno=0; unsigned long n=strtoul(arg,&end,10);
-    uint32_t top=ch->r->c->max_positions<QWEN4_MAX_CONTEXT ? ch->r->c->max_positions : QWEN4_MAX_CONTEXT;
-    if (errno || end==arg || *end || n<2 || n>top) { fprintf(stderr,"picoforge: /ctx needs N in [2,%u]\n",top); return; }
-    qw4_run_graph(ch->r,(uint32_t)n);
+static void resize(void *ctx, uint32_t n) {
+    Chat *ch=ctx;
+    qw4_run_graph(ch->r,n);
     int32_t *ids=realloc(ch->ids,n*sizeof *ids); if (!ids) die("transcript allocation"); ch->ids=ids;
     ids=realloc(ch->generated,n*sizeof *ids); if (!ids) die("transcript allocation"); ch->generated=ids;
     ch->n=0; dump_ids(ch);
-    printf("Context %lu tokens, graph buffers %.1f MiB. New conversation.\n",n,
+    printf("Context %u tokens, graph buffers %.1f MiB. New conversation.\n",n,
         (double)qwen4_gpu_forward_bytes(ch->r->graph)/1048576.0);
 }
 int qw4_repl(QW4Run *r, const char *path, double load_s, bool thinking, uint32_t max_new, const char *ids_path) {
-    Chat ch={.r=r,.thinking=thinking,.max_new=max_new,.ids_path=ids_path,.im_end=-1};
+    Chat ch={.r=r,.thinking=thinking,.max_new=max_new,.ids_path=ids_path,.im_end=-1,.path=path,.load_s=load_s};
     ch.ids=malloc((size_t)r->capacity*sizeof *ch.ids); ch.generated=malloc((size_t)r->capacity*sizeof *ch.ids);
     if (!ch.ids || !ch.generated) die("transcript allocation");
     Qwen4Error e; size_t one=0; int32_t probe[2];
     if (qwen4_encode(r->tok,(Qwen4Bytes){(const uint8_t *)"<|im_end|>",10},probe,2,&one,&e) || one!=1)
         die("the chat needs <|im_end|> as a single token");   /* the turn-closing rule relies on it */
     ch.im_end=probe[0];
-    struct sigaction action={0},old; action.sa_handler=interrupt; action.sa_flags=SA_RESTART;
-    sigemptyset(&action.sa_mask); if (sigaction(SIGINT,&action,&old)) die("cannot install Ctrl+C handler");
-    bool tty=isatty(STDIN_FILENO),color=tty && isatty(STDOUT_FILENO); char *line=NULL; size_t cap=0;
-    if (color) prompt="\x1b[1;38;5;81m\xe2\x80\xba\x1b[0m ";   /* "› " */
-    if (tty) qw4_ui_summary(stdout,r,path,ch.thinking,load_s,color);
-    if (color) { fputs("\x1b[?2004h",stdout); atexit(paste_off); }   /* bracketed paste, off again at any exit */
-    for (;;) {
-        if (tty) { fputs(prompt,stdout); fflush(stdout); }
-        at_prompt=tty; errno=0;
-        ssize_t got=getline(&line,&cap,stdin);
-        at_prompt=0;
-        if (got<0 && errno==EINTR) { clearerr(stdin); continue; }
-        if (got<0) break;
-        if (got>(4<<20)) { fprintf(stderr,"picoforge: line longer than 4 MiB\n"); continue; }
-        if (!strncmp(line,paste_open,strlen(paste_open))) {   /* a paste is text, even if it starts with '/' */
-            char *text=read_paste(line,stdin),*msg=text ? trim(text) : NULL;
-            size_t added=msg && *msg ? user_turn(&ch,msg) : 0;
-            if (added) reply(&ch,added);
-            free(text); fflush(stdout);
-            continue;
-        }
-        char *cmd=trim(line);
-        if (!*cmd) continue;
-        if (!strcmp(cmd,"/help")) help();
-        else if (!strcmp(cmd,"/info")) qw4_ui_summary(stdout,r,path,ch.thinking,load_s,color);
-        else if (!strcmp(cmd,"/quit") || !strcmp(cmd,"/exit")) break;
-        else if (!strcmp(cmd,"/think") || !strcmp(cmd,"/nothink")) {
-            ch.thinking=!strcmp(cmd,"/think"); printf("Thinking %s.\n",ch.thinking ? "on" : "off");
-        }
-        else if (!strcmp(cmd,"/reset")) { forget(&ch); puts("New conversation."); }
-        else if (!strncmp(cmd,"/power",6) && (!cmd[6] || isspace((unsigned char)cmd[6]))) {
-            const char *arg=trim(cmd+6); char *end; errno=0; long n=*arg ? strtol(arg,&end,10) : r->power;
-            if (*arg && (errno || *end || n<1 || n>100)) fprintf(stderr,"picoforge: /power needs N in [1,100]\n");
-            else { r->power=(int)n; r->power_prefill_avg=r->power_decode_avg=0; printf("Power: %d%%.\n",r->power); }
-        }
-        else if (!strncmp(cmd,"/ctx",4) && (!cmd[4] || isspace((unsigned char)cmd[4]))) resize(&ch,trim(cmd+4));
-        else if (!strncmp(cmd,"/read",5) && (!cmd[5] || isspace((unsigned char)cmd[5]))) {
-            char *text=*trim(cmd+5) ? read_file(trim(cmd+5)) : NULL;
-            if (!cmd[5]) fprintf(stderr,"picoforge: /read needs a file path\n");
-            size_t added=text ? user_turn(&ch,text) : 0;
-            if (added) reply(&ch,added);
-            free(text);
-        }
-        else if (*cmd=='/') fprintf(stderr,"picoforge: unknown command %s (try /help)\n",cmd);
-        else { size_t added=user_turn(&ch,cmd); if (added) reply(&ch,added); }
-        fflush(stdout);   /* a piped stdout is fully buffered: show command output now */
-    }
-    if (tty) fputc('\n',stdout);
-    sigaction(SIGINT,&old,NULL); free(line); free(ch.ids); free(ch.generated);
+    chat_loop(&(ChatEngine){.ctx=&ch,.min_context=2,
+        .max_context=r->c->max_positions<QWEN4_MAX_CONTEXT ? r->c->max_positions : QWEN4_MAX_CONTEXT,
+        .power=&r->power,.summary=summary,.message=message,.think=think,.reset=forget,.resize=resize,
+        .power_changed=power_changed});
+    free(ch.ids); free(ch.generated);
     return 0;
 }
