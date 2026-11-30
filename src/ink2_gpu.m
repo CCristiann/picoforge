@@ -67,6 +67,10 @@ struct Ink2Gpu {
     const char *pnames[64];
     void *pstates[64];
     size_t npipes;
+    /* PICOFORGE_INK2_PROFILE: GPU time per stage (kernel, and the weight of a dense product) */
+    bool profile;
+    const char *weight;                          /* the last W() name, for the stage's label */
+    NSMutableDictionary<NSString *, NSMutableArray<id<MTLCommandBuffer>> *> *stages;
 };
 
 static size_t pad16(size_t n) { return (n + 15) / 16 * 16; }
@@ -157,9 +161,30 @@ static void carve(const Ink2Config *c, uint32_t t, uint32_t blocks, size_t steps
 /* A concurrent compute encoder: dispatches only wait on each other at barriers. fence() follows
  * every dispatch (the serial semantics) except inside a parallel group, which the code opens around
  * dispatches that read the same inputs and write disjoint outputs, and closes with one barrier. */
-typedef struct { Ink2Gpu *g; id<MTLComputeCommandEncoder> enc; uint32_t t; int parallel; } Enc;
+typedef struct { Ink2Gpu *g; id<MTLComputeCommandEncoder> enc; uint32_t t; int parallel; id<MTLCommandBuffer> cb; NSString *label; } Enc;
 
-static void fence(Enc *e) { if (!e->parallel) [e->enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+static Enc enc_open(Ink2Gpu *g, uint32_t t) {
+    id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+    return (Enc){g, [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent], t, 0, cb, nil};
+}
+/* Profile: a stage (what runs between two barriers) is a command buffer of its own, so its GPU time
+ * can be read. A whole run is slower this way; the stages' sum is close to a normal block's time. */
+static void stage_end(Enc *e) {
+    Ink2Gpu *g = e->g;
+    [e->enc endEncoding];
+    [e->cb commit];
+    if (e->label) {
+        if (!g->stages[e->label]) g->stages[e->label] = [NSMutableArray array];
+        [g->stages[e->label] addObject:e->cb];
+    }
+    Enc next = enc_open(g, e->t);
+    e->enc = next.enc; e->cb = next.cb; e->label = nil;
+}
+static void fence(Enc *e) {
+    if (e->parallel) return;
+    if (e->g->profile) stage_end(e);
+    else [e->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
 static void parallel_begin(Enc *e) { e->parallel = 1; }
 static void parallel_end(Enc *e) { e->parallel = 0; fence(e); }
 
@@ -175,6 +200,7 @@ static uint64_t fnv(const char *s) {
 
 static Buf W(Ink2Gpu *g, const char *fmt, ...) {
     char name[128];
+    g->weight = fmt;
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(name, sizeof name, fmt, ap);
@@ -195,6 +221,10 @@ static id<MTLComputePipelineState> pipeline(Ink2Gpu *g, const char *kernel) {
 }
 
 static void bind(Enc *e, const char *kernel, int nbuf, const Buf *bufs, const void *args, size_t len) {
+    if (e->g->profile) {
+        if (!e->label) e->label = [NSString stringWithFormat:@"%s %s", kernel, e->g->weight ? e->g->weight : ""];
+        e->g->weight = NULL;
+    }
     [e->enc setComputePipelineState:pipeline(e->g, kernel)];
     for (int i = 0; i < nbuf; i++) [e->enc setBuffer:bufs[i].b offset:bufs[i].off atIndex:(NSUInteger)i];
     if (args) [e->enc setBytes:args length:len atIndex:(NSUInteger)nbuf];
@@ -537,8 +567,7 @@ static id<MTLCommandBuffer> encode_block(Ink2Gpu *g, uint32_t T, bool trace) {
     const Regions *r = &g->r;
     uint32_t H = c->hidden, nb = 0, pre_nb = 0, prev_nb = 0;
     size_t n = (size_t)T * H, last = (size_t)(T - 1) * H, st[MAX_STATES];
-    id<MTLCommandBuffer> cb = [g->queue commandBuffer];
-    Enc e = {g, [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent], T, 0};
+    Enc e = enc_open(g, T);
     struct { uint32_t n; float value; } ea = {H, 0};
     bind(&e, "ink2_embed_t", 3, (Buf[]){W(g, "token_embd.weight"), (Buf){g->tokens, 0}, A(g, r->tmp)}, &ea, sizeof ea);
     [e.enc dispatchThreads:MTLSizeMake(H, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -578,7 +607,24 @@ static id<MTLCommandBuffer> encode_block(Ink2Gpu *g, uint32_t T, bool trace) {
     lin(&e, W(g, "output.weight"), &m->output, A(g, r->x), A(g, r->logits));
     elems(&e, "ink2_softcap", c->vocab_unpadded, 1, (Buf[]){A(g, r->logits)}, c->logit_softcap);
     [e.enc endEncoding];
-    return cb;
+    return e.cb;
+}
+
+/* the GPU time of each stage of the block that just finished, largest first, then forget them */
+static void print_profile(Ink2Gpu *g, uint32_t T) {
+    NSMutableDictionary<NSString *, NSNumber *> *ms = [NSMutableDictionary dictionary];
+    double total = 0;
+    for (NSString *k in g->stages) {
+        double sum = 0;
+        for (id<MTLCommandBuffer> cb in g->stages[k]) sum += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        ms[k] = @(sum);
+        total += sum;
+    }
+    fprintf(stderr, "ink2 profile: T %u, %.1f ms\n", T, total);
+    for (NSString *k in [ms keysSortedByValueUsingComparator:^(NSNumber *a, NSNumber *b) { return [b compare:a]; }])
+        fprintf(stderr, "  %8.1f ms %5.1f%% %5lu x  %s\n", ms[k].doubleValue, 100 * ms[k].doubleValue / total,
+                (unsigned long)g->stages[k].count, k.UTF8String);
+    [g->stages removeAllObjects];
 }
 
 static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *logits, float *trace) {
@@ -589,19 +635,20 @@ static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *l
         id<MTLCommandBuffer> cb = g->next;
         bool reused = cb && T == 1 && !trace && g->next_pos == g->pos;
         g->next = nil;                              /* an unused pre-encoded buffer is dropped, never committed */
+        memcpy(g->tokens.contents, tokens, T * sizeof *tokens);   /* the previous block has finished reading them */
         if (!reused) cb = encode_block(g, T, trace != NULL);
         CFAbsoluteTime encoded = CFAbsoluteTimeGetCurrent();
-        memcpy(g->tokens.contents, tokens, T * sizeof *tokens);   /* the previous block has finished reading them */
         [cb commit];
         uint32_t pos0 = g->pos;
         g->pos += T;
         /* a caller that wanted logits samples a token and decodes it next: encode that token's
          * buffer now, hidden behind this one's GPU time (~0.9 ms of CPU per token) */
-        if (logits && !trace && g->pos < g->n_ctx && !getenv("PICOFORGE_INK2_NO_PREENCODE")) {
+        if (logits && !trace && g->pos < g->n_ctx && !g->profile && !getenv("PICOFORGE_INK2_NO_PREENCODE")) {
             g->next = encode_block(g, 1, false);
             g->next_pos = g->pos;
         }
         [cb waitUntilCompleted];
+        if (g->profile) print_profile(g, T);
         if (getenv("PICOFORGE_INK2_TIMING"))      /* where a block's time goes: CPU encoding, GPU work */
             fprintf(stderr, "ink2 timing: T %u, encode %.2f ms%s, GPU %.2f ms, wall %.2f ms\n", T, (encoded - began) * 1e3,
                     reused ? " (pre-encoded)" : "", (cb.GPUEndTime - cb.GPUStartTime) * 1e3, (CFAbsoluteTimeGetCurrent() - began) * 1e3);
@@ -696,6 +743,8 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
         *out = NULL;
         Ink2Gpu *g = calloc(1, sizeof *g);
         if (!g) return fail(err, cap, "ink2 gpu: out of memory");
+        g->profile = getenv("PICOFORGE_INK2_PROFILE") != NULL;
+        g->stages = [NSMutableDictionary dictionary];
         const Ink2Config *c = &m->c;
         g->m = m;
         g->n_ctx = n_ctx;
@@ -873,6 +922,6 @@ void ink2_gpu_close(Ink2Gpu *g) {
     for (int j = 0; j < 4; j++) free(g->conv_off[j]);
     g->act = nil; g->kv = nil; g->conv = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
     g->packed = nil;
-    g->pipes = nil; g->queue = nil; g->dev = nil; g->next = nil;
+    g->stages = nil; g->pipes = nil; g->queue = nil; g->dev = nil; g->next = nil;
     free(g);
 }
