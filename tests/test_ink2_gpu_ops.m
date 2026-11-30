@@ -196,7 +196,8 @@ static void check_tiles(const Ink2Config *c, const Ink2Layer *y, const ExpertWei
 
 /* The prefill attention (wide heads, whole key chunks read in place: the fixture's 16-wide heads take
  * neither path) against the simple kernel, with the ring wrapping and bias extents that end inside a
- * group of 4 keys. Keeping the scores, in one dispatch or in batches, must not change a bit. */
+ * group of 4 keys. Keeping all the scores, in one dispatch or in batches, or only the first 64 keys',
+ * must not change a bit. */
 static void check_attention(void) {
     enum { HEADS = 6, KV = 2, HD = 64, T = 70, REL = 5, AQ_ = 32 };
     struct { uint32_t pos0, window, full, cap, extent; } cases[] = {
@@ -215,11 +216,11 @@ static void check_attention(void) {
         if (!full && keys > cases[n].window + AQ_ - 1) keys = cases[n].window + AQ_ - 1;
         uint32_t room = (keys + 63) / 64 * 64;
         id<MTLBuffer> kept = floats(NULL, (size_t)(T + AQ_) * HEADS * room);
-        id<MTLBuffer> outs[4];
-        for (int v = 0; v < 4; v++) {             /* 0: simple; 1: scores twice; 2: kept; 3: kept, 32 tokens at a time */
+        id<MTLBuffer> outs[5];
+        for (int v = 0; v < 5; v++) {   /* 0: simple; 1: scores twice; 2: kept; 3: kept, 32 tokens at a time; 4: 64 keys' kept */
             outs[v] = floats(NULL, nq);
             struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t, t_first, stride; } a = {
-                HEADS, KV, HD, pos0, cases[n].window, full, cap, ext, REL, T, 0, v > 1 ? room : 0};
+                HEADS, KV, HD, pos0, cases[n].window, full, cap, ext, REL, T, 0, v == 4 ? 64 : v > 1 ? room : 0};
             uint32_t step = v == 3 ? AQ_ : T;
             id<MTLBuffer> __strong *in = b, out = outs[v];     /* blocks cannot capture arrays */
             for (; a.t_first < T; a.t_first += step) {
@@ -236,7 +237,8 @@ static void check_attention(void) {
         char what[80];
         snprintf(what, sizeof what, "attention %s pos %u extent %u", full ? "full" : "sliding", pos0, ext);
         report(what, outs[1].contents, outs[0].contents, nq);
-        int same = !memcmp(outs[1].contents, outs[2].contents, nq * sizeof(float)) && !memcmp(outs[1].contents, outs[3].contents, nq * sizeof(float));
+        int same = 1;
+        for (int v = 2; v < 5; v++) same = same && !memcmp(outs[1].contents, outs[v].contents, nq * sizeof(float));
         printf("%-44s kept scores: %s\n", what, same ? "the same bits ok" : "other bits FAIL");
         failures += !same;
     }
