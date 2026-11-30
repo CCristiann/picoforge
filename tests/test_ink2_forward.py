@@ -90,18 +90,26 @@ class TinyForwardTests(unittest.TestCase):
         torch.manual_seed(0)
         ids = torch.randint(0, 300, (40,)).tolist()
         cpu = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids))
-        for block, expert64 in ((7, False), (16, False), (40, False), (40, True)):
-            if expert64:                       # the 64-row expert tiles, which a fixture block never reaches by itself
-                os.environ["PICOFORGE_INK2_EXPERT64"] = "1"
+        # the default tiles, then every tile size: a fixture block alone would not reach the long blocks' ones
+        tiles = [{}, *({"PICOFORGE_INK2_EXPERT_TILE": r} for r in ("8", "16", "32", "64")), *({"PICOFORGE_INK2_DENSE_TILE": r} for r in ("16", "64"))]
+        runs = [(b, {}) for b in (7, 16)] + [(40, t) for t in tiles]
+        same = []
+        for block, env in runs:
+            os.environ.update(env)
             try:
                 argmax, logits, trace = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, 1, block=block)
             finally:
-                os.environ.pop("PICOFORGE_INK2_EXPERT64", None)
+                for k in env:
+                    os.environ.pop(k)
+            if block == 40:
+                same.append(logits[0])
             self.assertLess(np.abs(logits[0] - cpu[1][-1]).max(), 1e-4, f"block {block}")
             self.assertEqual(argmax[-1], cpu[0][-1])
             for k in range(len(cpu[2])):
                 e = np.abs(trace[k] - cpu[2][k]).max() / max(1.0, np.abs(cpu[2][k]).max())
                 self.assertLess(e, 1e-5, f"block {block}, application {k}: relative {e}")
+        for other in same[1:]:                       # the tile size never changes a bit
+            np.testing.assert_array_equal(other, same[0])
 
 
 @unittest.skipUnless(os.environ.get("INK2_REAL") == "1" and REAL.exists() and ORACLE.exists(),

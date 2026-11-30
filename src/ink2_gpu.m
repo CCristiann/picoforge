@@ -13,6 +13,7 @@
 #include "ink2_gpu.h"
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +46,11 @@ struct Ink2Gpu {
      * one (it reads its token id from `tokens` when it runs); valid only at position next_pos */
     id<MTLCommandBuffer> next;
     uint32_t next_pos;
+    /* keeps the buffers ready for the GPU while in use (start_keepalive) */
+    id residency;                                /* id<MTLResidencySet>, or nil */
+    dispatch_queue_t keep_queue;
+    dispatch_source_t keep_timer;
+    _Atomic uint64_t last_use;                   /* CLOCK_UPTIME_RAW, ns */
     /* host-side lookups, built once: weight name -> binding (open addressing, FNV-1a) and kernel
      * name -> pipeline (keyed by the literal's address). A linear strcmp over 733 tensors per
      * dispatch and an NSString per pipeline lookup cost ~2 ms of CPU per decoded token. */
@@ -54,6 +60,8 @@ struct Ink2Gpu {
     void *pstates[64];
     size_t npipes;
 };
+
+static uint64_t uptime_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
 static int fail(char *err, size_t cap, const char *fmt, ...) {
     va_list ap;
@@ -147,6 +155,14 @@ static void elems(Enc *e, const char *kernel, size_t n, int nbuf, const Buf *buf
 }
 static void copy(Enc *e, Buf src, Buf dst, size_t n) { elems(e, "ink2_copy", n, 2, (Buf[]){src, dst}, 0); }
 
+/* The rows of a prefill tile. The GPU computes the empty rows of a tile too, so a short block takes
+ * smaller tiles (14 tokens: GPU 284 ms with 64 dense and 32 expert rows, 156 ms with 16 and 8;
+ * bench/ink2/l6_prefill_20261130). The result is the same bits. `env` overrides it (A/B). */
+static uint32_t tile_rows(const char *env, uint32_t rows) {
+    const char *v = getenv(env);
+    return v ? (uint32_t)atoi(v) : rows;
+}
+
 /* Y[t] = W X[t] for the block's T rows: matvec for one token, a Neural Accelerator GEMM for more */
 static void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
     if (e->t == 1) {
@@ -160,7 +176,11 @@ static void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
         if (getenv("PICOFORGE_INK2_GEMM32"))      /* the 32-token tile (A/B) */
             go(e, "ink2_gemm", MTLSizeMake((shape->rows + 63) / 64, (e->t + 31) / 32, 1), 128, 3, (Buf[]){w, x, y}, &a, sizeof a);
         else
-            go(e, "ink2_gemm64", MTLSizeMake((shape->rows + 63) / 64, (e->t + 63) / 64, 1), 128, 3, (Buf[]){w, x, y}, &a, sizeof a);
+{
+            uint32_t m = tile_rows("PICOFORGE_INK2_DENSE_TILE", e->t <= 512 ? 16 : 64);
+            go(e, m == 16 ? "ink2_gemm16" : "ink2_gemm64", MTLSizeMake((shape->rows + 63) / 64, (e->t + m - 1) / m, 1), 128, 3,
+               (Buf[]){w, x, y}, &a, sizeof a);
+        }
     }
 }
 
@@ -337,19 +357,23 @@ static void moe(Enc *e, uint32_t i) {
         return;
     }
     /* prefill: pairs grouped by expert, grouped GEMMs, then each token's k experts in slot order */
-    /* tiles of 32 rows: 64-row tiles measured slower (3668-token prompt, 2048 blocks, AC: 354 vs 340
-     * tok/s; rows per expert vary a lot, so bigger tiles carry more empty rows); PICOFORGE_INK2_EXPERT64
-     * keeps them for A/B */
-    uint32_t rows = getenv("PICOFORGE_INK2_EXPERT64") ? 64 : 32;
+    /* long blocks: tiles of 32 rows, 64 measured slower (3668-token prompt, 2048 blocks, AC: 354 vs
+     * 340 tok/s; rows per expert vary a lot, so bigger tiles carry more empty rows) */
+    uint32_t rows = tile_rows("PICOFORGE_INK2_EXPERT_TILE", e->t <= 64 ? 8 : e->t <= 512 ? 16 : 32);
+    if (rows != 8 && rows != 16 && rows != 64) rows = 32;
+    const char *gate_kernel = rows == 8 ? "ink2_expert_gate_up_batch8" : rows == 16 ? "ink2_expert_gate_up_batch16"
+                            : rows == 64 ? "ink2_expert_gate_up_batch64" : "ink2_expert_gate_up_batch";
+    const char *down_kernel = rows == 8 ? "ink2_expert_down_batch8" : rows == 16 ? "ink2_expert_down_batch16"
+                            : rows == 64 ? "ink2_expert_down_batch64" : "ink2_expert_down_batch";
     struct { uint32_t pairs, experts, tile_rows; } gra = {e->t * K, E, rows};
     Buf grp = {g->group, 0}, ord = {g->order, 0}, whr = {g->where, 0};
     go(e, "ink2_group", MTLSizeMake(1, 1, 1), 128, 4, (Buf[]){ids, grp, ord, whr}, &gra, sizeof gra);
     uint32_t tiles = (e->t * K + rows - 1) / rows + E;           /* an upper bound; the kernels read the real count */
     ExpertGemmArgs gga = {y->gate_up.type, 2 * F, H, E, K, gbytes, c->gate_softcap, c->up_softcap};
-    go(e, rows == 64 ? "ink2_expert_gate_up_batch64" : "ink2_expert_gate_up_batch", MTLSizeMake((F + 63) / 64, tiles, 1), 128, 6,
+    go(e, gate_kernel, MTLSizeMake((F + 63) / 64, tiles, 1), 128, 6,
        (Buf[]){gw, gf, grp, ord, A(g, r->x), A(g, r->act)}, &gga, sizeof gga);
     ExpertGemmArgs dga = {y->down.type, H, F, E, K, dbytes, c->gate_softcap, c->up_softcap};
-    go(e, rows == 64 ? "ink2_expert_down_batch64" : "ink2_expert_down_batch", MTLSizeMake((H + 63) / 64, tiles, 1), 128, 5,
+    go(e, down_kernel, MTLSizeMake((H + 63) / 64, tiles, 1), 128, 5,
        (Buf[]){dw, df, grp, A(g, r->act), A(g, r->ypair)}, &dga, sizeof dga);
     struct { uint32_t t, n, k; } ca = {e->t, H, K};
     bind(e, "ink2_expert_combine", 4, (Buf[]){A(g, r->ypair), whr, A(g, r->weights), A(g, r->moe_out)}, &ca, sizeof ca);
@@ -473,6 +497,7 @@ static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *l
     @autoreleasepool {
         const Ink2Config *c = &g->m->c;
         CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+        atomic_store(&g->last_use, uptime_ns());
         id<MTLCommandBuffer> cb = g->next;
         bool reused = cb && T == 1 && !trace && g->next_pos == g->pos;
         g->next = nil;                              /* an unused pre-encoded buffer is dropped, never committed */
@@ -531,7 +556,51 @@ static const char *const KERNELS[] = {
     "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
     "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
     "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16",
-    "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1"};
+    "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16",
+    "ink2_expert_gate_up_batch16", "ink2_expert_gate_up_batch8", "ink2_expert_down_batch16", "ink2_expert_down_batch8"};
+
+/* About 2 s after the last command buffer the system no longer keeps the buffers ready for the GPU,
+ * and the next one waits ~200 ms for them: most chat turns did. A residency set on the queue, or one
+ * requestResidency, do not prevent it; a request every 0.5 s does (wait ~10 ms after 25 s idle). It
+ * stops KEEP_S after the last block, so an unused chat gives the memory back. Not used when the
+ * model and its buffers are over 85% of the GPU budget (as for the qwen4 engine). */
+enum { KEEP_S = 180 };
+static void start_keepalive(Ink2Gpu *g) {
+    if (@available(macOS 15.0, *)) {
+        NSError *e = nil;
+        id<MTLResidencySet> set = [g->dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
+        if (!set) return;
+        const GgufPlan *plan = gpu_weights_plan(g->store);
+        for (size_t i = 0; i < plan->weight_count; i++) {
+            id<MTLBuffer> b = (__bridge id<MTLBuffer>)gpu_weights_buffer(g->store, &plan->weights[i]);
+            if (![set containsAllocation:b]) [set addAllocation:b];
+        }
+        for (id<MTLBuffer> b in @[g->act, g->kv, g->conv]) [set addAllocation:b];
+        [set commit];
+        [g->queue addResidencySet:set];
+        g->residency = set;
+        atomic_store(&g->last_use, uptime_ns());
+        g->keep_queue = dispatch_queue_create("picoforge.ink2.keepalive", DISPATCH_QUEUE_SERIAL);
+        g->keep_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g->keep_queue);
+        dispatch_source_set_timer(g->keep_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
+        dispatch_source_set_event_handler(g->keep_timer, ^{
+            if (uptime_ns() - atomic_load(&g->last_use) < KEEP_S * (uint64_t)NSEC_PER_SEC) [set requestResidency];
+        });
+        dispatch_resume(g->keep_timer);
+    }
+}
+
+static void stop_keepalive(Ink2Gpu *g) {
+    if (!g->keep_timer) return;
+    dispatch_source_cancel(g->keep_timer);
+    dispatch_sync(g->keep_queue, ^{});           /* a request in flight finishes before g goes */
+    if (@available(macOS 15.0, *)) {
+        id<MTLResidencySet> set = g->residency;
+        [set endResidency];
+        [g->queue removeResidencySet:set];
+    }
+    g->keep_timer = nil; g->keep_queue = nil; g->residency = nil;
+}
 
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t cap) {
     @autoreleasepool {
@@ -617,6 +686,7 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
             ink2_gpu_close(g);
             return fail(err, cap, "ink2 gpu: buffers");
         }
+        if (need <= 0.85 * budget && !getenv("PICOFORGE_INK2_NO_KEEPALIVE")) start_keepalive(g);
         *out = g;
     }
     return 0;
@@ -637,6 +707,7 @@ void ink2_gpu_memory(const Ink2Gpu *g, uint64_t *in_use, uint64_t *budget) {
 
 void ink2_gpu_close(Ink2Gpu *g) {
     if (!g) return;
+    stop_keepalive(g);
     if (g->store) gpu_weights_close(g->store);
     free(g->wtab);
     free(g->k_off); free(g->v_off);

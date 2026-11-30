@@ -109,12 +109,16 @@ int main(int argc, char **argv) {
                 for (uint32_t t = 0; t < T; t++) ink2_matvec(gm[k].w, xt + (size_t)t * Kd, want + (size_t)t * N);
                 id<MTLBuffer> xb = floats(xt, (size_t)T * Kd), yb = floats(NULL, (size_t)T * N);
                 GemmArgs ga = {T, N, Kd, gm[k].w->type, Kd, N};
-                run(pgemm, ^(id<MTLComputeCommandEncoder> enc) {
-                    [enc setBuffer:wb offset:off atIndex:0]; [enc setBuffer:xb offset:0 atIndex:1];
-                    [enc setBuffer:yb offset:0 atIndex:2]; [enc setBytes:&ga length:sizeof ga atIndex:3];
-                }, MTLSizeMake((N + 63) / 64, (T + 31) / 32, 1), 128);
-                snprintf(what, sizeof what, "gemm T=%u %s", T, name);
-                report(what, yb.contents, want, (size_t)T * N);
+                for (uint32_t tile = 16; tile <= 64; tile *= 2) {          /* the tile sizes the host picks */
+                    memset(yb.contents, 0x7f, yb.length);
+                    run(tile == 16 ? kernel_pipe("ink2_gemm16") : tile == 64 ? kernel_pipe("ink2_gemm64") : pgemm,
+                        ^(id<MTLComputeCommandEncoder> enc) {
+                        [enc setBuffer:wb offset:off atIndex:0]; [enc setBuffer:xb offset:0 atIndex:1];
+                        [enc setBuffer:yb offset:0 atIndex:2]; [enc setBytes:&ga length:sizeof ga atIndex:3];
+                    }, MTLSizeMake((N + 63) / 64, (T + tile - 1) / tile, 1), 128);
+                    snprintf(what, sizeof what, "gemm%u T=%u %s", tile, T, name);
+                    report(what, yb.contents, want, (size_t)T * N);
+                }
                 free(xt); free(want);
             }
             for (int k = 0; k < 3; k++) {
@@ -221,34 +225,36 @@ int main(int argc, char **argv) {
                     [enc setBuffer:lb offset:0 atIndex:0]; [enc setBuffer:bias offset:boff atIndex:1];
                     [enc setBuffer:idb2 offset:0 atIndex:2]; [enc setBuffer:wb2 offset:0 atIndex:3]; [enc setBytes:&ra length:sizeof ra atIndex:4];
                 }, MTLSizeMake((T2 + 63) / 64, 1, 1), 64);
-                GroupArgs gra = {T2 * K, E, 32};
-                run(kernel_pipe("ink2_group"), ^(id<MTLComputeCommandEncoder> enc) {
-                    [enc setBuffer:idb2 offset:0 atIndex:0]; [enc setBuffer:grp offset:0 atIndex:1];
-                    [enc setBuffer:ord offset:0 atIndex:2]; [enc setBuffer:whr offset:0 atIndex:3]; [enc setBytes:&gra length:sizeof gra atIndex:4];
-                }, MTLSizeMake(1, 1, 1), 128);
-                uint32_t tiles = ((uint32_t *)grp.contents)[2 * E + 1];
-                ExpertGemmArgs gga = {y->gate_up.type, 2 * F, H, E, K, gbytes, c->gate_softcap, c->up_softcap};
-                run(kernel_pipe("ink2_expert_gate_up_batch"), ^(id<MTLComputeCommandEncoder> enc) {
-                    [enc setBuffer:gw offset:goff atIndex:0]; [enc setBuffer:(gf ? gf : gw) offset:(gf ? foff : 0) atIndex:1];
-                    [enc setBuffer:grp offset:0 atIndex:2]; [enc setBuffer:ord offset:0 atIndex:3]; [enc setBuffer:xb2 offset:0 atIndex:4];
-                    [enc setBuffer:actb2 offset:0 atIndex:5]; [enc setBytes:&gga length:sizeof gga atIndex:6];
-                }, MTLSizeMake((F + 63) / 64, tiles, 1), 128);
-                ExpertGemmArgs dga = {y->down.type, H, F, E, K, dbytes, c->gate_softcap, c->up_softcap};
-                run(kernel_pipe("ink2_expert_down_batch"), ^(id<MTLComputeCommandEncoder> enc) {
-                    [enc setBuffer:dw offset:doff atIndex:0]; [enc setBuffer:(df ? df : dw) offset:(df ? fdoff : 0) atIndex:1];
-                    [enc setBuffer:grp offset:0 atIndex:2]; [enc setBuffer:actb2 offset:0 atIndex:3]; [enc setBuffer:yb2 offset:0 atIndex:4];
-                    [enc setBytes:&dga length:sizeof dga atIndex:5];
-                }, MTLSizeMake((H + 63) / 64, tiles, 1), 128);
-                CombineArgs cba = {T2, H, K};
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:kernel_pipe("ink2_expert_combine")];
-                [enc setBuffer:yb2 offset:0 atIndex:0]; [enc setBuffer:whr offset:0 atIndex:1]; [enc setBuffer:wb2 offset:0 atIndex:2];
-                [enc setBuffer:outb2 offset:0 atIndex:3]; [enc setBytes:&cba length:sizeof cba atIndex:4];
-                [enc dispatchThreads:MTLSizeMake(H, T2, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-                snprintf(what, sizeof what, "blocked MoE T=%u layer %u (%s)", T2, i, y->gate_up.type == INK2_NVFP4 ? "NVFP4" : "MXFP8");
-                report(what, outb2.contents, want, (size_t)T2 * H);
+                for (uint32_t tile = 8; tile <= 64; tile *= 2) {
+                    GroupArgs gra = {T2 * K, E, tile};
+                    run(kernel_pipe("ink2_group"), ^(id<MTLComputeCommandEncoder> enc) {
+                        [enc setBuffer:idb2 offset:0 atIndex:0]; [enc setBuffer:grp offset:0 atIndex:1];
+                        [enc setBuffer:ord offset:0 atIndex:2]; [enc setBuffer:whr offset:0 atIndex:3]; [enc setBytes:&gra length:sizeof gra atIndex:4];
+                    }, MTLSizeMake(1, 1, 1), 128);
+                    uint32_t tiles = ((uint32_t *)grp.contents)[2 * E + 1];
+                    ExpertGemmArgs gga = {y->gate_up.type, 2 * F, H, E, K, gbytes, c->gate_softcap, c->up_softcap};
+                    run(kernel_pipe(tile == 8 ? "ink2_expert_gate_up_batch8" : tile == 16 ? "ink2_expert_gate_up_batch16" : tile == 64 ? "ink2_expert_gate_up_batch64" : "ink2_expert_gate_up_batch"), ^(id<MTLComputeCommandEncoder> enc) {
+                        [enc setBuffer:gw offset:goff atIndex:0]; [enc setBuffer:(gf ? gf : gw) offset:(gf ? foff : 0) atIndex:1];
+                        [enc setBuffer:grp offset:0 atIndex:2]; [enc setBuffer:ord offset:0 atIndex:3]; [enc setBuffer:xb2 offset:0 atIndex:4];
+                        [enc setBuffer:actb2 offset:0 atIndex:5]; [enc setBytes:&gga length:sizeof gga atIndex:6];
+                    }, MTLSizeMake((F + 63) / 64, tiles, 1), 128);
+                    ExpertGemmArgs dga = {y->down.type, H, F, E, K, dbytes, c->gate_softcap, c->up_softcap};
+                    run(kernel_pipe(tile == 8 ? "ink2_expert_down_batch8" : tile == 16 ? "ink2_expert_down_batch16" : tile == 64 ? "ink2_expert_down_batch64" : "ink2_expert_down_batch"), ^(id<MTLComputeCommandEncoder> enc) {
+                        [enc setBuffer:dw offset:doff atIndex:0]; [enc setBuffer:(df ? df : dw) offset:(df ? fdoff : 0) atIndex:1];
+                        [enc setBuffer:grp offset:0 atIndex:2]; [enc setBuffer:actb2 offset:0 atIndex:3]; [enc setBuffer:yb2 offset:0 atIndex:4];
+                        [enc setBytes:&dga length:sizeof dga atIndex:5];
+                    }, MTLSizeMake((H + 63) / 64, tiles, 1), 128);
+                    CombineArgs cba = {T2, H, K};
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:kernel_pipe("ink2_expert_combine")];
+                    [enc setBuffer:yb2 offset:0 atIndex:0]; [enc setBuffer:whr offset:0 atIndex:1]; [enc setBuffer:wb2 offset:0 atIndex:2];
+                    [enc setBuffer:outb2 offset:0 atIndex:3]; [enc setBytes:&cba length:sizeof cba atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(H, T2, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    snprintf(what, sizeof what, "blocked MoE tile %u T=%u layer %u (%s)", tile, T2, i, y->gate_up.type == INK2_NVFP4 ? "NVFP4" : "MXFP8");
+                    report(what, outb2.contents, want, (size_t)T2 * H);
+                }
                 free(xt); free(logit); free(want); free(g2); free(a2); free(e2);
             }
         }

@@ -465,22 +465,32 @@ kernel void ink2_group(device const int *ids [[buffer(0)]], device uint *group [
 /* Decode 32 consecutive weights (chunk j of a row) to float, without the NVFP4 per-expert factor
  * (applied to the output, as the CPU path does). NVFP4: 64-value ggml blocks of 4 UE4M3 scales and
  * 32 bytes, element q of a 16-value sub-block in byte q % 8, low nibble for q < 8. MXFP8: a block. */
+static inline float4 e4m3x4(uchar4 code) {                   /* e4m3 of four codes, the same bits */
+    uint4 c = uint4(code), e = (c >> 3) & 15u, m = c & 7u;
+    float4 v = select(as_type<float4>(((e + 120u) << 23) | (m << 20)), float4(m) * 0x1p-9f, e == 0u);
+    return as_type<float4>(as_type<uint4>(v) | ((c & 0x80u) << 24));
+}
+static inline float4 e2m1_bytes(uint q, uint shift) {        /* one nibble of each of the 4 bytes of q */
+    q >>= shift;
+    return float4(E2M1[q & 15], E2M1[(q >> 8) & 15], E2M1[(q >> 16) & 15], E2M1[(q >> 24) & 15]);
+}
 static inline void decode32(device const uchar *row, uint type, uint j, threadgroup float *dst) {
+    threadgroup float4 *d4 = (threadgroup float4 *)dst;
     if (type == INK2_NVFP4) {
         device const uchar *blk = row + ulong(j / 2) * 36;
         for (uint h = 0; h < 2; h++) {
             uint s = 2 * (j % 2) + h;
             float d = e4m3(blk[s]);
-            device const uchar *q = blk + 4 + 8 * s;
-            for (uint i = 0; i < 8; i++) {
-                dst[16 * h + i] = E2M1[q[i] & 15] * d;
-                dst[16 * h + i + 8] = E2M1[q[i] >> 4] * d;
-            }
+            uint2 q = *(device const uint2 *)(blk + 4 + 8 * s);
+            d4[4 * h] = e2m1_bytes(q.x, 0) * d;
+            d4[4 * h + 1] = e2m1_bytes(q.y, 0) * d;
+            d4[4 * h + 2] = e2m1_bytes(q.x, 4) * d;
+            d4[4 * h + 3] = e2m1_bytes(q.y, 4) * d;
         }
     } else {
         device const uchar *blk = row + ulong(j) * 33;
         float sc = exp2(float(blk[0]) - 127.0f);
-        for (uint i = 0; i < 32; i++) dst[i] = e4m3(blk[1 + i]) * sc;
+        for (uint i = 0; i < 8; i++) d4[i] = e4m3x4(uchar4(*(device const packed_uchar4 *)(blk + 1 + 4 * i))) * sc;
     }
 }
 
@@ -650,8 +660,12 @@ kernel void name(device const uchar *w [[buffer(0)]], device const float *factor
 }
 GATE_UP_KERNEL(ink2_expert_gate_up_batch, 32)
 GATE_UP_KERNEL(ink2_expert_gate_up_batch64, 64)
+GATE_UP_KERNEL(ink2_expert_gate_up_batch16, 16)
+GATE_UP_KERNEL(ink2_expert_gate_up_batch8, 8)
 DOWN_KERNEL(ink2_expert_down_batch, 32)
 DOWN_KERNEL(ink2_expert_down_batch64, 64)
+DOWN_KERNEL(ink2_expert_down_batch16, 16)
+DOWN_KERNEL(ink2_expert_down_batch8, 8)
 
 /* out[t, :] = sum over the token's k slots, in slot order, of weight * y[where[t*k + slot], :] */
 struct CombineArgs { uint t, n, k; };
@@ -1035,32 +1049,25 @@ kernel void ink2_attend_mm(device const float *q [[buffer(0)]], device const flo
     }
 }
 
-/* ink2_gemm with 64-token tiles (each weight tile serves twice the tokens) and 4-wide loads when the
- * shapes allow them (K a multiple of 4, full K steps); same products and K order as ink2_gemm. */
-#define GM2 64u
-using Ink2Mm64 = mpp::tensor_ops::matmul2d<
-    mpp::tensor_ops::matmul2d_descriptor(GM2, GN, GK, false, true, false,
-                                         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-    execution_simdgroups<4>>;
-
-kernel void ink2_gemm64(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
-                        device float *y [[buffer(2)]], constant GemmArgs &a [[buffer(3)]],
-                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float smem[GM2 * GN];                 /* staging (xs 64x32 + ws 64x32), then the output tile */
-    threadgroup float *xs = smem, *ws = smem + GM2 * GK;
-    uint n0 = tg.x * GN, t0 = tg.y * GM2;
+/* Y[T, N] = X[T, K] . W[N, K]^T in tiles of M tokens, with 4-wide loads when the shapes allow them (K
+ * a multiple of 4, full K steps): same products and K order as ink2_gemm, so the same bits. */
+template <uint M>
+static inline void gemm_impl(device const uchar *w, device const float *x, device float *y, constant GemmArgs &a,
+                             uint2 tg, uint tid, threadgroup float *smem) {
+    threadgroup float *xs = smem, *ws = smem + M * GK;          /* staging; then the output tile */
+    uint n0 = tg.x * GN, t0 = tg.y * M;
     if (n0 >= a.n || t0 >= a.t) return;
-    uint nt = min(GN, a.n - n0), mt = min(GM2, a.t - t0);
+    uint nt = min(GN, a.n - n0), mt = min(M, a.t - t0);
     bool vec = a.k % 4 == 0 && a.x_stride % 4 == 0;
-    auto tx = tensor(xs, dextents<int32_t, 2>(GK, GM2));
+    auto tx = tensor(xs, dextents<int32_t, 2>(GK, M));
     auto tw = tensor(ws, dextents<int32_t, 2>(GK, GN));
-    Ink2Mm64 mm;
-    auto acc = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    Ink2MmM<M> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
     for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
     for (uint k0 = 0; k0 < a.k; k0 += GK) {
         uint kc = min(GK, a.k - k0);
         if (vec && kc == GK) {
-            for (uint i = tid; i < GM2 * GK / 4; i += G_THREADS) {
+            for (uint i = tid; i < M * GK / 4; i += G_THREADS) {
                 uint r = i / (GK / 4), c = (i % (GK / 4)) * 4;
                 float4 v = r < mt ? *(device const float4 *)(x + ulong(t0 + r) * a.x_stride + k0 + c) : float4(0.0f);
                 *(threadgroup float4 *)(xs + r * GK + c) = v;
@@ -1078,7 +1085,7 @@ kernel void ink2_gemm64(device const uchar *w [[buffer(0)]], device const float 
                 *(threadgroup float4 *)(ws + r * GK + c) = v;
             }
         } else {
-            for (uint i = tid; i < GM2 * GK; i += G_THREADS) {
+            for (uint i = tid; i < M * GK; i += G_THREADS) {
                 uint r = i / GK, c = i % GK;
                 xs[i] = r < mt && c < kc ? x[ulong(t0 + r) * a.x_stride + k0 + c] : 0.0f;
             }
@@ -1098,14 +1105,23 @@ kernel void ink2_gemm64(device const uchar *w [[buffer(0)]], device const float 
         mm.run(sx, sw, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    auto to = tensor(smem, dextents<int32_t, 2>(GN, GM2));
+    auto to = tensor(smem, dextents<int32_t, 2>(GN, M));
     acc.store(to);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < GM2 * GN; i += G_THREADS) {
+    for (uint i = tid; i < M * GN; i += G_THREADS) {
         uint r = i / GN, c = i % GN;
         if (r < mt && c < nt) y[ulong(t0 + r) * a.y_stride + n0 + c] = smem[i];
     }
 }
+#define GEMM_KERNEL(name, M)                                                                                        \
+kernel void name(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                         \
+                 device float *y [[buffer(2)]], constant GemmArgs &a [[buffer(3)]],                                \
+                 uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {            \
+    threadgroup float smem[SMEM_MAX((M) * GK + GN * GK, (M) * GN)];                                                \
+    gemm_impl<M>(w, x, y, a, tg, tid, smem);                                                                       \
+}
+GEMM_KERNEL(ink2_gemm64, 64)
+GEMM_KERNEL(ink2_gemm16, 16)
 
 /* ------------------------------------------------------------------ decode: split-key attention */
 
