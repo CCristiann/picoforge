@@ -89,6 +89,30 @@ must be the argmax of the C path over the whole transcript (leaving the old cach
 caches: the model allows 1M tokens, about 64 GB of keys and values. Chat decode is as fast as `-p`
 (36.5 and 36.4 tok/s, 4 runs each, alternating).
 
+L6, short prompts and decode (2026-11-30). A short chat message ran at 28 tok/s of prefill, against
+356 on 3.7K tokens, for two reasons. About 2 s after the last command buffer the GPU no longer has
+the weights ready, so almost every turn waited ~200 ms: a residency set or one request for it did
+not help, a request every 0.5 s does (it stops after 3 idle minutes). And the GEMMs compute the
+empty rows of their tiles: short blocks now use smaller ones. After a 5 s pause, 14 tokens take 172
+ms instead of 499 (2.9x) and 1063 tokens 2676 instead of 2894, with the same bits (5 alternating
+pairs, `bench/ink2/l6_prefill_20261130`). Skipping a kernel cannot profile the prefill: it changes
+the routing, so the work. One command buffer per stage does.
+
+Decode 36.7 -> 42.2 tok/s on a short prompt, the same bits throughout (A/B of 6 pairs; the 20-run
+bench of this version is still to do). Two thirds of the bytes of a token are BF16 weights. A
+weight's exponent is close to its neighbours', so at load the engine stores 12.25 bits per weight
+without loss: one exponent per 32 weights, and a 4-bit distance for each. Blocks that do not fit
+are read from the original BF16, which stays mapped. 23% fewer bytes: 36.7 -> 40.0 tok/s
+(`l6_pack_20261130`; the idea that exponents compress is DFloat11's, arXiv 2504.11651). The q, k and
+v message gates of a loop layer now run together, with a few other stages merged: 40.0 -> 42.2
+(`l6_stages_20261130`). Slower and dropped: running indices in the expert down kernel.
+
+GPU time of a decoded token before the last step (24.2 ms): dense weights 10.9 ms at ~253 GB/s,
+expert gate/up 4.8 at ~255, expert down 3.2 at ~190, the rest ~5. A synthetic matvec reads 279 GB/s,
+so the large kernels are near the limit of plain decoding. What is left is reading fewer bytes
+(8-bit dense weights would be a model change) or speculating: the checkpoint has a 0.64 GB drafter
+(DSpark) that others report faster on code and repeated text and slower in chat.
+
 ## pf-server on main, a coherence pass (2026-11-25)
 
 pf-server had stayed on its branch since 11-21, and its old binary broke when the Code5 file
