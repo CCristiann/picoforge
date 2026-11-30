@@ -1,11 +1,12 @@
 """convert_dspark.py — the DSpark drafter of Inkling 2 Mini (mtp.safetensors) as a picoforge GGUF.
 
-  python -I tools/ink2/convert_dspark.py MODEL_DIR [OUT.gguf]
+  python -I tools/ink2/convert_dspark.py MODEL_DIR [OUT.dspark]
 
 Every tensor is copied as it is (BF16, the checkpoint's names; GGUF dims are innermost first), and
 read back from the output and compared. The metadata is the checkpoint's mtp_config. The embedding
-and the unembedding are the target model's, so they are not here. Default output:
-MODEL_DIR/<name of MODEL_DIR>-DSpark.gguf.
+and the unembedding are the target model's, so they are not here. Default output: MODEL_DIR/<name of
+MODEL_DIR>.dspark, beside the model's .gguf. It is not called .gguf because -m NAME looks among the
+.gguf files, and would find two models.
 """
 from __future__ import annotations
 
@@ -77,7 +78,7 @@ def main() -> None:
     ap.add_argument("src", type=Path)
     ap.add_argument("out", type=Path, nargs="?")
     a = ap.parse_args()
-    out = a.out or a.src / f"{a.src.resolve().name}-DSpark.gguf"
+    out = a.out or a.src / f"{a.src.resolve().name}.dspark"
     info = convert(a.src, out)
     print(f"{out}: {info['bytes']} bytes, {info['tensors']} tensors, all verified, sha256 {info['sha256']}")
 

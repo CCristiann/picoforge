@@ -56,6 +56,10 @@ build/ink2_dspark_asan: $(INK2_DSPARK_SRC) src/ink2_dspark.h src/ink2_dspark_gpu
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -fobjc-arc -o $@ $(INK2_DSPARK_SRC) $(filter-out tests/% src/ink2_gpu.m,$(INK2_FORWARD_SRC)) $(LDFLAGS) $(FRAMEWORKS)
 
+build/ink2_dspark: $(INK2_DSPARK_SRC) src/ink2_dspark.h src/ink2_dspark_gpu.h $(filter-out tests/%,$(INK2_FORWARD_SRC)) $(INK2_FORWARD_HDR)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -Werror -fobjc-arc -Isrc -o $@ $(INK2_DSPARK_SRC) $(filter-out tests/% src/ink2_gpu.m,$(INK2_FORWARD_SRC)) $(LDFLAGS) $(FRAMEWORKS)
+
 build/test_ink2_gpu_ops: tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(INK2_FORWARD_HDR)
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -fobjc-arc -o $@ tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(LDFLAGS) $(FRAMEWORKS)

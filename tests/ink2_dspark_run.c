@@ -2,7 +2,9 @@
  *   ink2_dspark_run MODEL.gguf DSPARK.gguf IDS.txt OUT.bin ink2.metallib COUNT BLOCK:P[:SKIP] ...
  * For each entry, from an empty cache: the first P tokens of the sequence in prefill blocks of BLOCK
  * (0: one token at a time; -1: groups of 4 of which the last one is wrong and taken back), then COUNT
- * drafts after token P. The drafter does not see the first SKIP tokens (as after a loaded state). OUT.bin: for each entry int32 drafts[COUNT], float32 probs[COUNT]. */
+ * drafts after token P. The drafter does not see the first SKIP tokens (as after a loaded state).
+ * An entry seq:P writes the drafts after every token from P to the last but one: the first P in
+ * prefill blocks, the others one at a time. DSPARK_TIMES also prints GPU times. OUT.bin: for each entry int32 drafts[COUNT], float32 probs[COUNT]. */
 #include "ink2_dspark_gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,6 +64,25 @@ int main(int argc, char **argv) {
     }
     for (int i = 7; i < argc; i++) {
         int block, p, skip = 0;
+        if (sscanf(argv[i], "seq:%d", &p) == 1) {
+            if (p < 1 || p >= n - 1) return 2;
+            ink2_gpu_reset(g);
+            ink2_dspark_gpu_reset(s);
+            if (feed(g, s, ids, p, 1 << 20, 0, rows)) { fprintf(stderr, "prefill failed\n"); return 1; }
+            double draft_ms = 0, context_ms = 0;
+            for (int q = p; q < n - 1; q++) {
+                if (ink2_dspark_gpu_draft(s, ids[q], count, drafts, probs)) { fprintf(stderr, "draft at %d failed\n", q); return 1; }
+                draft_ms += ink2_dspark_gpu_ms(s);
+                fwrite(drafts, sizeof *drafts, count, out);
+                fwrite(probs, sizeof *probs, count, out);
+                if (ink2_gpu_token(g, ids[q], NULL, NULL) || ink2_dspark_gpu_context(s)) { fprintf(stderr, "token %d failed\n", q); return 1; }
+                context_ms += ink2_dspark_gpu_ms(s);
+            }
+            if (getenv("DSPARK_TIMES"))
+                fprintf(stderr, "seq: %d positions from %d, %u drafts: GPU %.2f ms per draft call, %.2f ms per context token\n",
+                        n - 1 - p, p, count, draft_ms / (n - 1 - p), context_ms / (n - 1 - p));
+            continue;
+        }
         if (sscanf(argv[i], "%d:%d:%d", &block, &p, &skip) < 2 || p < 1 || p >= n || skip < 0 || skip >= p) return 2;
         ink2_gpu_reset(g);
         ink2_dspark_gpu_reset(s);
