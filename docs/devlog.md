@@ -2,6 +2,26 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: DSpark on Metal, inside the decode step (2026-11-30 and 12-01)
+
+The paused branch is merged into a new one from main. The engine can now keep the four states the
+drafter reads, and the drafter runs on Metal. At all 4510 positions of the saved generations it gets
+as many accepted drafts as its FP32 reference. Reading the unembedding for each draft would cost
+almost 3 ms every time. It is read once instead: a draft's effect on the next one's logits goes
+through 256 values, and a [vocab, 256] matrix is made at load. 3 drafts first cost 9.6 ms; packing
+the block's matrices as the model's made it 7.2. Speculation is hidden in the decode step, so
+sampling did not change. An oracle with wrong drafts checks every logit against plain decoding, at
+every depth. Two lessons. The drafter test first missed a planted bug, for contexts that start in
+the middle of a conversation. The new case for it found a real one: the context's start was lost.
+And a file called MODEL-DSpark.gguf would have made `-m ink` find two models and stop: it is
+MODEL.dspark.
+First runs, one each: the same tokens in 18 of 18, `auto` from 0.99x (chat) to 1.36x (reasoning). But
+another project's tests were using the CPU and the GPU, at least at the end, so no speed here counts
+yet (`bench/ink2/dspark_metal_20261130`).
+
+**Next:** on a quiet Mac, alternating pairs (also sampled and with long contexts); why passes looked
+slower inside a round; a cheaper context while drafts are off; then the default.
+
 ## Inkling: attention in long contexts, half the time with the same bits (2026-11-30)
 
 At 24K tokens the prefill attention was 45% of a block. The first guess, memory bandwidth, came from
