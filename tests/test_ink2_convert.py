@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ink2"))
 sys.path.insert(0, str(ROOT / "tools/quant"))
 import convert  # noqa: E402
+import convert_dspark  # noqa: E402
 import fp_formats as ff  # noqa: E402
 import make_tiny  # noqa: E402
 from gguf_header import read_header  # noqa: E402
@@ -101,6 +102,44 @@ class ConvertTests(unittest.TestCase):
             (bad / "config.json").write_text(cfg)
             with self.assertRaises(SystemExit):
                 convert.load_config(bad)
+
+
+class DsparkConvertTests(unittest.TestCase):
+    """tools/ink2/convert_dspark.py: every tensor as stored, the metadata of mtp_config."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.src = Path(cls.tmp.name) / "tiny"
+        make_tiny.make_tiny(cls.src, seed=7)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_tensors_and_metadata(self):
+        out = Path(self.tmp.name) / "dspark.gguf"
+        info = convert_dspark.convert(self.src, out)
+        meta, table = read_header(out)
+        st = SafeTensors(self.src / "mtp.safetensors")
+        self.assertEqual(set(table), set(st.names()))
+        self.assertEqual(info["tensors"], 54)                 # as many as the real drafter
+        data = out.read_bytes()
+        for name in st.names():
+            gtype, dims, offset = table[name]
+            want = np.ascontiguousarray(st.array(name))
+            got = (np.frombuffer(data, "<u2", want.size, offset).astype(np.uint32) << 16).view(np.float32)
+            self.assertEqual((gtype, list(dims)), (30, list(reversed(want.shape))), name)
+            np.testing.assert_array_equal(got.reshape(want.shape), want, err_msg=name)
+        k = "inkling2_dspark."
+        self.assertEqual(meta["general.architecture"], "inkling2_dspark")
+        self.assertEqual([meta[k + x] for x in ("block_count", "draft.block_size", "draft.markov_rank", "vocab_size")], [3, 8, 16, 320])
+        self.assertEqual(list(meta[k + "draft.target_visits"]), [1, 4, 8, 12])
+        self.assertEqual(list(meta[k + "attention.local_layers"]), [0, 2])
+
+    def test_refuses_another_kind_of_drafter(self):
+        with self.assertRaises(SystemExit):
+            convert_dspark.metadata(dict(make_tiny.MTP, markov_head_type="linear"), 320, "x")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
-/* A deliberately narrow GGUF v3 loader for the two architectures picoforge runs (qwen4exp and the
- * experimental inkling2_loop). No tensor payload is read, converted, or exposed to Metal here.
+/* A deliberately narrow GGUF v3 loader for the architectures picoforge runs (qwen4exp, the
+ * experimental inkling2_loop and its drafter inkling2_dspark). No tensor payload is read, converted, or exposed to Metal here.
  * File contents must remain immutable. Each engine checks g->architecture again before use. */
 #include "common.h"
 #include "gguf.h"
@@ -65,7 +65,7 @@ void gguf_open(const char *path, Gguf *g) {
             if (m->type != 8) die("gguf: architecture must be a string");
             size_t n;
             const unsigned char *s = gguf_string(&value, &n);
-            static const char *const known[] = {"qwen4exp", "inkling2_loop"};
+            static const char *const known[] = {"qwen4exp", "inkling2_loop", "inkling2_dspark"};
             for (size_t k = 0; k < sizeof known / sizeof *known; k++)
                 if (n == strlen(known[k]) && !memcmp(s, known[k], n)) {
                     memcpy(g->architecture, s, n);
@@ -79,7 +79,7 @@ void gguf_open(const char *path, Gguf *g) {
     qsort(g->metadata, g->metadata_count, sizeof *g->metadata, by_name);
     for (size_t i = 1; i < g->metadata_count; i++)
         if (!strcmp(g->metadata[i-1].name, g->metadata[i].name)) die("gguf: duplicate metadata key");
-    if (!architecture) die("gguf: expected the qwen4exp or inkling2_loop architecture");
+    if (!architecture) die("gguf: expected the qwen4exp, inkling2_loop or inkling2_dspark architecture");
     if (!alignment || (alignment & (alignment - 1)) || alignment > 128 * 1024 * 1024)
         die("gguf: invalid alignment");
     for (size_t i = 0; i < g->tensor_count; i++) {
@@ -124,9 +124,9 @@ void gguf_close(Gguf *g) {
 }
 
 void gguf_inspect(const Gguf *g) {
-    printf("{\"architecture\":\"qwen4exp\",\"payload_verified\":false,"
+    printf("{\"architecture\":\"%s\",\"payload_verified\":false,"
            "\"actual_file_bytes\":%zu,\"data_offset\":%zu,\"metadata_count\":%zu,\"tensors\":[\n",
-           g->file_size, g->data_offset, g->metadata_count);
+           g->architecture, g->file_size, g->data_offset, g->metadata_count);
     for (size_t i = 0; i < g->tensor_count; i++) {
         const GgufTensor *t = &g->tensors[i];
         printf("%s{\"name\":\"%s\",\"type_id\":%u,\"format\":\"%s\",\"shape\":[",

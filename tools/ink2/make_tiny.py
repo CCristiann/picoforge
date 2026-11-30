@@ -54,7 +54,31 @@ def config() -> dict:
             "route_scale": 8.0, "use_gate_bias": True,
             "loop_config": {"core_start": LOOP[0], "core_end": LOOP[1], "num_passes": LOOP[2], "gate_rank": RANK,
                             "is_varloop": False}}
-    return {"model_type": "inkling2_loop", "eos_token_id": VOCAB - 2, "text_config": text}
+    return {"model_type": "inkling2_loop", "eos_token_id": VOCAB - 2, "text_config": text, "mtp_config": MTP}
+
+
+# The drafter, with the checkpoint's schema. Its visits: the inputs of applications 1, 4 and 8 of the
+# 12 (6 starts the second pass, so it has no such input) and the final state.
+MTP = {"hidden_size": H, "num_hidden_layers": 3, "num_attention_heads": HEADS, "num_key_value_heads": KV, "head_dim": HD,
+       "intermediate_size": 128, "rms_norm_eps": 1e-6, "rope_theta": 1e4, "local_layer_ids": [0, 2], "sliding_window_size": 8,
+       "q_bias": False, "o_bias": False, "block_size": 8, "markov_rank": 16, "markov_head_type": "rnn_hidden",
+       "target_layer_ids": [1, 4, 8, 12]}
+
+
+def drafter(rng) -> dict:
+    n, ffn = MTP["markov_rank"], MTP["intermediate_size"]
+    w = {"fuse_weight": bf16(rng, 4, 4, scale=0.5), "mask_embed": bf16(rng, H), "norm.weight": bf16(rng, H, center=1.0),
+         "markov_head.dflare_norm.weight": bf16(rng, H, center=1.0), "markov_head.markov_w1.weight": bf16(rng, PADDED, n),
+         "markov_head.rnn_proj.weight": bf16(rng, 3 * n, 2 * n + 2 * H), "markov_head.rnn_proj.bias": bf16(rng, 3 * n),
+         "markov_head.hidden_out.weight": bf16(rng, H, n), "markov_head.hidden_out.bias": bf16(rng, H)}
+    for i in range(MTP["num_hidden_layers"]):
+        b, a = f"layers.{i}.", f"layers.{i}.self_attn."
+        w |= {b + x + ".weight": bf16(rng, H, center=1.0) for x in ("dflare_norm", "input_layernorm", "post_attention_layernorm")}
+        w |= {a + x + ".weight": bf16(rng, HD, center=1.0) for x in ("q_norm", "k_norm", "k_norm_ctx")}
+        w |= {a + x + ".weight": bf16(rng, KV * HD, H) for x in ("k_proj", "v_proj", "k_proj_ctx", "v_proj_ctx")}
+        w |= {a + "q_proj.weight": bf16(rng, HEADS * HD, H), a + "o_proj.weight": bf16(rng, H, HEADS * HD)}
+        w |= {b + "mlp." + x + ".weight": bf16(rng, *s) for x, s in (("gate_proj", (ffn, H)), ("up_proj", (ffn, H)), ("down_proj", (H, ffn)))}
+    return {k: ("BF16", v) for k, v in w.items()}
 
 
 def tensors(rng) -> dict:
@@ -146,6 +170,7 @@ def make_tiny(out: Path, seed: int = 0) -> None:
     (out / "chat_template.jinja").write_text("{%- for m in messages -%}{{ m.content }}{%- endfor -%}")
     weights = tensors(rng)
     write_safetensors(out / "model-00001-of-00001.safetensors", weights)
+    write_safetensors(out / "mtp.safetensors", drafter(np.random.default_rng(seed + 1)))     # the model's own values do not change
     index = {"metadata": {}, "weight_map": {name: "model-00001-of-00001.safetensors" for name in weights}}
     (out / "model.safetensors.index.json").write_text(json.dumps(index))
 

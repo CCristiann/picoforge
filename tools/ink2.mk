@@ -9,6 +9,13 @@ build/ink2/tiny.gguf: tools/ink2/make_tiny.py tools/ink2/convert.py tools/ink2/f
 	@$(PYTHON) -I tools/ink2/make_tiny.py build/ink2/tiny --seed 7 > /dev/null
 	@$(PYTHON) -I tools/ink2/convert.py build/ink2/tiny $@ --verify full > /dev/null
 
+build/ink2/tiny-dspark.gguf: build/ink2/tiny.gguf tools/ink2/convert_dspark.py
+	@$(PYTHON) -I tools/ink2/convert_dspark.py build/ink2/tiny $@ > /dev/null
+
+build/test_ink2_dspark_open: tests/test_ink2_dspark_open.c src/ink2_dspark.c src/ink2_dspark.h src/ink2_config.c src/ink2_config.h src/loop_schedule.c src/loop_schedule.h src/gguf.c src/gguf_reader.c src/gguf.h src/common.c src/common.h
+	@mkdir -p build
+	$(CC) $(INK2_CFLAGS) -o $@ tests/test_ink2_dspark_open.c src/ink2_dspark.c src/ink2_config.c src/loop_schedule.c src/gguf.c src/gguf_reader.c src/common.c $(LDFLAGS)
+
 build/test_ink2_config: tests/test_ink2_config.c src/ink2_config.c src/ink2_config.h src/gguf.c src/gguf_reader.c src/gguf.h src/common.c src/common.h
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -o $@ tests/test_ink2_config.c src/ink2_config.c src/gguf.c src/gguf_reader.c src/common.c $(LDFLAGS)
@@ -48,11 +55,12 @@ build/test_ink2_gpu_ops: tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(INK2_FORWAR
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -fobjc-arc -o $@ tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(LDFLAGS) $(FRAMEWORKS)
 
-test-ink2: build/ink2/tiny.gguf build/test_ink2_config build/test_loop_schedule build/ink2_tokenize build/ink2_forward_asan build/ink2/ink2.metallib build/test_ink2_gpu_ops pf pf-server
+test-ink2: build/ink2/tiny.gguf build/ink2/tiny-dspark.gguf build/test_ink2_dspark_open build/test_ink2_config build/test_loop_schedule build/ink2_tokenize build/ink2_forward_asan build/ink2/ink2.metallib build/test_ink2_gpu_ops pf pf-server
 	@$(PYTHON) -I tests/test_ink2_safetensors.py
 	@$(PYTHON) -I tests/test_ink2_formats.py
 	@$(PYTHON) -I tests/test_ink2_convert.py
 	@build/test_ink2_config build/ink2/tiny.gguf
+	@build/test_ink2_dspark_open build/ink2/tiny.gguf build/ink2/tiny-dspark.gguf
 	@build/test_loop_schedule
 	@$(PYTHON) -I tests/test_ink2_reference.py
 	@$(PYTHON) -I tests/test_ink2_dspark.py
