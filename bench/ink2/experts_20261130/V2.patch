@@ -1,0 +1,67 @@
+--- a/src/ink2.metal
++++ b/src/ink2.metal
+@@ -16,7 +16,7 @@
+ /* float8 E4M3 (fn variant), as in the checkpoint's scales and MXFP8 values */
+ static inline float e4m3(uchar code) {
+     uint e = (code >> 3) & 15u, m = code & 7u;
+-    float v = e == 0 ? float(m) * 0x1p-9f : (1.0f + float(m) / 8.0f) * exp2(float(e) - 7.0f);
++    float v = e == 0 ? float(m) * 0x1p-9f : as_type<float>(((e + 120u) << 23) | (m << 20));
+     return (code & 0x80) ? -v : v;
+ }
+ 
+@@ -1275,6 +1275,22 @@
+ }
+ 
+ /* ------------------------------------------------------------------ decode experts, finer lane work */
++
++/* four E2M1 codes without a table in memory: twice the magnitudes 0 1 2 3 4 6 8 12 are the hex
++ * digits of one constant, the sign is bit 3. Same bits as E2M1[]. */
++static inline float4 e2m1x4(uint4 n) {
++    float4 mag = float4((uint4(0xC8643210u) >> ((n & 7u) << 2)) & 15u) * 0.5f;
++    return as_type<float4>(as_type<uint4>(mag) | ((n & 8u) << 28));
++}
++
++/* 16 codes (low nibbles of the 8 bytes first, then the high ones) times 16 values, summed in order */
++static inline float nvfp4_dot(uint2 q, float4 x0, float4 x1, float4 x2, float4 x3) {
++    const uint4 lo = uint4(0, 8, 16, 24), hi = uint4(4, 12, 20, 28);
++    float4 p0 = e2m1x4((uint4(q.x) >> lo) & 15u) * x0, p1 = e2m1x4((uint4(q.y) >> lo) & 15u) * x1;
++    float4 p2 = e2m1x4((uint4(q.x) >> hi) & 15u) * x2, p3 = e2m1x4((uint4(q.y) >> hi) & 15u) * x3;
++    return p0.x + p0.y + p0.z + p0.w + p1.x + p1.y + p1.z + p1.w
++         + p2.x + p2.y + p2.z + p2.w + p3.x + p3.y + p3.z + p3.w;
++}
+ 
+ /* expert_row with finer units, so the 32 lanes stay busy on short rows (a gate_up row has 36 NVFP4
+  * blocks, a down row 18): NVFP4 lane work = one 16-value sub-block (its scale byte, 8 code bytes in
+@@ -1290,16 +1306,13 @@
+             device const float *xs = x + 16 * j;
+             float4 x0 = *(device const float4 *)(xs), x1 = *(device const float4 *)(xs + 4);
+             float4 x2 = *(device const float4 *)(xs + 8), x3 = *(device const float4 *)(xs + 12);
+-            float part = E2M1[q.x & 15] * x0.x + E2M1[(q.x >> 8) & 15] * x0.y + E2M1[(q.x >> 16) & 15] * x0.z + E2M1[(q.x >> 24) & 15] * x0.w
+-                       + E2M1[q.y & 15] * x1.x + E2M1[(q.y >> 8) & 15] * x1.y + E2M1[(q.y >> 16) & 15] * x1.z + E2M1[(q.y >> 24) & 15] * x1.w
+-                       + E2M1[(q.x >> 4) & 15] * x2.x + E2M1[(q.x >> 12) & 15] * x2.y + E2M1[(q.x >> 20) & 15] * x2.z + E2M1[(q.x >> 28) & 15] * x2.w
+-                       + E2M1[(q.y >> 4) & 15] * x3.x + E2M1[(q.y >> 12) & 15] * x3.y + E2M1[(q.y >> 20) & 15] * x3.z + E2M1[(q.y >> 28) & 15] * x3.w;
++            float part = nvfp4_dot(q, x0, x1, x2, x3);
+             acc += part * d;
+         }
+     } else {
+         for (uint j = lane; j < cols / 8; j += 32) {
+             device const uchar *blk = row + ulong(j / 4) * 33;
+-            float sc = exp2(float(blk[0]) - 127.0f);
++            float sc = as_type<float>(uint(blk[0]) << 23);
+             device const uchar *v = blk + 1 + 8 * (j % 4);
+             device const float *xs = x + 8 * j;
+             float part = 0;
+@@ -1351,12 +1364,7 @@
+ static inline float nvfp4_sub(device const uchar *row, uint j, float4 x0, float4 x1, float4 x2, float4 x3) {
+     device const uchar *blk = row + ulong(j / 4) * 36;
+     uint s = j % 4;
+-    uint2 q = *(device const uint2 *)(blk + 4 + 8 * s);
+-    float part = E2M1[q.x & 15] * x0.x + E2M1[(q.x >> 8) & 15] * x0.y + E2M1[(q.x >> 16) & 15] * x0.z + E2M1[(q.x >> 24) & 15] * x0.w
+-               + E2M1[q.y & 15] * x1.x + E2M1[(q.y >> 8) & 15] * x1.y + E2M1[(q.y >> 16) & 15] * x1.z + E2M1[(q.y >> 24) & 15] * x1.w
+-               + E2M1[(q.x >> 4) & 15] * x2.x + E2M1[(q.x >> 12) & 15] * x2.y + E2M1[(q.x >> 20) & 15] * x2.z + E2M1[(q.x >> 28) & 15] * x2.w
+-               + E2M1[(q.y >> 4) & 15] * x3.x + E2M1[(q.y >> 12) & 15] * x3.y + E2M1[(q.y >> 20) & 15] * x3.z + E2M1[(q.y >> 28) & 15] * x3.w;
+-    return part * e4m3(blk[s]);
++    return nvfp4_dot(*(device const uint2 *)(blk + 4 + 8 * s), x0, x1, x2, x3) * e4m3(blk[s]);
+ }
+ 
+ kernel void ink2_expert_gate_up_pair(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],

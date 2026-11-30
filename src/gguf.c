@@ -1,5 +1,6 @@
-/* A deliberately narrow qwen4exp GGUF v3 loader. No tensor payload is read,
- * converted, or exposed to Metal here. File contents must remain immutable. */
+/* A deliberately narrow GGUF v3 loader for the two architectures picoforge runs (qwen4exp and the
+ * experimental inkling2_loop). No tensor payload is read, converted, or exposed to Metal here.
+ * File contents must remain immutable. Each engine checks g->architecture again before use. */
 #include "common.h"
 #include "gguf.h"
 #include <fcntl.h>
@@ -13,7 +14,9 @@ const GgufFormat *gguf_format(uint32_t id) {
     static const GgufFormat formats[] = {
         {0, "F32", 1, 4}, {1, "F16", 1, 2}, {8, "Q8_0", 32, 34},
         {10, "Q2_K", 256, 84}, {12, "Q4_K", 256, 144},
-        {16, "IQ2_XXS", 256, 66}, {30, "BF16", 1, 2}, {39, "MXFP4", 32, 17}
+        {16, "IQ2_XXS", 256, 66}, {30, "BF16", 1, 2}, {39, "MXFP4", 32, 17},
+        {40, "NVFP4", 64, 36},        /* ggml block: 4 UE4M3 scales + 32 bytes of E2M1 pairs */
+        {1001, "PF_MXFP8", 32, 33}    /* picoforge block: 1 E8M0 scale + 32 E4M3 values */
     };
     for (size_t i = 0; i < sizeof formats / sizeof *formats; i++)
         if (formats[i].id == id) return &formats[i];
@@ -62,7 +65,12 @@ void gguf_open(const char *path, Gguf *g) {
             if (m->type != 8) die("gguf: architecture must be a string");
             size_t n;
             const unsigned char *s = gguf_string(&value, &n);
-            architecture = n == 8 && !memcmp(s, "qwen4exp", 8);
+            static const char *const known[] = {"qwen4exp", "inkling2_loop"};
+            for (size_t k = 0; k < sizeof known / sizeof *known; k++)
+                if (n == strlen(known[k]) && !memcmp(s, known[k], n)) {
+                    memcpy(g->architecture, s, n);
+                    architecture = true;
+                }
         } else if (!strcmp(m->name, "general.alignment")) {
             if (m->type != 4) die("gguf: alignment must be uint32");
             alignment = (size_t)gguf_uint(&value, 4);
@@ -71,7 +79,7 @@ void gguf_open(const char *path, Gguf *g) {
     qsort(g->metadata, g->metadata_count, sizeof *g->metadata, by_name);
     for (size_t i = 1; i < g->metadata_count; i++)
         if (!strcmp(g->metadata[i-1].name, g->metadata[i].name)) die("gguf: duplicate metadata key");
-    if (!architecture) die("gguf: expected qwen4exp architecture");
+    if (!architecture) die("gguf: expected the qwen4exp or inkling2_loop architecture");
     if (!alignment || (alignment & (alignment - 1)) || alignment > 128 * 1024 * 1024)
         die("gguf: invalid alignment");
     for (size_t i = 0; i < g->tensor_count; i++) {

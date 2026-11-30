@@ -6,11 +6,13 @@
  *   pf --qwen4 FILE.gguf [flags]                  the long form, every measurement flag
  *   pf --inspect-gguf FILE.gguf                   the tensors of a GGUF file
  *
- * Everything model-specific lives in src/qwen4_*: this file only turns the short
- * forms into the long one (qw4_cli in src/qwen4_run.m).
+ * Everything model-specific lives in src/qwen4_* (and src/ink2_* for the experimental Inkling 2
+ * engine): this file only turns the short forms into the long one (qw4_cli in src/qwen4_run.m,
+ * ink2_cli in src/ink2_run.c, chosen by the GGUF's architecture).
  */
 #include "common.h"
 #include "gguf.h"
+#include "ink2_run.h"
 #include "pf_models.h"
 #include "qwen4_run.h"
 
@@ -49,7 +51,11 @@ static int short_form(const char *argv0, int n, char **opts) {
     }
     char *path = pf_models_pick(model, argv0);
     out[0] = (char *)argv0; out[1] = "--qwen4"; out[2] = path;
-    int rc = qw4_cli(k, out);
+    Gguf g;
+    gguf_open(path, &g);
+    bool inkling = !strcmp(g.architecture, "inkling2_loop");
+    gguf_close(&g);
+    int rc = inkling ? ink2_cli(k, out) : qw4_cli(k, out);
     free(path); free(out);
     return rc;
 }

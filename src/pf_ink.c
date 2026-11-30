@@ -1,0 +1,559 @@
+/* pf_ink.c — the Inkling 2 backend of pf_session; see pf_ink.h.
+ *
+ * Template (models/Inkling-2-Mini/chat_template.jinja), as token pieces:
+ *   tools:      <|message_system|> "tool_declare" <|content_xml|> JSON <|end_message|>   (first turn)
+ *   system:     <|message_system|><|content_text|> TEXT <|end_message|>
+ *   effort:     <|message_system|><|content_text|> "Thinking effort level: E" <|end_message|>
+ *               (before the first non-system message)
+ *   user:       <|message_user|><|content_text|> TEXT <|end_message|>
+ *   tool:       <|message_tool|> NAME <|content_text|> TEXT <|end_message|>
+ *   assistant:  <|message_model|><|content_thinking|> R <|end_message|>
+ *               <|message_model|><|content_text|> TEXT <|end_message|>
+ *               <|message_model|> NAME <|content_invoke_tool_json|> {"name":..,"args":{..}} <|end_message|>
+ *               <|content_model_end_sampling|>
+ * Text pieces are encoded without special-token parsing; the special tokens go in by id. */
+#include "pf_ink.h"
+#include "ink2_gpu.h"
+#include "ink2_tokenizer.h"
+#include "pf_json.h"
+#include "qwen4_sample.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { S_USER, S_MODEL, S_SYSTEM, S_TOOL, S_TEXT, S_THINK, S_END, S_STOP, S_XML, S_INVOKE, S_COUNT };
+static const char *const SPECIAL[S_COUNT] = {
+    "<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>",
+    "<|content_thinking|>", "<|end_message|>", "<|content_model_end_sampling|>", "<|content_xml|>",
+    "<|content_invoke_tool_json|>"};
+
+#define MAX_PENDING 64
+
+struct PfInk {
+    Ink2Model m;
+    Ink2Tokenizer *tok;
+    Ink2Gpu *gpu;
+    QW4Sampler sampler;
+    float *logits;
+    int32_t id[S_COUNT];
+    bool effort_sent;
+    char *pending[MAX_PENDING];        /* names of the last reply's tool calls, for the tool results */
+    size_t n_pending, next_pending;
+    int32_t *canon, *actual, *before;  /* pf-server: our last reply, re-rendered and as generated, and the prompt it answered */
+    size_t n_canon, n_actual, remembered_at;
+};
+
+extern volatile sig_atomic_t qw4_stopped;
+
+static double clock_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+bool pf_ink_detect(const char *model_path) {
+    Gguf g;
+    gguf_open(model_path, &g);
+    bool yes = !strcmp(g.architecture, "inkling2_loop");
+    gguf_close(&g);
+    return yes;
+}
+
+/* build/ink2/ink2.metallib next to picoforge.metallib (an absolute path: the agent changes directory) */
+static const char *metallib_path(const char *qwen4_metallib, char *out, size_t cap) {
+    const char *env = getenv("PICOFORGE_INK2_METALLIB");
+    if (env) return env;
+    const char *slash = qwen4_metallib ? strrchr(qwen4_metallib, '/') : NULL;
+    if (!slash) return "build/ink2/ink2.metallib";
+    snprintf(out, cap, "%.*s/build/ink2/ink2.metallib", (int)(slash - qwen4_metallib), qwen4_metallib);
+    return out;
+}
+
+PfInk *pf_ink_open(const char *model_path, const char *qwen4_metallib, uint32_t context, float temperature) {
+    PfInk *k = calloc(1, sizeof *k);
+    char err[256];
+    if (!k) die("out of memory");
+    if (ink2_model_open(model_path, &k->m, err, sizeof err)) die("%s", err);
+    if (ink2_tokenizer_load(&k->m.g, &k->tok, err, sizeof err)) die("%s", err);
+    char lib[4096];
+    if (ink2_gpu_open(&k->gpu, &k->m, metallib_path(qwen4_metallib, lib, sizeof lib), context, err, sizeof err)) die("%s", err);
+    /* Thinking Machines' recommendation is T 1, top-p 1, no top-k (the sampler caps it at 256);
+     * temperature 0 keeps greedy for tests. */
+    qw4_sampler_init(&k->sampler, temperature > 0 ? 1.0f : 0.0f, QW4_SAMPLE_MAX_K, 1.0f, 0.0f, (uint64_t)time(NULL));
+    k->logits = malloc(k->m.c.vocab_unpadded * sizeof *k->logits);
+    if (!k->logits) die("out of memory");
+    for (int i = 0; i < S_COUNT; i++)
+        if ((k->id[i] = ink2_special_id(k->tok, SPECIAL[i])) < 0) die("Inkling tokenizer: no %s", SPECIAL[i]);
+    return k;
+}
+
+static void clear_pending(PfInk *k) {
+    for (size_t i = 0; i < k->n_pending; i++) free(k->pending[i]);
+    k->n_pending = k->next_pending = 0;
+}
+
+void pf_ink_close(PfInk *k) {
+    if (!k) return;
+    clear_pending(k);
+    free(k->canon); free(k->actual); free(k->before);
+    ink2_gpu_close(k->gpu);
+    ink2_tokenizer_free(k->tok);
+    ink2_model_close(&k->m);
+    free(k->logits);
+    free(k);
+}
+
+void pf_ink_reset(PfInk *k) {
+    ink2_gpu_reset(k->gpu);
+    k->effort_sent = false;
+    clear_pending(k);
+}
+
+/* ------------------------------------------------------------ sorted compact JSON (tojson) */
+
+static void json_string(Buf *b, const uint8_t *s, size_t n) {
+    buf_str(b, "\"");
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = s[i];
+        if (c == '"' || c == '\\') buf_fmt(b, "\\%c", c);
+        else if (c == '\n') buf_str(b, "\\n");
+        else if (c == '\r') buf_str(b, "\\r");
+        else if (c == '\t') buf_str(b, "\\t");
+        else if (c == '\b') buf_str(b, "\\b");
+        else if (c == '\f') buf_str(b, "\\f");
+        else if (c < 0x20) buf_fmt(b, "\\u%04x", c);
+        else buf_add(b, &s[i], 1);
+    }
+    buf_str(b, "\"");
+}
+
+static int by_key(const void *x, const void *y) {
+    const Qwen4JsonMember *a = *(const Qwen4JsonMember *const *)x, *b = *(const Qwen4JsonMember *const *)y;
+    size_t n = a->key.len < b->key.len ? a->key.len : b->key.len;
+    int c = memcmp(a->key.data, b->key.data, n);
+    return c ? c : (a->key.len > b->key.len) - (a->key.len < b->key.len);
+}
+
+/* json.dumps(v, ensure_ascii=False, separators=(",", ":"), sort_keys=sorted) */
+static void json_value(Buf *b, const Qwen4Json *v, bool sorted) {
+    switch (v->kind) {
+    case QW4_JSON_NULL: buf_str(b, "null"); break;
+    case QW4_JSON_BOOL: buf_str(b, v->as.boolean ? "true" : "false"); break;
+    case QW4_JSON_INT: buf_fmt(b, "%lld", (long long)v->as.integer); break;
+    case QW4_JSON_FLOAT: buf_fmt(b, "%.17g", v->as.number); break;
+    case QW4_JSON_STRING: json_string(b, v->as.string.data, v->as.string.len); break;
+    case QW4_JSON_ARRAY:
+        buf_str(b, "[");
+        for (size_t i = 0; i < v->as.array.count; i++) { if (i) buf_str(b, ","); json_value(b, &v->as.array.items[i], sorted); }
+        buf_str(b, "]");
+        break;
+    case QW4_JSON_OBJECT: {
+        size_t n = v->as.object.count;
+        const Qwen4JsonMember **m = malloc((n ? n : 1) * sizeof *m);
+        if (!m) die("out of memory");
+        for (size_t i = 0; i < n; i++) m[i] = &v->as.object.items[i];
+        if (sorted) qsort(m, n, sizeof *m, by_key);
+        buf_str(b, "{");
+        for (size_t i = 0; i < n; i++) {
+            if (i) buf_str(b, ",");
+            json_string(b, m[i]->key.data, m[i]->key.len);
+            buf_str(b, ":");
+            json_value(b, m[i]->value, sorted);
+        }
+        buf_str(b, "}");
+        free(m);
+        break;
+    }
+    }
+}
+
+static const Qwen4Json *member(const Qwen4Json *o, const char *key) {
+    if (!o || o->kind != QW4_JSON_OBJECT) return NULL;
+    for (size_t i = 0; i < o->as.object.count; i++)
+        if (o->as.object.items[i].key.len == strlen(key) && !memcmp(o->as.object.items[i].key.data, key, strlen(key)))
+            return o->as.object.items[i].value;
+    return NULL;
+}
+
+/* The template's spec per tool: {description, name, parameters, type}, then the list sorted-dumped.
+ * Missing description/parameters become "" and {} as in the template. */
+void pf_ink_tools_json(const Qwen4Json *tools, Buf *out) {
+    size_t n = tools->as.array.count;
+    Qwen4Json *specs = calloc(n ? n : 1, sizeof *specs);
+    Qwen4JsonMember *fields = calloc(n ? 4 * n : 1, sizeof *fields);
+    Qwen4Json *values = calloc(n ? 4 * n : 1, sizeof *values);
+    if (!specs || !fields || !values) die("out of memory");
+    static const Qwen4Json empty_object = {.kind = QW4_JSON_OBJECT}, function = {.kind = QW4_JSON_STRING,
+        .as.string = {(const uint8_t *)"function", 8}}, empty_string = {.kind = QW4_JSON_STRING};
+    for (size_t i = 0; i < n; i++) {
+        const Qwen4Json *t = &tools->as.array.items[i], *fn = member(t, "function") ? member(t, "function") : t;
+        const Qwen4Json *desc = member(fn, "description"), *params = member(fn, "parameters"), *type = member(t, "type");
+        const Qwen4Json *name = member(fn, "name");
+        values[4 * i] = desc && !(desc->kind == QW4_JSON_STRING && !desc->as.string.len) ? *desc : empty_string;
+        values[4 * i + 1] = name ? *name : empty_string;
+        values[4 * i + 2] = params && !(params->kind == QW4_JSON_OBJECT && !params->as.object.count) ? *params : empty_object;
+        values[4 * i + 3] = type && !(type->kind == QW4_JSON_STRING && !type->as.string.len) ? *type : function;
+        static const char *const keys[4] = {"description", "name", "parameters", "type"};
+        for (int f = 0; f < 4; f++)
+            fields[4 * i + (size_t)f] = (Qwen4JsonMember){{(const uint8_t *)keys[f], strlen(keys[f])}, &values[4 * i + (size_t)f]};
+        specs[i] = (Qwen4Json){.kind = QW4_JSON_OBJECT, .as.object = {&fields[4 * i], 4}};
+    }
+    Qwen4Json list = {.kind = QW4_JSON_ARRAY, .as.array = {specs, n}};
+    json_value(out, &list, true);
+    free(specs); free(fields); free(values);
+}
+
+/* ------------------------------------------------------------ rendering turns */
+
+typedef struct { int32_t *ids; size_t n, cap; bool full; } Ids;
+
+static void put(Ids *o, int32_t id) {
+    if (o->n >= o->cap) { o->full = true; return; }
+    o->ids[o->n++] = id;
+}
+
+static void text(PfInk *k, Ids *o, const char *s, size_t len) {
+    if (o->full) return;
+    long got = ink2_encode(k->tok, s, len, 0, o->ids + o->n, o->cap - o->n);
+    if (got < 0) { o->full = true; return; }
+    o->n += (size_t)got;
+}
+
+static void message(PfInk *k, Ids *o, int role, const char *name, const char *content) {
+    put(o, k->id[role]);
+    if (name) text(k, o, name, strlen(name));
+    put(o, k->id[S_TEXT]);
+    text(k, o, content, strlen(content));
+    put(o, k->id[S_END]);
+}
+
+static void effort(PfInk *k, Ids *o, bool thinking) {
+    /* "medium" (0.7) as the Qwen path's default; thinking off: "none" (0, which still reasons a little) */
+    message(k, o, S_SYSTEM, NULL, thinking ? "Thinking effort level: 0.7" : "Thinking effort level: 0");
+    k->effort_sent = true;
+}
+
+size_t pf_ink_append(PfInk *k, PfSession *s, const PfMsg *msgs, size_t n) {
+    Ids o = {s->ids + s->n, 0, s->run.capacity - s->n, false};
+    bool first = s->n == 0;
+    if (s->n && s->ids[s->n - 1] != k->id[S_STOP]) {    /* a reply that was cut: close it as the template would */
+        put(&o, k->id[S_END]);
+        put(&o, k->id[S_STOP]);
+    }
+    if (first) {
+        k->effort_sent = false;
+        if (s->has_tools) {
+            Buf json = {0};
+            pf_ink_tools_json(&s->tools, &json);
+            put(&o, k->id[S_SYSTEM]);
+            text(k, &o, "tool_declare", 12);
+            put(&o, k->id[S_XML]);
+            text(k, &o, json.p, json.n);
+            put(&o, k->id[S_END]);
+            buf_free(&json);
+        }
+        if (s->system && *s->system) message(k, &o, S_SYSTEM, NULL, s->system);
+    }
+    for (size_t i = 0; i < n; i++) {
+        const PfMsg *m = &msgs[i];
+        if (!strcmp(m->role, "system")) { message(k, &o, S_SYSTEM, NULL, m->content); continue; }
+        if (!k->effort_sent) effort(k, &o, s->thinking);
+        if (!strcmp(m->role, "user")) message(k, &o, S_USER, NULL, m->content);
+        else if (!strcmp(m->role, "tool")) {
+            const char *name = k->next_pending < k->n_pending ? k->pending[k->next_pending++] : NULL;
+            message(k, &o, S_TOOL, name, m->content);
+        } else {                                        /* assistant text (compaction summaries) */
+            message(k, &o, S_MODEL, NULL, m->content);
+            put(&o, k->id[S_STOP]);
+        }
+    }
+    if (!k->effort_sent) effort(k, &o, s->thinking);
+    if (o.full) {
+        if (s->note) s->note(s->note_ctx, "the context is full: /reset, or restart with a larger -c\n");
+        return 0;
+    }
+    (void)first;
+    return o.n;
+}
+
+/* ------------------------------------------------------------ generation -> canonical text */
+
+typedef void (*TextFn)(void *, const uint8_t *, size_t);
+typedef void (*ProgressFn)(void *, size_t, size_t, size_t);
+
+typedef struct {
+    PfInk *k;
+    TextFn text; void *ctx;
+    Buf out, name, call;                /* the reply; a tool call's name and JSON while they arrive */
+    enum { HEAD, NAME, THINK, TEXT, CALL } mode;
+    bool think_closed;                  /* "</think>" emitted: the canonical reply is REASONING</think>ANSWER */
+} Conv;
+
+static void emit(Conv *c, const char *s, size_t n) {
+    buf_add(&c->out, s, n);
+    if (c->text) c->text(c->ctx, (const uint8_t *)s, n);
+}
+static void emits(Conv *c, const char *s) { emit(c, s, strlen(s)); }
+
+/* {"name": N, "args": {...}} -> <tool_call><function=N><parameter=K>V</parameter>...</function></tool_call> */
+static void finish_call(Conv *c) {
+    PfArena arena = {0};
+    char err[128];
+    Qwen4Json *v = pf_json_parse(&arena, c->call.p ? c->call.p : "", c->call.n, err, sizeof err);
+    const Qwen4Json *name = v ? pf_json_get(v, "name") : NULL, *args = v ? pf_json_get(v, "args") : NULL;
+    Buf b = {0};
+    if (name && name->kind == QW4_JSON_STRING) {
+        buf_str(&b, "<tool_call>\n<function=");
+        buf_add(&b, name->as.string.data, name->as.string.len);
+        buf_str(&b, ">\n");
+        for (size_t i = 0; args && args->kind == QW4_JSON_OBJECT && i < args->as.object.count; i++) {
+            const Qwen4JsonMember *m = &args->as.object.items[i];
+            buf_str(&b, "<parameter=");
+            buf_add(&b, m->key.data, m->key.len);
+            buf_str(&b, ">\n");
+            if (m->value->kind == QW4_JSON_STRING) buf_add(&b, m->value->as.string.data, m->value->as.string.len);
+            else json_value(&b, m->value, false);
+            buf_str(&b, "\n</parameter>\n");
+        }
+        buf_str(&b, "</function>\n</tool_call>\n");
+        if (c->k->n_pending < MAX_PENDING) {
+            char *n = malloc(name->as.string.len + 1);
+            if (!n) die("out of memory");
+            memcpy(n, name->as.string.data, name->as.string.len);
+            n[name->as.string.len] = 0;
+            c->k->pending[c->k->n_pending++] = n;
+        }
+    } else {                                            /* unparsable: keep the model's text visible */
+        buf_str(&b, c->call.p ? c->call.p : "");
+        buf_str(&b, "\n");
+    }
+    emit(c, b.p ? b.p : "", b.n);
+    buf_free(&b);
+    pf_arena_free(&arena);
+}
+
+static void convert(Conv *c, int32_t id) {
+    PfInk *k = c->k;
+    if (id == k->id[S_MODEL]) { c->mode = NAME; c->name.n = 0; return; }
+    /* Qwen's canonical reply has no opening tag (its prompt ends with "<think>\n"): reasoning,
+     * "</think>", then the answer; a reply with no reasoning still gets an empty "</think>". */
+    if (id == k->id[S_THINK]) { c->mode = THINK; return; }
+    if (id == k->id[S_TEXT] || id == k->id[S_INVOKE]) {
+        if (!c->think_closed) { emits(c, "</think>\n\n"); c->think_closed = true; }
+        if (id == k->id[S_TEXT]) c->mode = TEXT;
+        else { c->mode = CALL; c->call.n = 0; if (c->call.p) c->call.p[0] = 0; }
+        return;
+    }
+    if (id == k->id[S_END]) {
+        if (c->mode == THINK) { emits(c, "\n</think>\n\n"); c->think_closed = true; }
+        else if (c->mode == CALL) finish_call(c);
+        c->mode = HEAD;
+        return;
+    }
+    if (ink2_is_special(k->tok, id)) return;
+    size_t len;
+    const unsigned char *b = ink2_token_bytes(k->tok, id, &len);
+    if (!b) return;
+    if (c->mode == CALL) buf_add(&c->call, b, len);
+    else if (c->mode == NAME) buf_add(&c->name, b, len);
+    else if (c->mode == THINK || c->mode == TEXT) emit(c, (const char *)b, len);
+}
+
+typedef struct { ProgressFn fn; void *ctx; } Progress;
+static void on_block(void *ctx, size_t done, size_t total) {
+    Progress *p = ctx;
+    if (p->fn) p->fn(p->ctx, done, total, 0);
+}
+
+/* Prefill ids[held..total) (the cache already holds ids[0..held)), then generate into ids[total..)
+ * up to `limit` tokens; the canonical text streams through text() and is returned in *reply. */
+static size_t generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t limit, TextFn text,
+                       ProgressFn progress, void *ctx, PfReplyStats *stats, Buf *reply) {
+    *stats = (PfReplyStats){0};
+    clear_pending(k);
+    double t0 = clock_s();
+    if (total > held) {                                 /* the prompt in blocks (prefill) */
+        Progress pr = {progress, ctx};
+        if (ink2_gpu_forward(k->gpu, ids + held, total - held, k->logits, NULL, on_block, &pr)) { stats->length = true; return 0; }
+        if (qw4_stopped) { stats->cancelled = true; return 0; }
+    }
+    double t1 = clock_s();
+    Conv c = {k, text, ctx, {0}, {0}, {0}, HEAD, false};
+    size_t made = 0;
+    while (made < limit) {
+        if (qw4_stopped) { stats->cancelled = true; break; }
+        int32_t id = qw4_sample(&k->sampler, k->logits, k->m.c.vocab_unpadded);
+        ids[total + made++] = id;
+        convert(&c, id);
+        if (progress) progress(ctx, total - held, total - held, made);
+        if (made == limit || ink2_gpu_token(k->gpu, id, k->logits, NULL)) { stats->length = true; break; }
+        if (id == k->id[S_STOP] || id == ink2_eos_id(k->tok)) break;
+    }
+    if (c.mode == THINK) emits(&c, "\n</think>\n\n");   /* cut inside the reasoning: close it */
+    stats->prefilled = total - held;
+    stats->generated = made;
+    stats->prefill_s = t1 - t0;
+    stats->decode_s = clock_s() - t1;
+    buf_free(&c.name);
+    buf_free(&c.call);
+    *reply = c.out;
+    return made;
+}
+
+char *pf_ink_reply(PfInk *k, PfSession *s, size_t added, const PfStream *stream, PfReplyStats *stats) {
+    PfReplyStats none;
+    if (!stats) stats = &none;
+    size_t total = s->n + added, held = ink2_gpu_position(k->gpu);
+    if (held > s->n) { pf_ink_reset(k); held = 0; }     /* the transcript moved back (compaction): start over */
+    size_t room = s->run.capacity - total, limit = s->max_new && s->max_new < room ? s->max_new : room;
+    Buf out = {0};
+    size_t made = generate(k, s->ids, held, total, limit, stream ? stream->text : NULL, stream ? stream->progress : NULL,
+                           stream ? stream->ctx : NULL, stats, &out);
+    s->n = total + made;
+    if (stats->cancelled && !made) { buf_free(&out); return NULL; }
+    char *reply = strdup(out.p ? out.p : "");
+    buf_free(&out);
+    return reply;
+}
+
+/* ------------------------------------------------------------ pf-server */
+
+static const char *str(const Qwen4Json *v, size_t *n) {
+    if (!v || v->kind != QW4_JSON_STRING) { *n = 0; return ""; }
+    *n = v->as.string.len;
+    return (const char *)v->as.string.data;
+}
+
+/* One normalized assistant message as the template renders it. */
+static void assistant(PfInk *k, Ids *o, const Qwen4Json *m) {
+    size_t rn, cn;
+    const char *r = str(pf_json_get(m, "reasoning_content"), &rn), *c = str(pf_json_get(m, "content"), &cn);
+    const Qwen4Json *calls = pf_json_get(m, "tool_calls");
+    size_t ncalls = calls && calls->kind == QW4_JSON_ARRAY ? calls->as.array.count : 0;
+    if (rn) { put(o, k->id[S_MODEL]); put(o, k->id[S_THINK]); text(k, o, r, rn); put(o, k->id[S_END]); }
+    if (cn || !(ncalls || rn)) { put(o, k->id[S_MODEL]); put(o, k->id[S_TEXT]); text(k, o, c, cn); put(o, k->id[S_END]); }
+    for (size_t i = 0; i < ncalls; i++) {
+        const Qwen4Json *fn = pf_json_get(&calls->as.array.items[i], "function"), *args = pf_json_get(fn, "arguments");
+        size_t nn;
+        const char *name = str(pf_json_get(fn, "name"), &nn);
+        put(o, k->id[S_MODEL]);
+        text(k, o, name, nn);
+        put(o, k->id[S_INVOKE]);
+        /* {"name":NAME,"args":{KEY:VALUE,...}}: keys sorted (dictsort), values compact, unsorted */
+        Buf b = {0};
+        buf_str(&b, "{\"name\":");
+        json_string(&b, (const uint8_t *)name, nn);
+        buf_str(&b, ",\"args\":{");
+        size_t na = args && args->kind == QW4_JSON_OBJECT ? args->as.object.count : 0;
+        const Qwen4JsonMember **sorted = malloc((na ? na : 1) * sizeof *sorted);
+        if (!sorted) die("out of memory");
+        for (size_t j = 0; j < na; j++) sorted[j] = &args->as.object.items[j];
+        qsort(sorted, na, sizeof *sorted, by_key);
+        for (size_t j = 0; j < na; j++) {
+            if (j) buf_str(&b, ",");
+            json_string(&b, sorted[j]->key.data, sorted[j]->key.len);
+            buf_str(&b, ":");
+            json_value(&b, sorted[j]->value, false);
+        }
+        free(sorted);
+        buf_str(&b, "}}");
+        text(k, o, b.p, b.n);
+        buf_free(&b);
+        put(o, k->id[S_END]);
+    }
+    put(o, k->id[S_STOP]);
+}
+
+/* messages[from..to) rendered after what o holds; the effort message goes before the first
+ * non-system message when `effort` is set. Tool results take the names of the calls before them. */
+static void render_list(PfInk *k, Ids *o, const Qwen4Json *msgs, size_t from, size_t to, bool thinking, bool effort_due) {
+    const Qwen4Json *last_calls = NULL;
+    size_t next_call = 0;
+    for (size_t i = from; i < to; i++) {
+        const Qwen4Json *m = &msgs->as.array.items[i], *role = pf_json_get(m, "role");
+        size_t cn;
+        const char *c = str(pf_json_get(m, "content"), &cn);
+        if (pf_json_is(role, "system")) {
+            put(o, k->id[S_SYSTEM]); put(o, k->id[S_TEXT]); text(k, o, c, cn); put(o, k->id[S_END]);
+            continue;
+        }
+        if (effort_due) { effort(k, o, thinking); effort_due = false; }
+        if (pf_json_is(role, "assistant")) {
+            assistant(k, o, m);
+            last_calls = pf_json_get(m, "tool_calls");
+            next_call = 0;
+        } else if (pf_json_is(role, "tool")) {
+            put(o, k->id[S_TOOL]);
+            if (last_calls && last_calls->kind == QW4_JSON_ARRAY && next_call < last_calls->as.array.count) {
+                size_t nn;
+                const char *name = str(pf_json_get(pf_json_get(&last_calls->as.array.items[next_call++], "function"), "name"), &nn);
+                text(k, o, name, nn);
+            }
+            put(o, k->id[S_TEXT]); text(k, o, c, cn); put(o, k->id[S_END]);
+        } else {
+            put(o, k->id[S_USER]); put(o, k->id[S_TEXT]); text(k, o, c, cn); put(o, k->id[S_END]);
+        }
+    }
+    if (effort_due) effort(k, o, thinking);
+}
+
+size_t pf_ink_render(PfInk *k, const Qwen4Json *messages, const Qwen4Json *tools, bool thinking, int32_t *out, size_t cap) {
+    Ids o = {out, 0, cap, false};
+    if (tools && tools->kind == QW4_JSON_ARRAY && tools->as.array.count) {
+        Buf json = {0};
+        pf_ink_tools_json(tools, &json);
+        put(&o, k->id[S_SYSTEM]);
+        text(k, &o, "tool_declare", 12);
+        put(&o, k->id[S_XML]);
+        text(k, &o, json.p, json.n);
+        put(&o, k->id[S_END]);
+        buf_free(&json);
+    }
+    render_list(k, &o, messages, 0, messages->as.array.count, thinking, true);
+    return o.full ? 0 : o.n;
+}
+
+size_t pf_ink_position(const PfInk *k) { return ink2_gpu_position(k->gpu); }
+
+size_t pf_ink_generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t limit,
+                       void (*textfn)(void *, const uint8_t *, size_t), void (*progress)(void *, size_t, size_t, size_t),
+                       void *ctx, PfReplyStats *stats) {
+    if (held != ink2_gpu_position(k->gpu)) { pf_ink_reset(k); held = 0; }
+    Buf out = {0};
+    size_t made = generate(k, ids, held, total, limit, textfn, progress, ctx, stats, &out);
+    buf_free(&out);
+    return made;
+}
+
+/* The last reply as the client will send it back (the template's rendering of our canonical
+ * message) next to the tokens the model actually generated, which the cache holds. */
+void pf_ink_remember(PfInk *k, const Qwen4Json *message, const int32_t *prompt, const int32_t *generated, size_t count, size_t at) {
+    free(k->canon); free(k->actual); free(k->before);
+    k->before = malloc((at ? at : 1) * sizeof *k->before);
+    if (!k->before) die("out of memory");
+    memcpy(k->before, prompt, at * sizeof *prompt);
+    k->canon = malloc((count * 2 + 4096) * sizeof *k->canon);
+    k->actual = malloc((count ? count : 1) * sizeof *k->actual);
+    if (!k->canon || !k->actual) die("out of memory");
+    Ids o = {k->canon, 0, count * 2 + 4096, false};
+    Qwen4Json list = {.kind = QW4_JSON_ARRAY, .as.array = {message, 1}};
+    render_list(k, &o, &list, 0, 1, false, false);
+    k->n_canon = o.full ? 0 : o.n;
+    memcpy(k->actual, generated, count * sizeof *generated);
+    k->n_actual = count;
+    k->remembered_at = at;
+}
+
+size_t pf_ink_substitute(PfInk *k, int32_t *ids, size_t n, size_t cap) {
+    size_t at = k->remembered_at, nc = k->n_canon, na = k->n_actual;
+    /* only the same conversation: the whole prompt before the reply must match too */
+    if (!nc || at + nc > n || memcmp(ids, k->before, at * sizeof *ids) || memcmp(ids + at, k->canon, nc * sizeof *ids)) return n;
+    if (n - nc + na > cap) return n;
+    memmove(ids + at + na, ids + at + nc, (n - at - nc) * sizeof *ids);
+    memcpy(ids + at, k->actual, na * sizeof *ids);
+    return n - nc + na;
+}

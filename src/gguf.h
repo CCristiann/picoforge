@@ -26,6 +26,7 @@ typedef struct {
 typedef struct { char name[128]; uint32_t type; size_t offset, bytes; } GgufMetadata;
 typedef struct {
     int fd;
+    char architecture[32];           /* general.architecture: "qwen4exp" or "inkling2_loop" */
     void *header;                    /* owns only a bounded, CPU-only mapping */
     size_t header_size, file_size, data_offset, tensor_count, metadata_count;
     GgufTensor *tensors;              /* owned, sorted by file offset */

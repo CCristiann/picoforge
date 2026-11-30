@@ -1,7 +1,7 @@
 # picoforge
 
 An LLM inference engine for Apple Silicon in C11 and Metal, small enough to read
-end to end. It runs one architecture, **Qwen4** (Hugging Face `qwen4_exp`, GGUF
+end to end. Its main target is one architecture, **Qwen4** (Hugging Face `qwen4_exp`, GGUF
 `qwen4exp`: Gated DeltaNet, sparse attention with an indexer, 512-expert MoE,
 hyper-connections, n-gram embeddings), from a quantised GGUF file, entirely on
 the GPU and with no ML framework in the engine. Today's checkpoint is
@@ -13,7 +13,8 @@ The loader also takes the upstream variants Flash-Next does not use (no n-gram
 table, the SiLU gate in Gated DeltaNet, any order of attention layers), checked
 against the reference on synthetic checkpoints (`make test-qwen4-variants`)
 until open-weight Qwen4 models exist. A dense model (the announced 27B) is not
-supported yet.
+supported yet. A separate, experimental engine runs a looped transformer,
+[Inkling 2 Mini](#inkling-2-mini-experimental).
 
 ## Requirements
 
@@ -92,6 +93,38 @@ file from the Q2 in about two minutes, byte for byte (`--expect` checks the sha2
 in `docs/weights.lock`). Then `./pf -m code5` or `./pf-agent -m code5`. DwarfStar and llama.cpp do
 not read this layout. Method and data: [`bench/quant/m4_20261123`](bench/quant/m4_20261123/README.md).
 
+## Inkling 2 Mini (experimental)
+
+[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) is a looped transformer: 24
+stored layers, of which layers 6–17 run three times per token. It has its own modules (`src/ink2_*`,
+`src/loop_schedule.c`, `tools/ink2/`) and shares the GGUF loader and the commands with Qwen4. The
+official weights (NVFP4 and MXFP8 experts, BF16 elsewhere) are not re-quantized: `convert.py` moves
+them into a GGUF and checks them against the checkpoint.
+
+Download the checkpoint into `models/Inkling-2-Mini` (the revision and the hashes are in
+`docs/weights.lock`), then:
+
+```sh
+python3 -I tools/ink2/convert.py models/Inkling-2-Mini models/Inkling-2-Mini/Inkling-2-Mini.gguf --verify full
+./pf -m inkling                        # the same chat; /effort sets how much it reasons
+./pf-agent -m inkling                  # also ./pf-server -m inkling
+```
+
+With the 32K context of `pf` it uses ~23 GiB of GPU memory. Text only. It has no saved sessions,
+conversation compaction or disk cache yet, and does not use the checkpoint's draft model.
+
+On the same Mac, on AC power:
+
+| | | how it was measured |
+|---|---:|---|
+| Prefill, 3668 tokens | 356 tok/s | 20 runs, before the last changes ([`l5_decode_20261130`](bench/ink2/l5_decode_20261130/README.md)) |
+| Decode, after 3668 tokens | 32.2 tok/s | the same runs |
+| Decode, short prompt | 42.2 tok/s | 6 alternating pairs; 20-run bench not done yet ([`l6_stages_20261130`](bench/ink2/l6_stages_20261130/README.md)) |
+| Prefill of a 14-token message, 5 s after the last | 172 ms | 5 alternating pairs, was 499 ms ([`l6_prefill_20261130`](bench/ink2/l6_prefill_20261130/README.md)) |
+
+For decode, the dense BF16 weights are packed at load into 12.25 bits each, without loss. The logits
+are within 1e-3 of the reference: FP32, or FP64 for the 1100-token prompt, where FP32 drifts.
+
 ## Results
 
 Qwen3.8-Flash-Next Q2 on a MacBook Pro 14" (M5 Pro, 64 GB, 307 GB/s), against
@@ -133,4 +166,4 @@ make test-qwen4    # full gate (needs the reference assets)
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Model weights: Qwen Community License.
+MIT, see [LICENSE](LICENSE). Model weights: Qwen Community License (Qwen3.8), Apache 2.0 (Inkling 2 Mini).

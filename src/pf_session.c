@@ -1,6 +1,7 @@
 /* pf_session.c — see pf_session.h. Sections: messages · JSON for the
  * template · turns · replies · saved sessions · lifetime. */
 #include "pf_session.h"
+#include "pf_ink.h"
 #include "common.h"
 #include <dirent.h>
 #include <errno.h>
@@ -92,6 +93,7 @@ static uint8_t *render(const PfSession *s, const Qwen4Json *list, size_t n, bool
  * and drops the placeholder's bytes: the template refuses a list with no user
  * query, and tool results are not one. */
 size_t pf_session_append(PfSession *s, const PfMsg *msgs, size_t n) {
+    if (s->ink) return pf_ink_append(s->ink, s, msgs, n);
     Qwen4Json list[MAX_CALLS+1], values[MAX_CALLS+1][2]; Qwen4JsonMember fields[MAX_CALLS+1][2];
     const bool first = s->n == s->primed_n;
     for (size_t i = 0; i <= n; i++) {
@@ -132,6 +134,15 @@ size_t pf_session_append(PfSession *s, const PfMsg *msgs, size_t n) {
 /* The test oracle (--token-ids): transcript ids, its text, and the graph position. */
 void pf_session_dump(const PfSession *s) {
     if (!s->ids_path) return;
+    if (s->ink) {                            /* Inkling: the ids only (tests compare them with Transformers) */
+        FILE *f = fopen(s->ids_path, "w");
+        if (!f) die("cannot open %s", s->ids_path);
+        fputs("{\"ids\":[", f);
+        for (size_t i = 0; i < s->n; i++) fprintf(f, "%s%d", i ? "," : "", s->ids[i]);
+        fputs("]}\n", f);
+        if (fclose(f)) die("writing %s failed", s->ids_path);
+        return;
+    }
     FILE *f = fopen(s->ids_path, "w");
     if (!f) die("cannot open %s", s->ids_path);
     size_t len = 0; Qwen4Error e; Buf json = {0};
@@ -176,6 +187,7 @@ const char *pf_session_answer(const char *reply) {
 /* ------------------------------------------------------------ replies */
 
 char *pf_session_reply(PfSession *s, size_t added, const PfStream *stream, PfReplyStats *stats) {
+    if (s->ink) return pf_ink_reply(s->ink, s, added, stream, stats);
     size_t total = s->n+added;
     PfReplyStats none; if (!stats) stats = &none;
     *stats = (PfReplyStats){0};
@@ -287,6 +299,7 @@ static bool read_file(PfSession *s, FILE *f, const SessionHeader *h, const char 
 
 /* /save [NAME]: the session we continue, else a new name from the clock. */
 bool pf_session_save(PfSession *s, const char *name) {
+    if (s->ink) { note(s, "saved sessions are not available for Inkling 2 models yet\n"); return false; }
     char stamp[32], path[PATH_MAX], text[PATH_MAX];
     time_t now = time(NULL); struct tm tm;
     strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", localtime_r(&now, &tm));
@@ -311,6 +324,7 @@ bool pf_session_save(PfSession *s, const char *name) {
  * file and the MTP setting the same. The caller moves to the session's
  * workspace (s->workspace). */
 bool pf_session_resume(PfSession *s, const char *name) {
+    if (s->ink) { note(s, "saved sessions are not available for Inkling 2 models yet\n"); return false; }
     SessionHeader h; FILE *f = session_open(s, name, &h);
     if (!f) return false;
     bool ok = false; double start = qw4_now();
@@ -448,6 +462,7 @@ static bool system_load(PfSession *s, size_t n) {
 }
 
 bool pf_session_prime(PfSession *s, const PfStream *stream) {
+    if (s->ink) return true;                 /* the first turn carries the system block */
     pf_session_reset(s);
     Buf block = {0}; size_t count = 0; Qwen4Error e;
     if (!system_block(s, &block) ||
@@ -475,6 +490,7 @@ bool pf_session_prime(PfSession *s, const PfStream *stream) {
 
 /* The last `count` user requests (not tool results), oldest first. */
 void pf_session_history(const PfSession *s, size_t count, Buf *out) {
+    if (s->ink) return;
     size_t len = 0; Qwen4Error e;
     if (qwen4_decode_utf8(s->run.tok, s->ids, s->n, false, NULL, 0, &len, &e)) return;
     char *text = malloc(len+1);
@@ -514,6 +530,7 @@ void pf_session_history(const PfSession *s, size_t count, Buf *out) {
 #define COMPACT_SUMMARY_MAX 4096
 
 bool pf_session_should_compact(const PfSession *s, size_t reserve) {
+    if (s->ink) return false;                /* not yet: the turn reports a full context instead */
     size_t ctx = s->run.capacity, used = s->n, free_min = COMPACT_MIN_FREE < ctx/8 ? COMPACT_MIN_FREE : ctx/8;
     if (used <= s->primed_n) return false;
     if (free_min < reserve) free_min = reserve;
@@ -597,6 +614,14 @@ bool pf_session_compact(PfSession *s, const PfStream *stream) {
 /* ------------------------------------------------------------ lifetime */
 
 void pf_session_open(PfSession *s, const PfSessionOptions *o) {
+    if (pf_ink_detect(o->model)) {
+        s->model_path = strdup(o->model);
+        s->ink = pf_ink_open(o->model, o->metallib, o->context, o->temperature);
+        s->run.capacity = o->context;
+        s->ids = malloc((size_t)o->context*sizeof *s->ids); s->generated = malloc((size_t)o->context*sizeof *s->generated);
+        if (!s->ids || !s->generated || !s->model_path) die("out of memory");
+        return;
+    }
     QW4Run *r = &s->run; Qwen4Error e; size_t one = 0; int32_t probe[2];
     s->model_path = strdup(o->model);
     r->chunk = 1024; r->mtp = o->mtp; r->power = o->power;
@@ -619,7 +644,8 @@ void pf_session_open(PfSession *s, const PfSessionOptions *o) {
     if (!s->ids || !s->generated || !s->model_path) die("out of memory");
 }
 void pf_session_close(PfSession *s) {
-    qw4_run_close(&s->run);
+    if (s->ink) pf_ink_close(s->ink);
+    else qw4_run_close(&s->run);
     free(s->ids); free(s->generated); free(s->system); free(s->model_path); buf_free(&s->prefix);
     /* the tool JSON tree lives as long as the process */
 }
@@ -629,6 +655,7 @@ void pf_session_set_system(PfSession *s, const char *text) {
     if (!s->system) die("out of memory");
 }
 void pf_session_reset(PfSession *s) {
-    Qwen4Error e; qw4_check(qwen4_gpu_forward_reset(s->run.graph, &e), &e);
+    if (s->ink) pf_ink_reset(s->ink);
+    else { Qwen4Error e; qw4_check(qwen4_gpu_forward_reset(s->run.graph, &e), &e); }
     s->n = s->primed_n = 0; s->run.last_count = 0; s->name[0] = s->title[0] = 0;
 }

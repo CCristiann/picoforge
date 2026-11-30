@@ -2,6 +2,117 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Looped models, an experimental branch: Inkling 2 Mini L0-L1 (2026-11-25)
+
+Thinking Machines' Inkling 2 Mini is a looped transformer: 24 stored layers, the middle 12 run three
+times per token (48 applications), each pass after the first restarting from the pre-loop state and
+reading "messages" from the previous one. It gets its own modules (`ink2_*`, `loop_*`, `tools/ink2/`)
+beside qwen4, which is untouched apart from the GGUF loader now accepting a second architecture.
+The official weights (NVFP4 experts, MXFP8 in the last four layers, BF16 elsewhere) become a
+picoforge GGUF without re-quantizing anything (42 s, every tensor verified). `loop_schedule` is the
+part meant for later looped models. The FP32 reference follows Transformers b62646bb and matches
+it within 1.9e-5 on a tiny fixture in the official schema; on the real weights it answers "Paris"
+and predicts 81% of a C file's next tokens. The C tokenizer equals `tokenizers` on the test corpus.
+
+L2 (2026-11-26): the C CPU forward decodes token by token; each of the 48 layer applications has
+its own keys/values (a 1024-position ring in sliding layers) and short-conv states. On the fixture it
+matches the reference within 3.2e-5, application by application. The fixture's MXFP8 scales were
+unrealistic (activations of 1e5 in its last layers); they now give weights below 0.1.
+
+G3 on the real weights (`make test-ink2-model`, 2026-11-26, run on battery with the human's OK:
+CPU only): logits within 9.3e-5 of the FP32 reference on the chat, code and plain goldens, same
+argmax at every position; ~0.3 s per token on the CPU.
+
+L3 (2026-11-26): the whole decode on Metal (`src/ink2.metal`, its own `ink2.metallib`; `src/ink2_gpu.m`
+encodes a token as one command buffer, one kernel per operation). On the fixture it matches the C path
+within 2.7e-6 on logits and 4e-7 after every layer application. On the real weights it passes G3 on
+the short goldens (4-9e-5). On the 1100-token golden it was 0.163 off with no argmax change anywhere:
+the CPU path deviated the same way while agreeing with Metal, forced router-expert swaps at the
+smallest top-k margins did not explain it, and an FP64 run of the reference did: at the last layer
+the FP32 reference is 1.0e-3 off FP64, the CPU path 5.3e-4, Metal 5.3e-6. Past the window the FP32
+reference itself drifts, so long prompts are gated against an FP64 golden (`golden.py --fp64`), same
+1e-3: Metal 6.5e-4. The CPU path's sequential sums are the least accurate engine at long context.
+
+L4a (2026-11-26): `pf -m inkling` answers (-p) and chats with the model's template, effort and
+reasoning display; pf picks the engine from the GGUF's architecture. First real answers: 17 x 23 ->
+391, a two-turn chat that remembers the first turn, 17.5 tok/s decode before any optimization.
+
+L4b (2026-11-26): pf-agent and pf-server run Inkling through `src/pf_ink.c`, which renders
+conversations into Inkling's template and turns its output back into the canonical text the
+command layer already parses. On the real weights the server's prompt equals Transformers'
+apply_chat_template token for token (tools, a call, its result), calls come back in the OpenAI
+format, a reply sent back reuses the whole exchange; pf-agent reads files and runs commands. A first
+version swapped our remembered reply into another conversation of the same length: the test caught
+it, the swap now also requires the same prompt before it. Not yet for Inkling: saved sessions,
+compaction, disk KV checkpoints. Prefill is one token at a time (~13 tok/s): an agent's first turn
+(~2.3K tokens of instructions and tools) takes about three minutes.
+
+L5 prefill (2026-11-26..29): one T-generic Metal path, the decode being T = 1. A block of up to 2048
+tokens goes through Neural Accelerator GEMMs (FP32 operands; the dense ones equal the CPU path bit
+for bit), grouped experts, a two-pass accelerator attention, and blocked convs and depth attention.
+Protocol bench (`bench/ink2/l5_20261129`): 353.3 tok/s on a 3668-token prompt, from ~16 one token at a
+time. Two bugs on the way, both caught by the tests: keys left unscored when head_dim < 64 (the
+fixture's 16-wide heads) and a threadgroup buffer sized by the output tile only (the real-weight G3
+saw logits 39 off, and the 'speedup' it gave was garbage computed fast). 64-row expert tiles measured
+slower than 32 and stay opt-in.
+
+L5 decode (2026-11-29/30): 17 -> 34.8 tok/s at a short context, 10.5 -> 32.2 after 3668 tokens
+(`bench/ink2/l5_decode_20261130`; 20 runs each, the earlier figures are from the first Metal
+versions). The big steps were split-key attention, wider matvec loads, a parallel router (one thread
+was choosing the experts: 13 ms of a 45 ms token) and finer lane work in the experts. Then hashed
+weight lookups, gate and up in one pass, 512-thread norms, the next token's commands encoded while
+the GPU runs this one (+3.2%, same logits), depth states scored in parallel (+2.5%) and the k experts
+of a down row spread over the lanes (+2%). Slower or useless, with their numbers: a fused norm, a
+4-row matvec, E2M1 codes without the table, scales from exponent bits.
+
+An instructive one: the parallel depth kernel passed G3 in the prefill blocks too, 8.7e-4 against
+1e-3. That test reads only the last position; at three others it reached 1.2-1.6e-3. Ten prompt
+prefixes looked like ten samples, but they share 1085 tokens, so the router logits of every token
+were compared with the FP64 reference. The kernel is as accurate as the old one on average, but
+flips a near tie in the router's top-8 (FP64 margin 9.4e-5), and a different expert is a jump in the
+logits. It runs only in decode, where none of the 52800 expert choices differs from FP64. The blocks
+keep the old kernel, and the prefill gate now checks four positions.
+
+**Next:** decode speed (10.5 tok/s after a 3.7K prompt, 17 on a short one), then the comparison with
+Qwen3.8-Flash-Next.
+
+The same chat for every model (2026-11-30): Inkling had a small chat of its own; now it uses Qwen's.
+The loop (lines, pastes, commands, Ctrl+C) and the terminal UI are in `chat_loop.c` and `chat_ui.c`,
+and an engine gives its operations as a `ChatEngine` (`chat.h`). For Qwen nothing changes: a script
+of 18 lines gives the same bytes as before, timings aside. Inkling gains /info, /read, /ctx, /power, pastes
+of several lines, the context bar, and a Ctrl+C that stops the reply instead of the program; /effort
+stays. It keeps the conversation as token ids. The template states the effort once, at the start, so
+/think, /nothink and /effort rewrite that message and the next turn prefills the conversation again.
+The tiny fixture's tokenizer now has every byte, so the chat is tested offline: each greedy reply
+must be the argmax of the C path over the whole transcript (leaving the old cache in place fails it).
+`ink2_gpu_open` refuses a context that, with the model, is over the GPU budget before allocating the
+caches: the model allows 1M tokens, about 64 GB of keys and values. Chat decode is as fast as `-p`
+(36.5 and 36.4 tok/s, 4 runs each, alternating).
+
+L6, short prompts and decode (2026-11-30). A short chat message ran at 28 tok/s of prefill, against
+356 on 3.7K tokens, for two reasons. About 2 s after the last command buffer the GPU no longer has
+the weights ready, so almost every turn waited ~200 ms: a residency set or one request for it did
+not help, a request every 0.5 s does (it stops after 3 idle minutes). And the GEMMs compute the
+empty rows of their tiles: short blocks now use smaller ones. After a 5 s pause, 14 tokens take 172
+ms instead of 499 (2.9x) and 1063 tokens 2676 instead of 2894, with the same bits (5 alternating
+pairs, `bench/ink2/l6_prefill_20261130`). Skipping a kernel cannot profile the prefill: it changes
+the routing, so the work. One command buffer per stage does.
+
+Decode 36.7 -> 42.2 tok/s on a short prompt, the same bits throughout (A/B of 6 pairs; the 20-run
+bench of this version is still to do). Two thirds of the bytes of a token are BF16 weights. A
+weight's exponent is close to its neighbours', so at load the engine stores 12.25 bits per weight
+without loss: one exponent per 32 weights, and a 4-bit distance for each. Blocks that do not fit
+are read from the original BF16, which stays mapped. 23% fewer bytes: 36.7 -> 40.0 tok/s
+(`l6_pack_20261130`; the idea that exponents compress is DFloat11's, arXiv 2504.11651). The q, k and
+v message gates of a loop layer now run together, with a few other stages merged: 40.0 -> 42.2
+(`l6_stages_20261130`). Slower and dropped: running indices in the expert down kernel.
+
+GPU time of a decoded token before the last step (24.2 ms): dense weights 10.9 ms at ~253 GB/s,
+expert gate/up 4.8 at ~255, expert down 3.2 at ~190, the rest ~5. A synthetic matvec reads 279 GB/s,
+so the large kernels are near the limit of plain decoding. What is left is reading fewer bytes
+(8-bit dense weights would be a model change) or speculating: the checkpoint has a 0.64 GB drafter
+(DSpark) that others report faster on code and repeated text and slower in chat.
+
 ## pf-server on main, a coherence pass (2026-11-25)
 
 pf-server had stayed on its branch since 11-21, and its old binary broke when the Code5 file

@@ -1,0 +1,41 @@
+diff --git a/src/ink2.metal b/src/ink2.metal
+index c5e73ce9..2193afe3 100644
+--- a/src/ink2.metal
++++ b/src/ink2.metal
+@@ -1454,19 +1454,24 @@ kernel void ink2_expert_down4(device const uchar *w [[buffer(0)]], device const
+     bool nv = a.type == INK2_NVFP4;
+     uint units = nv ? a.cols / 16 : a.cols / 8;      /* per expert: NVFP4 sub-blocks or MXFP8 groups */
+     float total = 0;
+-    for (uint n = lane; n < a.k * units; n += 32) {
+-        uint k = n / units, j = n % units, e = uint(ids[k]);
++    for (uint k = 0, j = lane; k < a.k; k++, j -= units) {   /* j runs on from one expert to the next */
++        uint e = uint(ids[k]);
+         device const uchar *row = w + ulong(e) * a.expert_bytes + ulong(r) * rb;
+-        device const float *xs = act + ulong(k) * a.cols + ulong(j) * (nv ? 16 : 8);
+-        if (nv) {
+-            float4 x0 = *(device const float4 *)(xs), x1 = *(device const float4 *)(xs + 4);
+-            float4 x2 = *(device const float4 *)(xs + 8), x3 = *(device const float4 *)(xs + 12);
+-            total += nvfp4_sub(row, j, x0, x1, x2, x3) * (weights[k] * factor[e]);
+-        } else {
+-            device const uchar *blk = row + ulong(j / 4) * 33, *v = blk + 1 + 8 * (j % 4);
+-            float part = 0;
+-            for (uint i = 0; i < 8; i++) part += e4m3(v[i]) * xs[i];
+-            total += part * exp2(float(blk[0]) - 127.0f) * weights[k];
++        device const float *xk = act + ulong(k) * a.cols;
++        float coef = nv ? weights[k] * factor[e] : weights[k];
++        for (; j < units; j += 32) {
++            if (nv) {
++                device const float *xs = xk + 16 * j;
++                float4 x0 = *(device const float4 *)(xs), x1 = *(device const float4 *)(xs + 4);
++                float4 x2 = *(device const float4 *)(xs + 8), x3 = *(device const float4 *)(xs + 12);
++                total += nvfp4_sub(row, j, x0, x1, x2, x3) * coef;
++            } else {
++                device const float *xs = xk + 8 * j;
++                device const uchar *blk = row + ulong(j / 4) * 33, *v = blk + 1 + 8 * (j % 4);
++                float part = 0;
++                for (uint i = 0; i < 8; i++) part += e4m3(v[i]) * xs[i];
++                total += part * exp2(float(blk[0]) - 127.0f) * coef;
++            }
+         }
+     }
+     total = simd_sum(total);

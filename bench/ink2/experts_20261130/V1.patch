@@ -1,0 +1,20 @@
+--- a/src/ink2.metal
++++ b/src/ink2.metal
+@@ -16,7 +16,7 @@
+ /* float8 E4M3 (fn variant), as in the checkpoint's scales and MXFP8 values */
+ static inline float e4m3(uchar code) {
+     uint e = (code >> 3) & 15u, m = code & 7u;
+-    float v = e == 0 ? float(m) * 0x1p-9f : (1.0f + float(m) / 8.0f) * exp2(float(e) - 7.0f);
++    float v = e == 0 ? float(m) * 0x1p-9f : as_type<float>(((e + 120u) << 23) | (m << 20));
+     return (code & 0x80) ? -v : v;
+ }
+ 
+@@ -1299,7 +1299,7 @@
+     } else {
+         for (uint j = lane; j < cols / 8; j += 32) {
+             device const uchar *blk = row + ulong(j / 4) * 33;
+-            float sc = exp2(float(blk[0]) - 127.0f);
++            float sc = as_type<float>(uint(blk[0]) << 23);
+             device const uchar *v = blk + 1 + 8 * (j % 4);
+             device const float *xs = x + 8 * j;
+             float part = 0;
