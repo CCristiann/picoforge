@@ -47,6 +47,7 @@ size_t pf_ink_generate(PfInk *, int32_t *ids, size_t held, size_t total, size_t 
                        void *ctx, PfReplyStats *);
 /* The tokens before the first user message: tools, system prompt and effort. 0 if there is none. */
 size_t pf_ink_system_end(const PfInk *, const int32_t *ids, size_t n);
+const char *pf_ink_token_text(const PfInk *, int32_t id, size_t *len);   /* a token's bytes (--trace) */
 /* One assistant message as the template renders it (tests' canned replies); the length, 0 if it does not fit. */
 size_t pf_ink_render_reply(PfInk *, const Qwen4Json *message, int32_t *out, size_t cap);
 /* messages[k+1..) rendered after out[0..n), which ends with the exact tokens of messages[k] (an

@@ -567,6 +567,12 @@ size_t pf_ink_system_end(const PfInk *k, const int32_t *ids, size_t n) {
     return 0;
 }
 
+const char *pf_ink_token_text(const PfInk *k, int32_t id, size_t *len) {
+    *len = 0;
+    const unsigned char *b = ink2_token_bytes(k->tok, id, len);
+    return b ? (const char *)b : "";
+}
+
 size_t pf_ink_render_reply(PfInk *k, const Qwen4Json *message, int32_t *out, size_t cap) {
     Ids o = {out, 0, cap, false};
     assistant(k, &o, message);

@@ -195,6 +195,43 @@ class TinyServerTests(unittest.TestCase):
         self.assertIn("tokens not saved", server.log())
         self.assertEqual(list(server.cache.iterdir()), [])
 
+    def test_the_log_says_why_a_prompt_is_read_again(self):
+        """Each kind of cache miss has its reason in the log; --trace shows the tokens that differ."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        trace = Path(tmp.name) / "trace.txt"
+        server = self.start("--no-cache", "--trace", str(trace))
+        g = dict(max_tokens=8, temperature=0)
+        ask = [SYSTEM, {"role": "user", "content": "First question"}]
+
+        def miss(messages, **kw):
+            misses = server.log().count("cache miss")
+            usage = server.chat(messages, **g, **kw)["usage"]
+            lines = [line for line in server.log().splitlines() if "cache miss" in line]
+            self.assertEqual(cached(usage), 0)
+            self.assertEqual(len(lines), misses + 1, server.log())
+            return lines[-1]
+
+        first = server.chat(ask, **g)["usage"]
+        self.assertNotIn("cache miss", server.log())                # an empty cache is not a miss
+        self.assertIn(f"#1 chat, 2 messages, 1 tools: {first['prompt_tokens']} tokens, 0 reused, {first['prompt_tokens']} to read",
+                      server.log())
+        self.assertIn("#1 first token after", server.log())
+        self.assertIn("#1 done in", server.log())
+        edited = [*ask, {"role": "assistant", "content": "Not what you wrote"}, {"role": "user", "content": "Go on"}]
+        line = miss(edited)
+        self.assertIn(f"shares the first {first['prompt_tokens']}", line.replace(str(first["prompt_tokens"] + 1), str(first["prompt_tokens"])))
+        self.assertIn("our last reply came back changed", line)
+        self.assertIn("a shorter prompt", miss(edited))             # the same again: a retry
+        self.assertIn("another conversation, or an earlier message changed",
+                      miss([SYSTEM, {"role": "user", "content": "Another question"}]))
+        self.assertIn("another system prompt or other tools", miss([OTHER_SYSTEM, *ask[1:]]))
+        self.assertIn("another system prompt or other tools", miss([OTHER_SYSTEM, *ask[1:]], tools=[]))
+        text = trace.read_text()
+        self.assertEqual(text.count("cache miss"), 5)
+        self.assertRegex(text, r'!= live .* \| prompt \d+ "N"')     # the first byte of the edited reply
+        self.assertEqual(trace.stat().st_mode & 0o777, 0o600)
+
     def test_context_length_error(self):
         server = self.start()
         with self.assertRaises(urllib.error.HTTPError) as e:
@@ -313,6 +350,10 @@ class InklingServerTests(unittest.TestCase):
         waited = time.time() - began
         print(f"stopped {waited:.1f} s after the client hung up:", self.server.log().strip().splitlines()[-1])
         self.assertLess(waited, 10)
+        # a retry goes on from what was read: whole blocks, not the whole prompt
+        usage = self.server.chat([{"role": "user", "content": "one two three four five six seven " * 950}], max_tokens=4)["usage"]
+        print("the retry reuses", cached(usage), "of", usage["prompt_tokens"])
+        self.assertEqual(cached(usage), 2048)
 
 
 if __name__ == "__main__":
