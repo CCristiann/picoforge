@@ -53,9 +53,13 @@ token, the context takes another 0.5 ms.
   drafter is also tried. Four planted bugs are caught.
 - **Programs:** the chat and server suites pass with drafts off, 3 and `auto`, on the fixture. Whole
   conversations are the same, greedy and sampled.
-- **Real weights:** the 18 greedy runs below gave the same tokens with drafts and without. Sampling,
-  the server and the agent have not been run with drafts on the real weights, and neither have
-  long contexts.
+- **Real weights:** `test_ink2_spec` with 24 tokens per case (`spec_real_weights.txt`): every token and
+  every logit is that of plain decoding, greedy and sampled, with the oracle at every depth and with
+  the real drafter. The 18 greedy runs below gave the same tokens with drafts and without. The 7
+  server tests and the chat test pass with `PICOFORGE_INK2_DRAFT=auto` (the chat test mostly checks
+  how the conversation is rendered and the memory limit). With drafts off, after the merge, G3 passes
+  13 of 13, with the same prefill errors as before (5.6e-5, and 6.3e-4 at 1100 tokens), and so do the
+  84 kernel checks. The agent and long contexts have not been run with drafts on the real weights.
 
 ## Speed: first runs only
 
@@ -89,6 +93,8 @@ run, drafts, context and CPU work came to about 10 ms a round, for 3.16 tokens a
   check there whether passes are still slower inside a round.
 - While drafts are off, `auto` still updates the context for every token (0.5 ms, about 2% of one):
   do it for many tokens at once.
-- Tune `auto`. It was slower than 3 fixed drafts on the text correction.
+- Tune `auto`. It was slower than 3 fixed drafts on the text correction. It also starts too
+  optimistic: on the prompt of `spec_real_weights.txt` (arbitrary token ids) it asked for 21 drafts in
+  22 steps and ran none of them, and each call takes about 6 ms.
 - Then decide the default. A loaded checkpoint has no drafter context, so after it the drafter only
   sees the tokens that follow.
