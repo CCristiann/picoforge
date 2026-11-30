@@ -5,7 +5,8 @@
  * Draft: the block is the anchor and block - 1 masks, one pass of three layers. Its keys and values
  * go after the context, where the next context rows will overwrite them. Then the Markov head picks
  * the drafts one after the other on the GPU, inside the same command buffer: each one changes the
- * logits of the next. The unembedding U (0.9 GB) is read once for all of them. A draft's bias is
+ * logits of the next. The block's matrices are packed as the target's (ink2_pack.h), and the decode
+ * kernels read them once for its 8 rows. The unembedding U (0.9 GB) is read once for all of them. A draft's bias is
  * U (A latent + a) = (U A) latent + U a, and U A [vocab, rank] and U a are made once, at load. */
 #include "ink2_gpu_internal.h"
 #include "ink2_dspark_gpu.h"
@@ -13,9 +14,13 @@
 
 enum { SPARK_KEYS = 1024, SPARK_TURNS = 2 };     /* ink2.metal; turn tables: the context's, the block's */
 
+/* a block's matrix; pack: its copy in s->packed, if it can be packed (a fixture's cannot) */
+typedef struct { Buf w; uint32_t rows, cols; bool packed; Packed pack; } SparkMat;
+
 typedef struct {
     Buf dflare_norm, in_norm, post_norm, q_norm, k_norm, k_norm_ctx;
-    Buf q, k, v, k_ctx, v_ctx, o, gate, up, down;
+    Buf k_ctx, v_ctx;
+    SparkMat q, k, v, o, gate, up, down;
     size_t kc, vc;                               /* in the kv buffer, in floats */
     uint32_t cap;
 } SparkLayer;
@@ -27,7 +32,7 @@ struct Ink2DsparkGpu {
     SparkLayer layer[INK2_DSPARK_LAYERS];
     Buf mask, norm, markov_norm, markov_embed, rnn, rnn_bias;
     float alpha[INK2_DSPARK_VISITS][INK2_DSPARK_VISITS];    /* softmaxed rows of fuse_weight */
-    id<MTLBuffer> kv, work, turn, low, bias, part, best, tokens, probs;
+    id<MTLBuffer> packed, kv, work, turn, low, bias, part, best, tokens, probs;
     /* regions of `work`, in floats */
     size_t x, n, q, k, v, qn, att, o, gate, up, rows, mixed, state, latent, concat, z, base;
     uint32_t first, pos;                         /* the context holds the tokens first .. pos - 1 */
@@ -50,10 +55,21 @@ static Buf region(const Ink2DsparkGpu *s, size_t floats) { return (Buf){s->work,
 
 /* y[t] = w x[t] for t rows, w BF16 [rows, cols] */
 static void mul(Enc *e, Buf w, uint32_t rows, uint32_t cols, uint32_t t, Buf x, Buf y) {
+    e->g->weight = cols > rows ? "narrowing" : rows > cols ? "widening" : "square";    /* the profile's label */
     struct { uint32_t t, n, k, wtype, x_stride, y_stride; } a = {t, rows, cols, 30, cols, rows};
     uint32_t m = t <= 512 ? 16 : 64;
     const char *kernel = cols % 32 == 0 ? (m == 16 ? "ink2_gemm16d" : "ink2_gemm64d") : m == 16 ? "ink2_gemm16" : "ink2_gemm64";
     go(e, kernel, MTLSizeMake((rows + 63) / 64, (t + m - 1) / m, 1), 128, 3, (Buf[]){w, x, y}, &a, sizeof a);
+}
+
+/* as mul, for the block's few rows */
+static void product(Ink2DsparkGpu *s, Enc *e, const SparkMat *w, uint32_t t, Buf x, Buf y) {
+    static const char *const kernel[INK2_ROWS] = {"ink2_matvec12", "ink2_matvec12_2", "ink2_matvec12_3", "ink2_matvec12_4",
+        "ink2_matvec12_5", "ink2_matvec12_6", "ink2_matvec12_7", "ink2_matvec12_8"};
+    if (!w->packed || t > INK2_ROWS) { mul(e, w->w, w->rows, w->cols, t, x, y); return; }
+    struct { uint32_t rows, cols, type; } a = {w->rows, w->cols, 30};
+    go(e, kernel[t - 1], MTLSizeMake((w->rows + 3) / 4, 1, 1), 128, 5,
+       (Buf[]){{s->packed, w->pack.head}, {s->packed, w->pack.data}, w->w, x, y}, &a, sizeof a);
 }
 
 static void grid(Enc *e, const char *kernel, size_t w, size_t h, int nbuf, const Buf *bufs, const void *args, size_t len) {
@@ -67,6 +83,7 @@ static int run(Ink2DsparkGpu *s, Enc *e) {
     [e->cb commit];
     [e->cb waitUntilCompleted];
     s->ms = (e->cb.GPUEndTime - e->cb.GPUStartTime) * 1e3;
+    if (s->g->profile) ink2_gpu_print_profile(s->g, e->t);
     if (e->cb.error) fprintf(stderr, "dspark gpu: %s\n", e->cb.error.localizedDescription.UTF8String);
     return e->cb.error ? -1 : 0;
 }
@@ -142,13 +159,13 @@ int ink2_dspark_gpu_context(Ink2DsparkGpu *s) {
 static void spark_layer(Ink2DsparkGpu *s, Enc *e, uint32_t i, Buf turn) {
     const Ink2DsparkConfig *c = &s->d->c;
     SparkLayer *y = &s->layer[i];
-    uint32_t B = c->block, H = c->hidden, A_ = c->heads * c->head_dim, KV = c->kv_heads * c->head_dim, p = s->pos;
+    uint32_t B = c->block, H = c->hidden, KV = c->kv_heads * c->head_dim, p = s->pos;
     Buf x = region(s, s->x), n = region(s, s->n), kc = {s->kv, y->kc * sizeof(float)}, vc = {s->kv, y->vc * sizeof(float)};
     rms(e, x, y->in_norm, n, B, H, H, H, c->eps);
     parallel_begin(e);
-    mul(e, y->q, A_, H, B, n, region(s, s->q));
-    mul(e, y->k, KV, H, B, n, region(s, s->k));
-    mul(e, y->v, KV, H, B, n, region(s, s->v));
+    product(s, e, &y->q, B, n, region(s, s->q));
+    product(s, e, &y->k, B, n, region(s, s->k));
+    product(s, e, &y->v, B, n, region(s, s->v));
     parallel_end(e);
     parallel_begin(e);
     heads(e, c->heads, c->head_dim, B, region(s, s->q), y->q_norm, turn, region(s, s->qn), 0, B, c->eps);
@@ -160,15 +177,15 @@ static void spark_layer(Ink2DsparkGpu *s, Enc *e, uint32_t i, Buf turn) {
         c->heads, c->kv_heads, c->head_dim, B, lo, p + B, y->cap, (p + B - lo + SPARK_KEYS - 1) / SPARK_KEYS};
     go(e, "ink2_spark_attend", MTLSizeMake(c->heads, a.splits, 1), 128, 4, (Buf[]){region(s, s->qn), kc, vc, {s->part, 0}}, &a, sizeof a);
     go(e, "ink2_spark_merge", MTLSizeMake(c->heads, B, 1), 32, 2, (Buf[]){{s->part, 0}, region(s, s->att)}, &a, sizeof a);
-    mul(e, y->o, H, A_, B, region(s, s->att), region(s, s->o));
+    product(s, e, &y->o, B, region(s, s->att), region(s, s->o));
     elems(e, "ink2_add", (size_t)B * H, 3, (Buf[]){x, region(s, s->o), x}, 0);
     rms(e, x, y->post_norm, n, B, H, H, H, c->eps);
     parallel_begin(e);
-    mul(e, y->gate, c->ffn, H, B, n, region(s, s->gate));
-    mul(e, y->up, c->ffn, H, B, n, region(s, s->up));
+    product(s, e, &y->gate, B, n, region(s, s->gate));
+    product(s, e, &y->up, B, n, region(s, s->up));
     parallel_end(e);
     elems(e, "ink2_spark_gated", (size_t)B * c->ffn, 2, (Buf[]){region(s, s->gate), region(s, s->up)}, 0);
-    mul(e, y->down, H, c->ffn, B, region(s, s->gate), region(s, s->o));
+    product(s, e, &y->down, B, region(s, s->gate), region(s, s->o));
     elems(e, "ink2_add", (size_t)B * H, 3, (Buf[]){x, region(s, s->o), x}, 0);
 }
 
@@ -241,7 +258,36 @@ static int low_rank(Ink2DsparkGpu *s) {
     }
 }
 
+enum { SPARK_MATS = 7 };                         /* of each layer, for the block */
+static void layer_mats(SparkLayer *y, SparkMat *out[SPARK_MATS]) {
+    SparkMat *all[SPARK_MATS] = {&y->q, &y->k, &y->v, &y->o, &y->gate, &y->up, &y->down};
+    memcpy(out, all, sizeof all);
+}
+
+/* Packs the block's matrices. With no memory for it they stay as they are. */
+static size_t packed_size(const Ink2Mat *w) { return pad16(ink2_pack_head_bytes(w)) + pad16(ink2_pack_data_bytes(w)); }
+static void pack_matrices(Ink2DsparkGpu *s, size_t bytes) {
+    s->packed = bytes ? [s->g->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared] : nil;
+    if (!s->packed) return;
+    size_t at = 0;
+    for (uint32_t i = 0; i < s->d->c.layers; i++) {
+        SparkMat *mats[SPARK_MATS];
+        layer_mats(&s->layer[i], mats);
+        for (int j = 0; j < SPARK_MATS; j++) {
+            Ink2Mat w = {(const char *)mats[j]->w.b.contents + mats[j]->w.off, 30, mats[j]->rows, mats[j]->cols};
+            if (!ink2_pack_fits(&w)) continue;
+            mats[j]->pack = (Packed){at, at + pad16(ink2_pack_head_bytes(&w))};
+            char *base = s->packed.contents;
+            ink2_pack(&w, (uint8_t *)base + mats[j]->pack.head, (uint32_t *)(void *)(base + mats[j]->pack.data));
+            mats[j]->packed = true;
+            at += packed_size(&w);
+        }
+    }
+}
+
 static void find_weights(Ink2DsparkGpu *s) {
+    const Ink2DsparkConfig *c = &s->d->c;
+    uint32_t H = c->hidden, A_ = c->heads * c->head_dim, KV = c->kv_heads * c->head_dim;
     for (uint32_t i = 0; i < s->d->c.layers; i++) {
         SparkLayer *y = &s->layer[i];
         y->dflare_norm = weight(s, "layers.%u.dflare_norm.weight", i);
@@ -250,15 +296,15 @@ static void find_weights(Ink2DsparkGpu *s) {
         y->q_norm = weight(s, "layers.%u.self_attn.q_norm.weight", i);
         y->k_norm = weight(s, "layers.%u.self_attn.k_norm.weight", i);
         y->k_norm_ctx = weight(s, "layers.%u.self_attn.k_norm_ctx.weight", i);
-        y->q = weight(s, "layers.%u.self_attn.q_proj.weight", i);
-        y->k = weight(s, "layers.%u.self_attn.k_proj.weight", i);
-        y->v = weight(s, "layers.%u.self_attn.v_proj.weight", i);
+        y->q = (SparkMat){.w = weight(s, "layers.%u.self_attn.q_proj.weight", i), .rows = A_, .cols = H};
+        y->k = (SparkMat){.w = weight(s, "layers.%u.self_attn.k_proj.weight", i), .rows = KV, .cols = H};
+        y->v = (SparkMat){.w = weight(s, "layers.%u.self_attn.v_proj.weight", i), .rows = KV, .cols = H};
         y->k_ctx = weight(s, "layers.%u.self_attn.k_proj_ctx.weight", i);
         y->v_ctx = weight(s, "layers.%u.self_attn.v_proj_ctx.weight", i);
-        y->o = weight(s, "layers.%u.self_attn.o_proj.weight", i);
-        y->gate = weight(s, "layers.%u.mlp.gate_proj.weight", i);
-        y->up = weight(s, "layers.%u.mlp.up_proj.weight", i);
-        y->down = weight(s, "layers.%u.mlp.down_proj.weight", i);
+        y->o = (SparkMat){.w = weight(s, "layers.%u.self_attn.o_proj.weight", i), .rows = H, .cols = A_};
+        y->gate = (SparkMat){.w = weight(s, "layers.%u.mlp.gate_proj.weight", i), .rows = c->ffn, .cols = H};
+        y->up = (SparkMat){.w = weight(s, "layers.%u.mlp.up_proj.weight", i), .rows = c->ffn, .cols = H};
+        y->down = (SparkMat){.w = weight(s, "layers.%u.mlp.down_proj.weight", i), .rows = H, .cols = c->ffn};
     }
     s->mask = weight(s, "mask_embed");
     s->norm = weight(s, "norm.weight");
@@ -312,6 +358,17 @@ int ink2_dspark_gpu_open(Ink2DsparkGpu **out, Ink2Gpu *g, const Ink2Dspark *d, c
         if (need > (double)g->dev.recommendedMaxWorkingSetSize) { free(s); return failed(err, errcap, "not enough GPU memory"); }
         s->store = gpu_weights_open((__bridge void *)g->dev, &d->g, 0);
         find_weights(s);
+        size_t packed = 0;
+        for (uint32_t i = 0; i < c->layers; i++) {
+            SparkMat *mats[SPARK_MATS];
+            layer_mats(&s->layer[i], mats);
+            for (int j = 0; j < SPARK_MATS; j++) {
+                Ink2Mat w = {(const char *)mats[j]->w.b.contents + mats[j]->w.off, 30, mats[j]->rows, mats[j]->cols};
+                if (ink2_pack_fits(&w)) packed += packed_size(&w);
+            }
+        }
+        if (need + (double)packed <= (double)g->dev.recommendedMaxWorkingSetSize && !getenv("PICOFORGE_INK2_NO_PACK"))
+            pack_matrices(s, packed);
         s->kv = [g->dev newBufferWithLength:kv * sizeof(float) options:MTLResourceStorageModePrivate];
         s->work = [g->dev newBufferWithLength:at * sizeof(float) options:MTLResourceStorageModeShared];
         s->part = [g->dev newBufferWithLength:part * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -338,7 +395,7 @@ void ink2_dspark_gpu_close(Ink2DsparkGpu *s) {
     for (uint32_t i = 0; i < INK2_DSPARK_LAYERS; i++) s->layer[i] = (SparkLayer){0};
     s->mask = s->norm = s->markov_norm = s->markov_embed = s->rnn = s->rnn_bias = (Buf){nil, 0};
     if (s->store) gpu_weights_close(s->store);
-    s->kv = nil; s->work = nil; s->turn = nil; s->low = nil; s->bias = nil; s->part = nil; s->best = nil;
+    s->packed = nil; s->kv = nil; s->work = nil; s->turn = nil; s->low = nil; s->bias = nil; s->part = nil; s->best = nil;
     s->tokens = nil; s->probs = nil;
     free(s);
 }

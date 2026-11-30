@@ -65,6 +65,8 @@ struct Ink2Gpu {
     NSMutableDictionary<NSString *, NSMutableArray<id<MTLCommandBuffer>> *> *stages;
 };
 
+static inline size_t pad16(size_t n) { return (n + 15) / 16 * 16; }
+
 static inline size_t mat_slot(const Ink2Gpu *g, const Ink2Mat *w) {
     return (size_t)((const char *)w - (const char *)g->m) / sizeof(void *);
 }
@@ -76,6 +78,8 @@ static inline int fail(char *err, size_t cap, const char *fmt, ...) {
     va_end(ap);
     return -1;
 }
+
+void ink2_gpu_print_profile(Ink2Gpu *g, uint32_t T);      /* ink2_gpu.m: after a profiled run, waited for */
 
 static inline uint32_t max_u(uint32_t a, uint32_t b) { return a > b ? a : b; }
 static inline uint32_t min_u(uint32_t a, uint32_t b) { return a < b ? a : b; }

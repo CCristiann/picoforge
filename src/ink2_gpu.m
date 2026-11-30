@@ -17,8 +17,6 @@
 typedef struct { uint32_t type, rows, cols, k; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertArgs;
 typedef struct { uint32_t type, n, k, experts, tile_rows; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
 
-static size_t pad16(size_t n) { return (n + 15) / 16 * 16; }
-
 /* Every dense matrix of the model, to `out` (room for 22 per layer and the output). */
 static size_t dense_matrices(const Ink2Model *m, const Ink2Mat **out) {
     size_t n = 0;
@@ -477,7 +475,7 @@ static id<MTLCommandBuffer> encode_block(Ink2Gpu *g, uint32_t T, bool trace, boo
 }
 
 /* the GPU time of each stage of the block that just finished, largest first, then forget them */
-static void print_profile(Ink2Gpu *g, uint32_t T) {
+void ink2_gpu_print_profile(Ink2Gpu *g, uint32_t T) {
     NSMutableDictionary<NSString *, NSNumber *> *ms = [NSMutableDictionary dictionary];
     double total = 0;
     for (NSString *k in g->stages) {
@@ -516,7 +514,7 @@ static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *l
             g->next_pos = g->pos;
         }
         [cb waitUntilCompleted];
-        if (g->profile) print_profile(g, T);
+        if (g->profile) ink2_gpu_print_profile(g, T);
         if (getenv("PICOFORGE_INK2_TIMING"))      /* where a block's time goes: CPU encoding, GPU work */
             fprintf(stderr, "ink2 timing: T %u, encode %.2f ms%s, GPU %.2f ms, wall %.2f ms\n", T, (encoded - began) * 1e3,
                     reused ? " (pre-encoded)" : "", (cb.GPUEndTime - cb.GPUStartTime) * 1e3, (CFAbsoluteTimeGetCurrent() - began) * 1e3);
