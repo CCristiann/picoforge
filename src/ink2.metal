@@ -824,18 +824,22 @@ kernel void ink2_depth1(device const float *queries [[buffer(0)]], device const 
  * history (the previous taps-1 inputs; at most 8 taps). Static (w BF16 [C, taps], last tap = current
  * token) or dynamic (stat BF16 [taps, C], tap 0 = current, plus dyn [T, kv_heads, taps]). The
  * output row of token t is out + t * out_stride, or the cache ring row (pos0 + t) % cap. add: plus
- * the row of `base` (strided as out), the residual sum that follows the post convs. */
+ * the row of `base` (strided as out), the residual sum that follows the post convs.
+ * LOG (ink2_conv_log, for ink2_gpu_rows): the old history and then the T inputs also go to `log`
+ * [taps - 1 + T, C], oldest first. After n of the tokens the history is its rows n .. n + taps - 2,
+ * so any number of them can be taken back. Plain decode and prefill compile without it. */
 struct ConvTArgs { uint C, taps, head_dim, t, x_stride, out_stride, ring, pos0, cap, dynamic, dyn_stride, add; };
-kernel void ink2_conv_t(device const ushort *w [[buffer(0)]], device const float *dyn [[buffer(1)]],
-                        device float *hist [[buffer(2)]], device const float *x [[buffer(3)]],
-                        device float *out [[buffer(4)]], device const float *base [[buffer(5)]],
-                        constant ConvTArgs &a [[buffer(6)]], uint ch [[thread_position_in_grid]]) {
+template <bool LOG>
+static inline void conv_impl(device const ushort *w, device const float *dyn, device float *hist, device const float *x,
+                             device float *out, device const float *base, device float *log, constant ConvTArgs &a, uint ch) {
     if (ch >= a.C) return;
     float past[8];                                   /* past[j]: input j+1 tokens back */
     for (uint j = 0; j + 1 < a.taps; j++) past[j] = hist[ulong(a.taps - 2 - j) * a.C + ch];
+    if (LOG) for (uint r = 0; r + 1 < a.taps; r++) log[ulong(r) * a.C + ch] = hist[ulong(r) * a.C + ch];
     float sc = a.dynamic ? 1.0f / sqrt(float(2 * a.taps + 1)) : 1.0f / sqrt(float(a.taps + 1));
     for (uint t = 0; t < a.t; t++) {
         float xv = x[ulong(t) * a.x_stride + ch], acc;
+        if (LOG) log[ulong(a.taps - 1 + t) * a.C + ch] = xv;
         if (a.dynamic) {
             device const float *d = dyn + ulong(t) * a.dyn_stride + ulong(ch / a.head_dim) * a.taps;
             acc = (bf16(w[ch]) + d[0]) * xv;
@@ -851,6 +855,20 @@ kernel void ink2_conv_t(device const ushort *w [[buffer(0)]], device const float
         past[0] = xv;
     }
     for (uint j = 0; j + 1 < a.taps; j++) hist[ulong(a.taps - 2 - j) * a.C + ch] = past[j];
+}
+
+kernel void ink2_conv_t(device const ushort *w [[buffer(0)]], device const float *dyn [[buffer(1)]],
+                        device float *hist [[buffer(2)]], device const float *x [[buffer(3)]],
+                        device float *out [[buffer(4)]], device const float *base [[buffer(5)]],
+                        constant ConvTArgs &a [[buffer(6)]], uint ch [[thread_position_in_grid]]) {
+    conv_impl<false>(w, dyn, hist, x, out, base, nullptr, a, ch);
+}
+kernel void ink2_conv_log(device const ushort *w [[buffer(0)]], device const float *dyn [[buffer(1)]],
+                          device float *hist [[buffer(2)]], device const float *x [[buffer(3)]],
+                          device float *out [[buffer(4)]], device const float *base [[buffer(5)]],
+                          device float *log [[buffer(6)]], constant ConvTArgs &a [[buffer(7)]],
+                          uint ch [[thread_position_in_grid]]) {
+    conv_impl<true>(w, dyn, hist, x, out, base, log, a, ch);
 }
 
 /* Blocked attention: one threadgroup per (head, token), head_dim threads. Keys lo..pos of the token

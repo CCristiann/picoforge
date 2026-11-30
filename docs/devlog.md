@@ -150,6 +150,17 @@ between lanes and for a third turn that is nearly empty. Assigning lanes by expe
 both, but it changes the single-token kernel, and a busy Mac hid the 0.2-0.4 ms that decide it. The
 code is a patch in `bench/ink2/share_20261130`. The projection in the step 1 notes is marked wrong.
 
+DSpark, step 3 (2026-11-30): `ink2_gpu_keep` takes back the last tokens of a group, for the drafts a
+model rejects. Keys and values need only the position to move back, because a sliding ring holds the
+window plus a whole block. The short convolutions keep just their last 3 inputs, so in groups their
+kernel also logs the old history and the group's inputs, and the CPU copies the right rows back (0.14
+ms; the log adds 0.1-0.3 ms to a group of 2-6 tokens). Plain decode keeps a kernel without the log.
+Every later logit and hidden state has the bits of a decode that never saw the wrong tokens, on the
+fixture (five deliberate mistakes are caught) and on the real weights. Writing these tests showed that
+the 1100-token real-weight tests no longer wrap the sliding ring, although some texts said they did:
+since L5 the ring also holds a block, and fits the whole prompt. `test_ring` wraps it now, and the
+results are the same bits (`bench/ink2/rollback_20261130`).
+
 ## pf-server on main, a coherence pass (2026-11-25)
 
 pf-server had stayed on its branch since 11-21, and its old binary broke when the Code5 file

@@ -41,10 +41,11 @@ struct Ink2Gpu {
     id<MTLCommandQueue> queue;
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipes;
     GpuWeightStore *store;
-    id<MTLBuffer> act, kv, conv, ids, tokens, group, order, where;
+    id<MTLBuffer> act, kv, conv, log, ids, tokens, group, order, where;
     Regions r;
     size_t *k_off, *v_off, *conv_off[4];         /* per slot, in floats */
     uint32_t n_ctx, pos, t_max, max_blocks;
+    uint32_t rows_from, rows_count;              /* the last ink2_gpu_rows, for ink2_gpu_keep (count 0: none) */
     /* the next decode token's command buffer, encoded on the CPU while the GPU runs the current
      * one (it reads its token id from `tokens` when it runs); valid only at position next_pos */
     id<MTLCommandBuffer> next;
@@ -309,14 +310,18 @@ static uint32_t states(const Ink2Gpu *g, size_t base, uint32_t nb, int extra, co
     return nb + (uint32_t)extra;
 }
 
+/* rows of a conv's log: its history, then the inputs of the tokens decoded together */
+static uint32_t log_rows(const Ink2Config *c) { return c->conv_taps - 1 + INK2_ROWS; }
+
 /* the conv of `x` (T rows of C, stride x_stride) into `out`; ring: the cache rows of the block */
 static void conv(Enc *e, Buf w, Buf dyn, Buf hist, Buf x, Buf out, Buf base, uint32_t C, uint32_t x_stride, int ring, uint32_t cap, int dynamic, uint32_t head_dim) {
     const Ink2Config *c = &e->g->m->c;
     struct { uint32_t C, taps, head_dim, t, x_stride, out_stride, ring, pos0, cap, dynamic, dyn_stride, add; } a = {
         C, c->conv_taps, head_dim ? head_dim : 1, e->t, x_stride, C, (uint32_t)ring, e->g->pos, cap ? cap : 1, (uint32_t)dynamic,
         max_u(c->kv_heads, c->kv_heads_swa) * c->conv_taps, base.b != nil};
-    go(e, "ink2_conv_t", MTLSizeMake((C + 255) / 256, 1, 1), 256, 6,
-       (Buf[]){w, dynamic ? dyn : w, hist, x, out, base.b ? base : x}, &a, sizeof a);
+    Buf log = {e->g->log, hist.off / (c->conv_taps - 1) * log_rows(c)};     /* every history has taps - 1 rows */
+    go(e, e->exact ? "ink2_conv_log" : "ink2_conv_t", MTLSizeMake((C + 255) / 256, 1, 1), 256, e->exact ? 7 : 6,
+       (Buf[]){w, dynamic ? dyn : w, hist, x, out, base.b ? base : x, log}, &a, sizeof a);
 }
 
 /* The loop's message gates of `count` inputs: h = (1 - tanh f) h + tanh(g) m, with f and g from the
@@ -631,8 +636,9 @@ static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *l
         const Ink2Config *c = &g->m->c;
         CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
         atomic_store(&g->last_use, uptime_ns());
+        g->rows_count = 0;                          /* this block's state replaces the one rows could take back */
         id<MTLCommandBuffer> cb = g->next;
-        bool reused = cb && T == 1 && !trace && g->next_pos == g->pos;     /* with one token, exact changes nothing */
+        bool reused = cb && T == 1 && !trace && !exact && g->next_pos == g->pos;     /* exact: it also logs the convs */
         g->next = nil;                              /* an unused pre-encoded buffer is dropped, never committed */
         if (!reused) cb = encode_block(g, T, trace != NULL, exact);
         CFAbsoluteTime encoded = CFAbsoluteTimeGetCurrent();
@@ -680,7 +686,33 @@ int ink2_gpu_forward(Ink2Gpu *g, const int32_t *tokens, size_t count, float *log
 int ink2_gpu_rows(Ink2Gpu *g, const int32_t *tokens, uint32_t count, float *logits, float *trace) {
     if (!count || count > INK2_ROWS || count > g->t_max || g->pos + count > g->n_ctx) return -1;
     for (uint32_t i = 0; i < count; i++) if (tokens[i] < 0 || (uint32_t)tokens[i] >= g->m->c.vocab) return -1;
-    return forward_block(g, tokens, count, logits, trace, true);
+    uint32_t from = g->pos;
+    if (forward_block(g, tokens, count, logits, trace, true)) return -1;
+    g->rows_from = from;
+    g->rows_count = count;
+    return 0;
+}
+
+/* Keys and values past the new position are overwritten when their tokens come. In a sliding ring
+ * the rows have overwritten only keys out of the window of every position that can be kept: it
+ * holds window + T_max positions, and count <= T_max. The convs keep just their last inputs, so
+ * their histories come back from the log. The GPU is idle: every block is waited for. */
+int ink2_gpu_keep(Ink2Gpu *g, uint32_t keep) {
+    const Ink2Config *c = &g->m->c;
+    if (!g->rows_count || keep > g->rows_count) return -1;
+    float *hist = g->conv.contents;
+    const float *log = g->log.contents;
+    for (size_t s = 0; keep < g->rows_count && s < g->m->n_steps; s++) {
+        uint32_t i = g->m->steps[s].layer, slot = g->m->steps[s].slot;
+        uint32_t kv = c->full[i] ? c->kv_heads * c->head_dim : c->kv_heads_swa * c->head_dim_swa;
+        for (int j = 0; j < 4; j++) {
+            size_t C = j < 2 ? kv : c->hidden, at = g->conv_off[j][slot];
+            memcpy(hist + at, log + at / (c->conv_taps - 1) * log_rows(c) + keep * C, (c->conv_taps - 1) * C * sizeof *hist);
+        }
+    }
+    g->pos = g->rows_from + keep;
+    g->rows_count = 0;
+    return 0;
 }
 
 int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace) {
@@ -692,7 +724,7 @@ int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace) {
 static const char *const KERNELS[] = {
     "ink2_matvec", "ink2_expert_gate_up", "ink2_expert_down", "ink2_copy", "ink2_add", "ink2_mul_sigmoid", "ink2_softcap",
     "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_gate_up_batch", "ink2_expert_down_batch",
-    "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
+    "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_conv_log", "ink2_attend_t",
     "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
     "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16",
     "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_matvec12",
@@ -762,7 +794,7 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
         if (g->t_max > n_ctx) g->t_max = n_ctx;
         g->max_blocks = c->layers / c->block + 2;
         if (g->max_blocks + 2 > MAX_STATES) { free(g); return fail(err, cap, "ink2 gpu: too many residual blocks"); }
-        if (c->conv_taps > 9) { free(g); return fail(err, cap, "ink2 gpu: short convolutions above 9 taps"); }
+        if (c->conv_taps < 2 || c->conv_taps > 9) { free(g); return fail(err, cap, "ink2 gpu: short convolutions of 2 to 9 taps only"); }
         g->dev = MTLCreateSystemDefaultDevice();
         g->queue = [g->dev newCommandQueue];
         NSError *e = nil;
@@ -808,7 +840,8 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
             }
         }
         /* past the GPU budget the Mac swaps or freezes: refuse before allocating */
-        double need = (double)m->g.file_size + (double)(g->r.total + kv_total + conv_total) * sizeof(float);
+        double need = (double)m->g.file_size + (double)(g->r.total + kv_total + conv_total +
+                       conv_total / (c->conv_taps - 1) * log_rows(c)) * sizeof(float);
         double budget = (double)g->dev.recommendedMaxWorkingSetSize;
         if (need > budget) {
             ink2_gpu_close(g);
@@ -820,12 +853,13 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
         g->kv = [g->dev newBufferWithLength:kv_total * sizeof(float) options:MTLResourceStorageModePrivate];
         g->conv = [g->dev newBufferWithLength:conv_total * sizeof(float) options:MTLResourceStorageModeShared];
         memset(g->conv.contents, 0, conv_total * sizeof(float));      /* conv histories start at zero */
+        g->log = [g->dev newBufferWithLength:conv_total / (c->conv_taps - 1) * log_rows(c) * sizeof(float) options:MTLResourceStorageModeShared];
         g->ids = [g->dev newBufferWithLength:pairs * sizeof(int) options:MTLResourceStorageModeShared];
         g->tokens = [g->dev newBufferWithLength:g->t_max * sizeof(int) options:MTLResourceStorageModeShared];
         g->group = [g->dev newBufferWithLength:(2 * c->experts + 2) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         g->order = [g->dev newBufferWithLength:pairs * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         g->where = [g->dev newBufferWithLength:pairs * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        if (!g->act || !g->kv || !g->conv || !g->ids || !g->tokens || !g->group || !g->order || !g->where || !g->store) {
+        if (!g->act || !g->kv || !g->conv || !g->log || !g->ids || !g->tokens || !g->group || !g->order || !g->where || !g->store) {
             ink2_gpu_close(g);
             return fail(err, cap, "ink2 gpu: buffers");
         }
@@ -842,6 +876,7 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
 
 void ink2_gpu_reset(Ink2Gpu *g) {
     g->pos = 0;
+    g->rows_count = 0;
     g->next = nil;
     memset(g->conv.contents, 0, g->conv.length);
 }
@@ -861,7 +896,7 @@ void ink2_gpu_close(Ink2Gpu *g) {
     free(g->pack); free(g->pack_at);
     free(g->k_off); free(g->v_off);
     for (int j = 0; j < 4; j++) free(g->conv_off[j]);
-    g->act = nil; g->kv = nil; g->conv = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
+    g->act = nil; g->kv = nil; g->conv = nil; g->log = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
     g->packed = nil;
     g->pipes = nil; g->queue = nil; g->dev = nil; g->next = nil;
     free(g);

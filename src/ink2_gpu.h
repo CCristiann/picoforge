@@ -25,6 +25,10 @@ int ink2_gpu_forward(Ink2Gpu *g, const int32_t *tokens, size_t count, float *log
  * give one at a time, and the same caches. trace (when not NULL) is that of the last token. */
 enum { INK2_ROWS = 8 };
 int ink2_gpu_rows(Ink2Gpu *g, const int32_t *tokens, uint32_t count, float *logits, float *trace);
+/* Right after ink2_gpu_rows: keep its first `keep` tokens (0 to count) and take back the others. The
+ * state is then, bit for bit, the one after those tokens alone. -1 if the last call was not
+ * ink2_gpu_rows, or keep is over its count. */
+int ink2_gpu_keep(Ink2Gpu *g, uint32_t keep);
 /* Decode one token at the next position: logits [vocab_unpadded]; trace as in ink2_cpu_token. */
 int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace);
 

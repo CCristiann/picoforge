@@ -1,10 +1,13 @@
 /* Test driver for the Inkling 2 forward: decodes a token sequence one token at a time, on the CPU
  * or, given a metallib, on Metal.
- *   ink2_forward MODEL.gguf IDS.txt OUT.bin KEEP [ink2.metallib [block | rows:N,N,...]]
+ *   ink2_forward MODEL.gguf IDS.txt OUT.bin KEEP [ink2.metallib [block | rows:N,N,... | draft:N:K,...]]
  * block: the whole sequence through ink2_gpu_forward (prefill blocks); only the last position's
  * argmax and logits are written (KEEP 1, the other argmax entries -1).
  * rows: ink2_gpu_rows on groups of N, N, ... tokens, the list repeated (0: prefill the next 32
  * tokens with ink2_gpu_forward instead, which gives only the last one's logits).
+ * draft: groups of N tokens through ink2_gpu_rows of which the first K are the sequence's and the
+ * others wrong, then ink2_gpu_keep(K), the list repeated (0:1 is one plain token). The last token
+ * is a plain one, so its trace is that of a whole decode.
  * IDS.txt: whitespace-separated token ids. OUT.bin (float32 / int32, little-endian):
  *   int32 T, V, STEPS, H, KEEP; int32 argmax[T]; float logits[KEEP][V] (last KEEP positions);
  *   float trace[STEPS][H] (hidden after every layer application, last position). */
@@ -48,6 +51,40 @@ static int rows_mode(Ink2Gpu *gpu, const char *list, const int32_t *ids, int cou
     return 0;
 }
 
+/* As rows_mode, with wrong tokens that ink2_gpu_keep takes back. */
+static int draft_mode(Ink2Gpu *gpu, const char *list, const int32_t *ids, int count, int keep, uint32_t V,
+                      int32_t *argmax, float *logits, float *trace) {
+    int size[16], kept[16], n = 0;
+    for (const char *p = list; n < 16 && *p; n++) {
+        if (sscanf(p, "%d:%d", &size[n], &kept[n]) != 2) return -1;
+        p += strcspn(p, ",");
+        if (*p == ',') p++;
+    }
+    float *rows = malloc((size_t)INK2_ROWS * V * sizeof *rows);
+    int32_t group[INK2_ROWS];
+    if (!n || !rows) return -1;
+    int rc = 0;
+    for (int t = 0, k = 0; !rc && t < count; k++) {
+        int last = t == count - 1, plain = last || !size[k % n], K = plain ? 1 : kept[k % n], N = plain ? 1 : size[k % n];
+        if (K > count - 1 - t && !last) K = count - 1 - t;
+        if (N > count - t) N = count - t;
+        if (N < K || N > INK2_ROWS || k > 100 * count) { rc = -1; break; }
+        for (int i = 0; i < N; i++) group[i] = i < K ? ids[t + i] : (ids[t + i] + 1 + i) % 250;   /* never the right one */
+        rc = plain ? ink2_gpu_token(gpu, group[0], rows, last ? trace : NULL) : ink2_gpu_rows(gpu, group, (uint32_t)N, rows, NULL);
+        if (!rc && !plain) rc = ink2_gpu_keep(gpu, (uint32_t)K);
+        if (!rc && !plain && ink2_gpu_keep(gpu, 0) != -1) rc = -1;       /* only once */
+        if (!rc && ink2_gpu_position(gpu) != (uint32_t)(t + K)) rc = -1;
+        for (int i = 0; !rc && i < K; i++) {
+            int slot = t + i - (count - keep);
+            argmax[t + i] = argmax_of(rows + (size_t)i * V, V);
+            if (slot >= 0) memcpy(logits + (size_t)slot * V, rows + (size_t)i * V, V * sizeof *rows);
+        }
+        t += K;
+    }
+    free(rows);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc < 5 || argc > 7) { fprintf(stderr, "usage: %s MODEL.gguf IDS.txt OUT.bin KEEP [ink2.metallib]\n", argv[0]); return 2; }
     FILE *f = fopen(argv[2], "r");
@@ -71,6 +108,9 @@ int main(int argc, char **argv) {
     if (argc == 7 && !strncmp(argv[6], "rows:", 5)) {
         if (rows_mode(gpu, argv[6] + 5, ids, t_count, keep, V, argmax, logits, trace)) { fprintf(stderr, "rows failed\n"); return 1; }
         t_count = -t_count;                            /* skip the token loop below */
+    } else if (argc == 7 && !strncmp(argv[6], "draft:", 6)) {
+        if (draft_mode(gpu, argv[6] + 6, ids, t_count, keep, V, argmax, logits, trace)) { fprintf(stderr, "drafts failed\n"); return 1; }
+        t_count = -t_count;
     } else if (argc == 7) {                            /* block mode */
         keep = 1;
         for (int t = 0; t < t_count; t++) argmax[t] = -1;

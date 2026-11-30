@@ -23,7 +23,8 @@ time:
 - Fixture: 77 tokens in groups of 1; 2; 3, 1, 4; 5; 6, 2; 7; 8; and 8, 1, 1, 5, 3. Also groups that
   follow a prefill block of 32 tokens, against single tokens after the same block.
 - Real weights: the chat golden (23 tokens; groups of 2 and of 3, 1, 8), code (33; 5, 4) and the
-  1100-token golden, past the window and its ring (4; 8, 1, 6, 3). These are part of
+  1100-token golden, past the window (4; 8, 1, 6, 3). Those runs do not wrap the sliding ring, as a
+  first version of this file said. `../rollback_20261130` checks that. These are part of
   `make test-ink2-model`, which passes. The kernels for 2 to 8 tokens are also checked alone, on
   edge cases and on real matrices.
 

@@ -24,19 +24,26 @@ ORACLE = ROOT / "build/ink2/oracle"
 METALLIB = ROOT / "build/ink2/ink2.metallib"
 
 
-def run_driver(binary, gguf, ids, keep, gpu=False, block=0, rows=None):
+def run_driver(binary, gguf, ids, keep, gpu=False, block=0, rows=None, draft=None, chunk=0):
     """block > 0: the whole sequence through the prefill path in blocks of `block` tokens. rows: sizes
-    of the groups decoded by ink2_gpu_rows, repeated (0: a prefill block of 32 tokens)."""
+    of the groups decoded by ink2_gpu_rows, repeated (0: a prefill block of 32 tokens). draft: pairs
+    (group size, tokens kept), the others of each group being wrong and taken back; (0, 1) is one
+    plain token. chunk: the largest block. A sliding layer's cache holds window + chunk positions, or
+    the whole sequence if that is shorter, so only a small chunk makes a short test wrap its ring."""
     with tempfile.TemporaryDirectory() as d:
         ids_path, out = Path(d) / "ids.txt", Path(d) / "out.bin"
         ids_path.write_text(" ".join(map(str, ids)))
-        args = [str(binary), str(gguf), str(ids_path), str(out), str(keep)] + ([str(METALLIB)] if gpu or block or rows else [])
+        args = [str(binary), str(gguf), str(ids_path), str(out), str(keep)] + ([str(METALLIB)] if gpu or block or rows or draft else [])
         env = dict(os.environ)
         if block:
             args.append("block")
             env["PICOFORGE_INK2_CHUNK"] = str(block)
+        if chunk:
+            env["PICOFORGE_INK2_CHUNK"] = str(chunk)
         if rows:
             args.append("rows:" + ",".join(map(str, rows)))
+        if draft:
+            args.append("draft:" + ",".join(f"{n}:{k}" for n, k in draft))
         r = subprocess.run(args, capture_output=True, text=True, env=env)
         if r.returncode:
             raise AssertionError(r.stderr[-2000:])
@@ -88,22 +95,42 @@ class TinyForwardTests(unittest.TestCase):
     def test_rows_are_the_single_token_bits(self):
         """Several tokens at once with the decode kernels: every token's logits, the hidden states and
         the caches (the groups that follow read them) must be the bits of one token at a time, past
-        the window (8) and its ring. 0 is a prefill block: the groups after it continue from its caches.
+        the window (8); with a chunk of 8 its ring (16 positions of 77) wraps too. 0 is a prefill
+        block: the groups after it continue from its caches.
         The fixture's matrices are too narrow to be packed (test_ink2_gpu_ops covers that kernel)."""
         import torch
         torch.manual_seed(0)
         ids = torch.randint(0, 300, (77,)).tolist()
         one = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids), gpu=True)
-        for rows in ((1,), (2,), (3, 1, 4), (5,), (6, 2), (7,), (8,), (8, 1, 1, 5, 3)):
-            got = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids), rows=rows)
-            for what, a, b in zip(("argmax", "logits", "hidden states"), got, one):
-                np.testing.assert_array_equal(a, b, err_msg=f"groups of {rows}: {what}")
+        for chunk in (0, 8):
+            self.same(run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids), gpu=True, chunk=chunk), one, f"chunk {chunk}")
+            for rows in ((1,), (2,), (3, 1, 4), (5,), (6, 2), (7,), (8,), (8, 1, 1, 5, 3)):
+                self.same(run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids), rows=rows, chunk=chunk), one,
+                          f"groups of {rows}, chunk {chunk}")
         # the same prefill block of 32 tokens, then one token at a time or in groups
         after = [run_driver(ROOT / "build/ink2_forward_asan", TINY, ids[:44], 12, rows=r)
                  for r in ((0, *(1,) * 12), (0, 5, 3, 4), (0, 8, 4))]
         for rows, got in zip(("0, 5, 3, 4", "0, 8, 4"), after[1:]):
-            for what, a, b in zip(("argmax", "logits", "hidden states"), got, after[0]):
-                np.testing.assert_array_equal(a, b, err_msg=f"groups of {rows}: {what}")
+            self.same(got, after[0], f"groups of {rows}")
+
+    def same(self, got, want, label):
+        for what, a, b in zip(("argmax", "logits", "hidden states"), got, want):
+            np.testing.assert_array_equal(a, b, err_msg=f"{label}: {what}")
+
+    @unittest.skipUnless(METALLIB.exists(), "ink2.metallib missing")
+    def test_taking_tokens_back(self):
+        """ink2_gpu_keep after groups that end with wrong tokens: whatever the number kept (0 to all),
+        every later logit and the hidden states are the bits of a decode that never saw the wrong
+        ones, so the caches and the conv histories are too. With a chunk of 8 the ring wraps."""
+        import torch
+        torch.manual_seed(1)
+        ids = torch.randint(0, 250, (77,)).tolist()
+        one = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids), gpu=True)
+        for chunk in (0, 8):
+            for draft in (((4, 2),), ((8, 1),), ((3, 3), (5, 0), (2, 1)), ((6, 5), (0, 1)), ((8, 4), (8, 7), (8, 8)),
+                          ((2, 1), (3, 2), (4, 3), (5, 4), (6, 5), (7, 6), (8, 7)), ((1, 0), (0, 1), (8, 2))):
+                self.same(run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids), draft=draft, chunk=chunk), one,
+                          f"drafts {draft}, chunk {chunk}")
 
     @unittest.skipUnless(METALLIB.exists(), "ink2.metallib missing")
     def test_block_prefill_matches_cpu(self):
@@ -139,13 +166,13 @@ class TinyForwardTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("INK2_REAL") == "1" and REAL.exists() and ORACLE.exists(),
                      "real-weight G3: INK2_REAL=1 under the GPU lock (make test-ink2-model)")
 class RealG3Tests(unittest.TestCase):
-    def check(self, name, gpu=False, block=0, back=0):
+    def check(self, name, gpu=False, block=0, back=0, chunk=0):
         """back > 0 (prefill only): the prompt without its last `back` tokens. The model is causal, so
         its last logits are a kept row of the golden (the golden has no trace for that position)."""
         z = np.load(ORACLE / f"{name}.npz")       # long prompts: the float64 golden (tools/ink2/golden.py --fp64)
         keep = 1 if block else len(z["logits_last"])
         ids = z["ids"].tolist()
-        argmax, logits, trace = run_driver(ROOT / "build/ink2_forward", REAL, ids[:len(ids) - back], keep, gpu, block)
+        argmax, logits, trace = run_driver(ROOT / "build/ink2_forward", REAL, ids[:len(ids) - back], keep, gpu, block, chunk=chunk)
         if back:
             err = float(np.abs(logits[0] - z["logits_last"][-1 - back]).max())
             print(f"{name} (prefill blocks): first {len(ids) - back} tokens, max |engine - reference| logits {err:.2e}")
@@ -182,7 +209,7 @@ class RealG3Tests(unittest.TestCase):
         self.check("chat", block=16)
 
     def test_prefill_long(self):
-        """1100 tokens in blocks of 512: past the window, ring wrapped across blocks."""
+        """1100 tokens in blocks of 512: past the window. The ring holds the whole prompt here."""
         self.check("long_fp64", block=512)
 
     def test_prefill_long_prefixes(self):
@@ -194,7 +221,7 @@ class RealG3Tests(unittest.TestCase):
 
     def test_rows_bits(self):
         """ink2_gpu_rows on the real weights: logits of every kept position, argmax of every position
-        and the last hidden states are the bits of one token at a time, across the window and its ring.
+        and the last hidden states are the bits of one token at a time, past the window.
         Only the real sizes can show some differences: with the fixture's 64-wide rows a wrong norm
         width gives the same sums."""
         for name, patterns in (("chat", ((2,), (3, 1, 8))), ("code", ((5, 4),)), ("long_fp64", ((4,), (8, 1, 6, 3)))):
@@ -207,8 +234,35 @@ class RealG3Tests(unittest.TestCase):
                     np.testing.assert_array_equal(x, y, err_msg=f"{name}, groups of {rows}: {what}")
                 print(f"{name}: {len(ids)} tokens in groups of {rows}: the bits of one at a time")
 
+    def test_ring(self):
+        """The sliding rings wrap: with a chunk of 16 they hold 1040 positions (1056 for blocks of 32),
+        not the 1100 tokens. Decode keeps the bits it has without wrapping; G3 for both. The other
+        real-weight tests never wrap them: they hold the window and a whole block (since L5)."""
+        self.check("long_fp64", gpu=True, chunk=16)
+        self.check("long_fp64", block=32)
+        ids = np.load(ORACLE / "long_fp64.npz")["ids"].tolist()
+        one = run_driver(ROOT / "build/ink2_forward", REAL, ids, 16, gpu=True)
+        for what, kw in (("one token at a time", {"gpu": True}), ("groups of 8, 1, 6, 3", {"rows": (8, 1, 6, 3)}),
+                         ("drafts taken back", {"draft": ((4, 2), (8, 5), (0, 1), (6, 6), (3, 0), (2, 1))})):
+            got = run_driver(ROOT / "build/ink2_forward", REAL, ids, 16, chunk=16, **kw)
+            for field, x, y in zip(("argmax", "logits", "hidden states"), got, one):
+                np.testing.assert_array_equal(x, y, err_msg=f"ring wrapped, {what}: {field}")
+            print(f"1100 tokens, ring wrapped, {what}: the bits of a decode without wrapping")
+
+    def test_taking_tokens_back_bits(self):
+        """ink2_gpu_keep on the real weights (see the fixture's test_taking_tokens_back)."""
+        for name, drafts in (("chat", (((4, 1),), ((8, 3), (3, 0), (0, 1)))), ("code", (((5, 4), (2, 0), (8, 2)),))):
+            ids = np.load(ORACLE / f"{name}.npz")["ids"].tolist()
+            keep = min(16, len(ids))
+            one = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, gpu=True)
+            for draft in drafts:
+                got = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, draft=draft)
+                for field, x, y in zip(("argmax", "logits", "hidden states"), got, one):
+                    np.testing.assert_array_equal(x, y, err_msg=f"{name}, drafts {draft}: {field}")
+                print(f"{name}: {len(ids)} tokens, drafts {draft} taken back: the bits of a plain decode")
+
     def test_metal_long(self):
-        """1100 tokens: past the sliding window and the relative extent, ring buffer wrapped. Gated
+        """1100 tokens: past the sliding window and the relative extent (test_ring wraps the ring). Gated
         against the float64 golden: the float32 reference drifts 0.163 on these logits."""
         self.check("long_fp64", gpu=True)
 
