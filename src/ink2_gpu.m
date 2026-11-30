@@ -133,6 +133,7 @@ static int fail(char *err, size_t cap, const char *fmt, ...) {
 }
 
 static uint32_t max_u(uint32_t a, uint32_t b) { return a > b ? a : b; }
+static uint32_t min_u(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
 #define DSPLIT 256u              /* ink2.metal: keys per threadgroup of the decode attention */
 
@@ -414,11 +415,26 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
     int gated = 0;
     if (e->t > 1 && hd <= 128 && c->rel_dim <= 16 && !getenv("PICOFORGE_INK2_SIMPLE_ATTN")) {
         /* a block: Q K^T and P V on the Neural Accelerators, 32 tokens of one head per threadgroup */
-        struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t; } aa = {
-            heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim, e->t};
-        bind(e, "ink2_attend_mm", 7, ab, &aa, sizeof aa);
-        [e->enc dispatchThreadgroups:MTLSizeMake(heads, (e->t + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        fence(e);
+        struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t, t_first, stride; } aa = {
+            heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim, e->t, 0, 0};
+        /* pass 1 keeps the scores for pass 2 in the experts' regions (act and ypair, free here): as
+         * many tokens at a time as fit; under 256 they are formed twice instead
+         * (PICOFORGE_INK2_SCORES_MIN sets that number: huge = always twice) */
+        uint32_t keys = g->pos + e->t, step = e->t;
+        if (!full && keys > c->window + 31) keys = c->window + 31;      /* a 32-token tile's keys */
+        uint32_t stride = (keys + 63) / 64 * 64;
+        size_t fit = (r->logits - r->act) / ((size_t)heads * stride) / 32 * 32;
+        if (fit && fit >= tile_rows("PICOFORGE_INK2_SCORES_MIN", min_u(e->t, 256))) {
+            aa.stride = stride;
+            if (fit < step) step = (uint32_t)fit;
+        }
+        Buf mb[8] = {ab[0], ab[1], ab[2], ab[3], ab[4], ab[5], ab[6], A(g, r->act)};
+        for (; aa.t_first < e->t; aa.t_first += step) {
+            bind(e, "ink2_attend_mm", 8, mb, &aa, sizeof aa);
+            [e->enc dispatchThreadgroups:MTLSizeMake(heads, (min_u(step, e->t - aa.t_first) + 31) / 32, 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            fence(e);
+        }
     } else if (e->t == 1 && hd <= 128 && hd % 4 == 0 && c->rel_dim <= 16 && !getenv("PICOFORGE_INK2_SIMPLE_ATTN")) {
         /* decode: the keys split across threadgroups of 256, then merged with the sink */
         uint32_t lo = full ? 0 : (g->pos + 1 > c->window ? g->pos + 1 - c->window : 0);

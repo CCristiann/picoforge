@@ -91,7 +91,8 @@ class TinyForwardTests(unittest.TestCase):
         ids = torch.randint(0, 300, (40,)).tolist()
         cpu = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids))
         # the default tiles, then every tile size: a fixture block alone would not reach the long blocks' ones
-        tiles = [{}, *({"PICOFORGE_INK2_EXPERT_TILE": r} for r in ("8", "16", "32", "64")), *({"PICOFORGE_INK2_DENSE_TILE": r} for r in ("16", "64"))]
+        tiles = [{}, *({"PICOFORGE_INK2_EXPERT_TILE": r} for r in ("8", "16", "32", "64")), *({"PICOFORGE_INK2_DENSE_TILE": r} for r in ("16", "64")),
+                 {"PICOFORGE_INK2_SCORES_MIN": "32"}, {"PICOFORGE_INK2_SCORES_MIN": "1000000"}]   # kept (in two batches), formed twice
         runs = [(b, {}) for b in (7, 16)] + [(40, t) for t in tiles]
         same = []
         for block, env in runs:

@@ -125,6 +125,54 @@ static void check_packed_edges(void) {
     if (!raw || raw == ink2_pack_head_bytes(&w)) { printf("packed edge cases: only one kind of block FAIL\n"); failures++; }
 }
 
+/* The prefill attention (wide heads, whole key chunks read in place: the fixture's 16-wide heads take
+ * neither path) against the simple kernel, with the ring wrapping and bias extents that end inside a
+ * group of 4 keys. Keeping the scores, in one dispatch or in batches, must not change a bit. */
+static void check_attention(void) {
+    enum { HEADS = 6, KV = 2, HD = 64, T = 70, REL = 5, AQ_ = 32 };
+    struct { uint32_t pos0, window, full, cap, extent; } cases[] = {
+        {0, 200, 0, 300, 200}, {250, 200, 0, 300, 200}, {517, 201, 0, 300, 201}, {190, 0, 1, 300, 99}, {0, 0, 1, 70, 33}};
+    for (size_t n = 0; n < sizeof cases / sizeof *cases; n++) {
+        uint32_t pos0 = cases[n].pos0, cap = cases[n].cap, full = cases[n].full, ext = cases[n].extent;
+        size_t nq = (size_t)T * HEADS * HD, nk = (size_t)cap * KV * HD, nb = (size_t)REL * ext;
+        id<MTLBuffer> b[7] = {floats(NULL, nq), floats(NULL, nk), floats(NULL, nk), floats(NULL, (size_t)T * HEADS * REL),
+                              [dev newBufferWithLength:nb * 2 options:MTLResourceStorageModeShared], floats(NULL, T * HEADS), nil};
+        size_t lens[4] = {nq, nk, nk, (size_t)T * HEADS * REL};
+        for (int j = 0; j < 4; j++)
+            for (size_t i = 0; i < lens[j]; i++) ((float *)b[j].contents)[i] = (float)(rand() % 2001 - 1000) / 1000.0f;
+        for (size_t i = 0; i < nb; i++) ((uint16_t *)b[4].contents)[i] = (uint16_t)((rand() & 1) << 15 | (124 + rand() % 4) << 7 | (rand() & 127));
+        for (int i = 0; i < T * HEADS; i++) ((float *)b[5].contents)[i] = (float)(rand() % 100) / 100.0f;
+        uint32_t keys = pos0 + T;
+        if (!full && keys > cases[n].window + AQ_ - 1) keys = cases[n].window + AQ_ - 1;
+        uint32_t room = (keys + 63) / 64 * 64;
+        id<MTLBuffer> kept = floats(NULL, (size_t)(T + AQ_) * HEADS * room);
+        id<MTLBuffer> outs[4];
+        for (int v = 0; v < 4; v++) {             /* 0: simple; 1: scores twice; 2: kept; 3: kept, 32 tokens at a time */
+            outs[v] = floats(NULL, nq);
+            struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t, t_first, stride; } a = {
+                HEADS, KV, HD, pos0, cases[n].window, full, cap, ext, REL, T, 0, v > 1 ? room : 0};
+            uint32_t step = v == 3 ? AQ_ : T;
+            id<MTLBuffer> __strong *in = b, out = outs[v];     /* blocks cannot capture arrays */
+            for (; a.t_first < T; a.t_first += step) {
+                uint32_t left = T - a.t_first, tiles = ((left < step ? left : step) + AQ_ - 1) / AQ_;
+                run(kernel_pipe(v ? "ink2_attend_mm" : "ink2_attend_t"), ^(id<MTLComputeCommandEncoder> enc) {
+                    for (NSUInteger j = 0; j < 6; j++) [enc setBuffer:in[j] offset:0 atIndex:j];
+                    [enc setBuffer:out offset:0 atIndex:6];
+                    if (v) [enc setBuffer:kept offset:0 atIndex:7];
+                    [enc setBytes:&a length:v ? sizeof a : sizeof a - 3 * sizeof(uint32_t) atIndex:v ? 8 : 7];
+                }, MTLSizeMake(HEADS, v ? tiles : T, 1), v ? 128 : HD);
+                if (!v) break;
+            }
+        }
+        char what[80];
+        snprintf(what, sizeof what, "attention %s pos %u extent %u", full ? "full" : "sliding", pos0, ext);
+        report(what, outs[1].contents, outs[0].contents, nq);
+        int same = !memcmp(outs[1].contents, outs[2].contents, nq * sizeof(float)) && !memcmp(outs[1].contents, outs[3].contents, nq * sizeof(float));
+        printf("%-44s kept scores: %s\n", what, same ? "the same bits ok" : "other bits FAIL");
+        failures += !same;
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc != 3) { fprintf(stderr, "usage: %s MODEL.gguf ink2.metallib\n", argv[0]); return 2; }
@@ -322,6 +370,7 @@ int main(int argc, char **argv) {
             }
         }
         check_packed_edges();
+        check_attention();
         gpu_weights_close(store);
         ink2_model_close(&m);
         free(x); free(cpu);
