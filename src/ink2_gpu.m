@@ -794,6 +794,70 @@ void ink2_gpu_reset(Ink2Gpu *g) {
 
 uint32_t ink2_gpu_position(const Ink2Gpu *g) { return g->pos; }
 
+/* ------------------------------------------------------------------ saved states */
+
+typedef struct { char magic[8]; uint32_t pos, slots; uint64_t conv_bytes; } StateHead;
+
+/* The key and value rows a later token can read, slot by slot in position order (so the ring size
+ * does not matter). The caches are private to the GPU: they pass through a shared buffer. */
+static bool state_rows(Ink2Gpu *g, FILE *f, uint32_t pos, bool read) {
+    const Ink2Config *c = &g->m->c;
+    const size_t stage_bytes = 64u << 20;
+    id<MTLBuffer> stage = [g->dev newBufferWithLength:stage_bytes options:MTLResourceStorageModeShared];
+    if (!stage) return false;
+    for (size_t s = 0; s < g->m->n_steps; s++) {
+        int full = c->full[g->m->steps[s].layer];
+        uint32_t slot = g->m->steps[s].slot, cap = ring_cap(g, full);
+        size_t row = (size_t)(full ? c->kv_heads * c->head_dim : c->kv_heads_swa * c->head_dim_swa) * sizeof(float);
+        uint32_t first = full || pos + 1 <= c->window ? 0 : pos + 1 - c->window, most = (uint32_t)(stage_bytes / row);
+        for (int side = 0; side < 2; side++)
+            for (uint32_t p = first, n; p < pos; p += n) {
+                uint32_t at = p % cap;
+                n = pos - p < cap - at ? pos - p : cap - at;    /* up to the end of the ring */
+                if (n > most) n = most;
+                size_t bytes = n * row, offset = (side ? g->v_off : g->k_off)[slot] * sizeof(float) + at * row;
+                if (read && fread(stage.contents, 1, bytes, f) != bytes) return false;
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                    [blit copyFromBuffer:read ? stage : g->kv sourceOffset:read ? 0 : offset
+                                toBuffer:read ? g->kv : stage destinationOffset:read ? offset : 0 size:bytes];
+                    [blit endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (cb.error) return false;
+                }
+                if (!read && fwrite(stage.contents, 1, bytes, f) != bytes) return false;
+            }
+    }
+    return true;
+}
+
+int ink2_gpu_state_write(Ink2Gpu *g, FILE *f) {
+    StateHead h = {.magic = "INK2ST1", .pos = g->pos, .slots = (uint32_t)g->m->n_steps, .conv_bytes = g->conv.length};
+    atomic_store(&g->last_use, uptime_ns());
+    @autoreleasepool {
+        return fwrite(&h, sizeof h, 1, f) == 1 && fwrite(g->conv.contents, 1, g->conv.length, f) == g->conv.length &&
+               state_rows(g, f, g->pos, false) ? 0 : -1;
+    }
+}
+
+int ink2_gpu_state_read(Ink2Gpu *g, FILE *f) {
+    StateHead h;
+    ink2_gpu_reset(g);
+    atomic_store(&g->last_use, uptime_ns());
+    @autoreleasepool {
+        if (fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "INK2ST1", 8) && h.pos <= g->n_ctx &&
+            h.slots == g->m->n_steps && h.conv_bytes == g->conv.length &&
+            fread(g->conv.contents, 1, g->conv.length, f) == g->conv.length && state_rows(g, f, h.pos, true)) {
+            g->pos = h.pos;
+            return 0;
+        }
+    }
+    ink2_gpu_reset(g);
+    return -1;
+}
+
 void ink2_gpu_memory(const Ink2Gpu *g, uint64_t *in_use, uint64_t *budget) {
     *in_use = g->dev.currentAllocatedSize;
     *budget = g->dev.recommendedMaxWorkingSetSize;

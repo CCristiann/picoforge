@@ -112,6 +112,29 @@ class TinyForwardTests(unittest.TestCase):
             np.testing.assert_array_equal(other, same[0])
 
 
+    @unittest.skipUnless(METALLIB.exists(), "ink2.metallib missing")
+    def test_saved_state_bits(self):
+        """A state saved and loaded into a reopened, dirtied engine gives the bits of a decode that
+        never stopped: before the window (8) fills, at its edge, and after the rings have wrapped (12
+        rows with blocks of 4), also into rings of another size."""
+        import torch
+        torch.manual_seed(0)
+        ids = torch.randint(0, 300, (40,)).tolist()
+        for chunk, other in (("4", "4"), ("4", "16"), ("16", "4")):
+            for at in (1, 5, 7, 8, 9, 12, 13, 25, 39):
+                env = {"PICOFORGE_INK2_CHUNK": chunk, "INK2_RESTART_CHUNK": other}
+                os.environ.update(env)
+                try:
+                    whole = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids), gpu=True)
+                    os.environ["INK2_RESTART"] = str(at)
+                    again = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, len(ids), gpu=True)
+                finally:
+                    for k in (*env, "INK2_RESTART"):
+                        os.environ.pop(k, None)
+                np.testing.assert_array_equal(again[1], whole[1], f"blocks {chunk} -> {other}, saved after {at}")
+                np.testing.assert_array_equal(again[2], whole[2])
+
+
 @unittest.skipUnless(os.environ.get("INK2_REAL") == "1" and REAL.exists() and ORACLE.exists(),
                      "real-weight G3: INK2_REAL=1 under the GPU lock (make test-ink2-model)")
 class RealG3Tests(unittest.TestCase):
