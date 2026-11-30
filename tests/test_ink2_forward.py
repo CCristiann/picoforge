@@ -82,6 +82,22 @@ class TinyForwardTests(unittest.TestCase):
 
 
     @unittest.skipUnless(METALLIB.exists(), "ink2.metallib missing")
+    def test_long_blocks_match_cpu(self):
+        """Blocks over 64 tokens (convs in runs of 64, experts in 64-row tiles), and blocks of 2,
+        fewer tokens than the convs' history: the next block needs some of the older inputs."""
+        import torch
+        torch.manual_seed(1)
+        ids = torch.randint(0, 300, (150,)).tolist()
+        cpu = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, 1)
+        for block in (150, 74, 2):
+            argmax, logits, trace = run_driver(ROOT / "build/ink2_forward_asan", TINY, ids, 1, block=block)
+            self.assertLess(np.abs(logits[0] - cpu[1][0]).max(), 1e-4, f"block {block}")
+            self.assertEqual(argmax[-1], cpu[0][-1])
+            for k in range(len(cpu[2])):
+                e = np.abs(trace[k] - cpu[2][k]).max() / max(1.0, np.abs(cpu[2][k]).max())
+                self.assertLess(e, 1e-5, f"block {block}, application {k}: relative {e}")
+
+    @unittest.skipUnless(METALLIB.exists(), "ink2.metallib missing")
     def test_block_prefill_matches_cpu(self):
         """The prefill path (GEMMs, grouped experts, blocked attention and convs) against the C path,
         with block boundaries in different places: measured 1.7e-6 on logits, 5e-7 per application.
