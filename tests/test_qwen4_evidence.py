@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -28,7 +29,9 @@ class EvidenceTests(unittest.TestCase):
                 self.assertIn("--continue-at", command)
                 with part.open("ab") as stream: stream.write(b"def")
                 return subprocess.CompletedProcess(command, 18 if len(offsets) == 1 else 0)
-            with patch.object(downloader, "EXPECTED_SIZE", 9), patch.object(downloader.subprocess, "run", transfer), patch.object(downloader.time, "sleep"):
+            room = SimpleNamespace(free=2**40)                 # not the free space of this machine's disk
+            with patch.object(downloader, "EXPECTED_SIZE", 9), patch.object(downloader.subprocess, "run", transfer), \
+                    patch.object(downloader.time, "sleep"), patch.object(downloader.shutil, "disk_usage", return_value=room):
                 self.assertEqual(downloader.download(root, root / "evidence"), 0)
             self.assertEqual(offsets, [3, 6])
             self.assertEqual(part.read_bytes(), b"abcdefdef")

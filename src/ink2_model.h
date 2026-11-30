@@ -1,5 +1,5 @@
 /* Inkling 2 model (weights in the GGUF mapping) and decoding state, plus the C CPU forward.
- * Experimental looped-model branch; see notes/specs/2026-11-25-looped-inkling2-design.md. */
+ * Experimental looped-model engine; docs/DESIGN.md has its stages. */
 #ifndef PICOFORGE_INK2_MODEL_H
 #define PICOFORGE_INK2_MODEL_H
 #include "ink2_config.h"
