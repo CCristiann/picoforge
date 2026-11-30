@@ -770,6 +770,7 @@ void ink2_gpu_reset(Ink2Gpu *g) {
 }
 
 uint32_t ink2_gpu_position(const Ink2Gpu *g) { return g->pos; }
+uint32_t ink2_gpu_capacity(const Ink2Gpu *g) { return g->n_ctx; }
 
 /* ------------------------------------------------------------------ saved states */
 

@@ -144,7 +144,7 @@ class DSparkTests(unittest.TestCase):
         self.assertEqual(dspark_accept.rounds({p: 7 for p in range(6)}, 0, 6, 1), 3)
 
 
-TINY, TINY_DSPARK = ROOT / "build/ink2/tiny.gguf", ROOT / "build/ink2/tiny-dspark.gguf"
+TINY, TINY_DSPARK = ROOT / "build/ink2/tiny.gguf", ROOT / "build/ink2/tiny.dspark"
 METALLIB, RUN = ROOT / "build/ink2/ink2.metallib", ROOT / "build/ink2_dspark_asan"
 
 
