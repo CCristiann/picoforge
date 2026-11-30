@@ -23,7 +23,7 @@
 
 typedef struct { id<MTLBuffer> b; NSUInteger off; } Buf;
 typedef struct { uint32_t type, rows, cols, k; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertArgs;
-typedef struct { uint32_t type, n, k, experts, kslots; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
+typedef struct { uint32_t type, n, k, experts, tile_rows; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
 
 /* activation regions, in floats from the start of `act`; each holds T_max rows */
 typedef struct {
@@ -273,7 +273,10 @@ static void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
         else
 {
             uint32_t m = tile_rows("PICOFORGE_INK2_DENSE_TILE", e->t <= 512 ? 16 : 64);
-            go(e, m == 16 ? "ink2_gemm16" : "ink2_gemm64", MTLSizeMake((shape->rows + 63) / 64, (e->t + m - 1) / m, 1), 128, 3,
+            /* K a multiple of 32: x and y in place; PICOFORGE_INK2_STAGED: always staged (A/B) */
+            int direct = shape->cols % 32 == 0 && !getenv("PICOFORGE_INK2_STAGED");
+            const char *kernel = direct ? (m == 16 ? "ink2_gemm16d" : "ink2_gemm64d") : m == 16 ? "ink2_gemm16" : "ink2_gemm64";
+            go(e, kernel, MTLSizeMake((shape->rows + 63) / 64, (e->t + m - 1) / m, 1), 128, 3,
                (Buf[]){w, x, y}, &a, sizeof a);
         }
     }
@@ -491,26 +494,35 @@ static void moe(Enc *e, uint32_t i) {
             go(e, "ink2_expert_down4", MTLSizeMake((H + 3) / 4, 1, 1), 128, 6, (Buf[]){dw, df, ids, A(g, r->act), A(g, r->weights), A(g, r->moe_out)}, &da, sizeof da);
         return;
     }
-    /* prefill: pairs grouped by expert, grouped GEMMs, then each token's k experts in slot order */
-    /* long blocks: tiles of 32 rows, 64 measured slower (3668-token prompt, 2048 blocks, AC: 354 vs
-     * 340 tok/s; rows per expert vary a lot, so bigger tiles carry more empty rows) */
-    uint32_t rows = tile_rows("PICOFORGE_INK2_EXPERT_TILE", e->t <= 64 ? 8 : e->t <= 512 ? 16 : 32);
-    if (rows != 8 && rows != 16 && rows != 64) rows = 32;
-    const char *gate_kernel = rows == 8 ? "ink2_expert_gate_up_batch8" : rows == 16 ? "ink2_expert_gate_up_batch16"
-                            : rows == 64 ? "ink2_expert_gate_up_batch64" : "ink2_expert_gate_up_batch";
-    const char *down_kernel = rows == 8 ? "ink2_expert_down_batch8" : rows == 16 ? "ink2_expert_down_batch16"
-                            : rows == 64 ? "ink2_expert_down_batch64" : "ink2_expert_down_batch";
-    struct { uint32_t pairs, experts, tile_rows; } gra = {e->t * K, E, rows};
-    Buf grp = {g->group, 0}, ord = {g->order, 0}, whr = {g->where, 0};
+    /* prefill: pairs grouped by expert, their inputs gathered in group order (through ypair), grouped
+     * GEMMs, then each token's k experts in slot order */
+    uint32_t pairs = e->t * K, fixed = tile_rows("PICOFORGE_INK2_EXPERT_TILE", 0);   /* 64, 32, 16 or 8: one tile size (A/B) */
+    struct { uint32_t pairs, experts, tile_rows; } gra = {pairs, E, fixed};
+    Buf grp = {g->group, 0}, ord = {g->order, 0}, whr = {g->where, 0}, ypair = A(g, r->ypair);
     go(e, "ink2_group", MTLSizeMake(1, 1, 1), 128, 4, (Buf[]){ids, grp, ord, whr}, &gra, sizeof gra);
-    uint32_t tiles = (e->t * K + rows - 1) / rows + E;           /* an upper bound; the kernels read the real count */
-    ExpertGemmArgs gga = {y->gate_up.type, 2 * F, H, E, K, gbytes, c->gate_softcap, c->up_softcap};
-    go(e, gate_kernel, MTLSizeMake((F + 63) / 64, tiles, 1), 128, 6,
-       (Buf[]){gw, gf, grp, ord, A(g, r->x), A(g, r->act)}, &gga, sizeof gga);
-    ExpertGemmArgs dga = {y->down.type, H, F, E, K, dbytes, c->gate_softcap, c->up_softcap};
-    go(e, down_kernel, MTLSizeMake((H + 63) / 64, tiles, 1), 128, 5,
-       (Buf[]){dw, df, grp, A(g, r->act), A(g, r->ypair)}, &dga, sizeof dga);
     struct { uint32_t t, n, k; } ca = {e->t, H, K};
+    bind(e, "ink2_gather", 3, (Buf[]){A(g, r->x), ord, ypair}, &ca, sizeof ca);
+    [e->enc dispatchThreads:MTLSizeMake(H / 4, pairs, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    fence(e);
+    /* one dispatch per tile size, for as many tiles as it can have (the kernels read the real count):
+     * an expert has up to t rows, so `least` tokens are needed, and one tile of each size below 64 */
+    static const struct { uint32_t rows, least; const char *gate_up, *down; } size[4] = {
+        {64, 49, "ink2_gate_up_direct64", "ink2_down_direct64"}, {32, 17, "ink2_gate_up_direct32", "ink2_down_direct32"},
+        {16, 9, "ink2_gate_up_direct16", "ink2_down_direct16"}, {8, 1, "ink2_gate_up_direct8", "ink2_down_direct8"}};
+    ExpertGemmArgs gga = {y->gate_up.type, 2 * F, H, E, fixed, gbytes, c->gate_softcap, c->up_softcap};
+    ExpertGemmArgs dga = {y->down.type, H, F, E, fixed, dbytes, c->gate_softcap, c->up_softcap};
+    for (int down = 0; down < 2; down++) {
+        parallel_begin(e);
+        for (int s = 0; s < 4; s++) {
+            uint32_t m = size[s].rows, tiles = fixed ? pairs / m + E : s ? min_u(E, pairs) : pairs / m + min_u(E, pairs / 49);
+            if (fixed ? m != fixed : e->t < size[s].least) continue;
+            if (down) go(e, size[s].down, MTLSizeMake((H + 63) / 64, tiles, 1), 128, 5,
+                         (Buf[]){dw, df, grp, A(g, r->act), ypair}, &dga, sizeof dga);
+            else go(e, size[s].gate_up, MTLSizeMake((F + 63) / 64, tiles, 1), 128, 5,
+                    (Buf[]){gw, gf, grp, ypair, A(g, r->act)}, &gga, sizeof gga);
+        }
+        parallel_end(e);
+    }
     bind(e, "ink2_expert_combine", 4, (Buf[]){A(g, r->ypair), whr, A(g, r->weights), A(g, r->moe_out)}, &ca, sizeof ca);
     [e->enc dispatchThreads:MTLSizeMake(H, e->t, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     fence(e);
@@ -703,12 +715,12 @@ int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace) {
 
 static const char *const KERNELS[] = {
     "ink2_matvec", "ink2_expert_gate_up", "ink2_expert_down", "ink2_copy", "ink2_add", "ink2_mul_sigmoid", "ink2_softcap",
-    "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_gate_up_batch", "ink2_expert_down_batch",
-    "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
-    "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
-    "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16",
-    "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_matvec12",
-    "ink2_expert_gate_up_batch16", "ink2_expert_gate_up_batch8", "ink2_expert_down_batch16", "ink2_expert_down_batch8"};
+    "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t",
+    "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t", "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64",
+    "ink2_attend_split", "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16",
+    "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_gemm64d", "ink2_gemm16d", "ink2_gather",
+    "ink2_gate_up_direct64", "ink2_gate_up_direct32", "ink2_gate_up_direct16", "ink2_gate_up_direct8",
+    "ink2_down_direct64", "ink2_down_direct32", "ink2_down_direct16", "ink2_down_direct8", "ink2_matvec12"};
 
 /* About 2 s after the last command buffer the system no longer keeps the buffers ready for the GPU,
  * and the next one waits ~200 ms for them: most chat turns did. A residency set on the queue, or one
@@ -833,7 +845,7 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
         memset(g->conv.contents, 0, conv_total * sizeof(float));      /* conv histories start at zero */
         g->ids = [g->dev newBufferWithLength:pairs * sizeof(int) options:MTLResourceStorageModeShared];
         g->tokens = [g->dev newBufferWithLength:g->t_max * sizeof(int) options:MTLResourceStorageModeShared];
-        g->group = [g->dev newBufferWithLength:(2 * c->experts + 2) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        g->group = [g->dev newBufferWithLength:(size_t)5 * (c->experts + 1) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         g->order = [g->dev newBufferWithLength:pairs * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         g->where = [g->dev newBufferWithLength:pairs * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         if (!g->act || !g->kv || !g->conv || !g->ids || !g->tokens || !g->group || !g->order || !g->where || !g->store) {

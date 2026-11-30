@@ -432,9 +432,18 @@ kernel void ink2_router_batch(device const float *logits [[buffer(0)]], device c
 }
 
 /* Pairs (token, slot) grouped by expert, in token order inside each expert (deterministic):
- * group[0..E] = row offsets, group[E+1..2E+1] = tile offsets (tile_rows rows per tile),
+ * group[0..E] = row offsets, then for each tile size (64, 32, 16, 8) E+1 tile offsets,
  * order[row] = pair (t * k + slot), where[pair] = row. One threadgroup, a thread per expert. */
 struct GroupArgs { uint pairs, experts, tile_rows; };
+
+/* The tiles of 64, 32, 16 and 8 rows for an expert's n rows. A tile decodes its weights once, the
+ * cost of ~7 rows, and computes its empty rows too (a 32-row tile costs 58 us, 10.5 + 1.5 per row):
+ * so 64-row tiles while they fill, then 1 or 2 smaller ones. fixed: one size for all (tests). */
+static inline uint4 tile_split(uint n, uint fixed) {
+    if (fixed) return select(uint4(0), uint4((n + fixed - 1) / fixed), uint4(64, 32, 16, 8) == fixed);
+    uint r = n % 64, after = r > 32 && r <= 48 ? r - 32 : r <= 16 ? r : 0;    /* rows left for a 16 or an 8 */
+    return uint4(n / 64 + (r > 48), r > 16 && r <= 48, after > 8, after > 0 && after <= 8);
+}
 kernel void ink2_group(device const int *ids [[buffer(0)]], device uint *group [[buffer(1)]],
                        device uint *order [[buffer(2)]], device uint *where_ [[buffer(3)]],
                        constant GroupArgs &a [[buffer(4)]], uint e [[thread_position_in_threadgroup]],
@@ -447,12 +456,13 @@ kernel void ink2_group(device const int *ids [[buffer(0)]], device uint *group [
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (e == 0) {
-        uint rows = 0, tiles = 0;
-        for (uint x = 0; x < a.experts; x++) {
-            group[x] = rows; group[a.experts + 1 + x] = tiles;
-            rows += count[x]; tiles += (count[x] + a.tile_rows - 1) / a.tile_rows;
+        uint rows = 0, E1 = a.experts + 1;
+        uint4 tiles = 0;
+        for (uint x = 0; x <= a.experts; x++) {
+            group[x] = rows;
+            for (uint c = 0; c < 4; c++) group[(c + 1) * E1 + x] = tiles[c];
+            if (x < a.experts) { rows += count[x]; tiles += tile_split(count[x], a.tile_rows); }
         }
-        group[a.experts] = rows; group[2 * a.experts + 1] = tiles;
     }
     threadgroup_barrier(mem_flags::mem_device);
     for (uint x = e; x < a.experts; x += nt) {
@@ -494,178 +504,14 @@ static inline void decode32(device const uchar *row, uint type, uint j, threadgr
     }
 }
 
-/* One grouped tile: GM rows (pairs of one expert, in group order) x GN outputs over K, rows of x
- * gathered through `rowmap` (x row = rowmap(r)). Accumulates in `acc`; ws holds GN x GK weights. */
-struct ExpertGemmArgs { uint type, n, k, experts, kslots; ulong expert_bytes; float gate_softcap, up_softcap; };
-
-static inline uint tile_expert(device const uint *group, uint experts, uint ti) {
-    uint lo = 0, hi = experts;
-    while (hi - lo > 1) { uint mid = (lo + hi) / 2; if (group[experts + 1 + mid] <= ti) lo = mid; else hi = mid; }
-    return lo;
-}
+struct ExpertGemmArgs { uint type, n, k, experts, tile_rows; ulong expert_bytes; float gate_softcap, up_softcap; };
 
 template <uint M>
 using Ink2MmM = mpp::tensor_ops::matmul2d<
     mpp::tensor_ops::matmul2d_descriptor(M, GN, GK, false, true, false,
                                          mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
     execution_simdgroups<4>>;
-
-/* the GK floats of x row `row` from column k0 into dst: 4-wide when the row and K allow it */
-static inline void stage_row(device const float *x, ulong row, uint k, uint k0, threadgroup float *dst, uint c) {
-    *(threadgroup float4 *)(dst + c) = *(device const float4 *)(x + row * k + k0 + c);
-}
-
-/* gate_up for every routed pair: act[row, j] = softcap(g)*sigmoid(g)*softcap(u), row = group row.
- * Tiles of M rows (pairs of one expert); grid: (ffn / GN, tiles). */
-template <uint M>
-static inline void gate_up_impl(device const uchar *w, device const float *factor, device const uint *group,
-                                device const uint *order, device const float *x, device float *act,
-                                constant ExpertGemmArgs &a, uint2 tg, uint tid, threadgroup float *smem) {
-    threadgroup float *xs = smem, *ws = smem + M * GK;          /* staging; then the gate and up tiles */
-    uint ti = tg.y;
-    if (ti >= group[2 * a.experts + 1]) return;
-    uint e = tile_expert(group, a.experts, ti);
-    uint r0 = group[e] + (ti - group[a.experts + 1 + e]) * M, mt = min(M, group[e + 1] - r0);
-    uint half_n = a.n / 2, n0 = tg.x * GN;
-    if (n0 >= half_n) return;
-    uint nt = min(GN, half_n - n0);
-    ulong rb = row_bytes(a.type, a.k);
-    device const uchar *base = w + ulong(e) * a.expert_bytes;
-    bool vec = a.k % GK == 0;
-    auto tx = tensor(xs, dextents<int32_t, 2>(GK, M));
-    auto tgt = tensor(ws, dextents<int32_t, 2>(GK, GN));
-    auto tut = tensor(ws + GN * GK, dextents<int32_t, 2>(GK, GN));
-    Ink2MmM<M> mm;
-    auto cg = mm.template get_destination_cooperative_tensor<decltype(tx), decltype(tgt), float>();
-    auto cu = mm.template get_destination_cooperative_tensor<decltype(tx), decltype(tut), float>();
-    for (uint16_t i = 0; i < cg.get_capacity(); i++) if (cg.is_valid_element(i)) { cg[i] = 0.0f; cu[i] = 0.0f; }
-    for (uint k0 = 0; k0 < a.k; k0 += GK) {
-        if (vec) {
-            for (uint i = tid; i < M * GK / 4; i += G_THREADS) {
-                uint r = i / (GK / 4), c = (i % (GK / 4)) * 4;
-                if (r < mt) stage_row(x, order[r0 + r] / a.kslots, a.k, k0, xs + r * GK, c);
-                else *(threadgroup float4 *)(xs + r * GK + c) = float4(0.0f);
-            }
-        } else {
-            for (uint i = tid; i < M * GK; i += G_THREADS) {
-                uint r = i / GK, c = i % GK;
-                xs[i] = r < mt ? x[ulong(order[r0 + r] / a.kslots) * a.k + k0 + c] : 0.0f;
-            }
-        }
-        for (uint job = tid; job < 2 * GN; job += G_THREADS) {
-            uint m = job / GN, r = job % GN;
-            threadgroup float *dst = ws + (m * GN + r) * GK;
-            if (r < nt) decode32(base + ulong(n0 + r + m * half_n) * rb, a.type, k0 / GK, dst);
-            else for (uint i = 0; i < GK; i++) dst[i] = 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto sx = tx.slice(0, 0);
-        auto sg = tgt.slice(0, 0);
-        auto su = tut.slice(0, 0);
-        mm.run(sx, sg, cg);
-        mm.run(sx, su, cu);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    auto og = tensor(smem, dextents<int32_t, 2>(GN, M));
-    auto ou = tensor(smem + M * GN, dextents<int32_t, 2>(GN, M));
-    cg.store(og);
-    cu.store(ou);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float f = a.type == INK2_NVFP4 ? factor[e] : 1.0f;
-    for (uint i = tid; i < M * GN; i += G_THREADS) {
-        uint r = i / GN, c = i % GN;
-        if (r >= mt || c >= nt) continue;
-        float g = smem[i] * f, u = smem[M * GN + i] * f;
-        act[ulong(r0 + r) * half_n + n0 + c] = tanh(g / a.gate_softcap) * a.gate_softcap * (1.0f / (1.0f + exp(-g))) *
-                                               (tanh(u / a.up_softcap) * a.up_softcap);
-    }
-}
-
-/* down for every routed pair: y[row, :] = W_e act[row], row = group row. Grid: (hidden / GN, tiles). */
-template <uint M>
-static inline void down_impl(device const uchar *w, device const float *factor, device const uint *group,
-                             device const float *act, device float *y, constant ExpertGemmArgs &a, uint2 tg, uint tid,
-                             threadgroup float *smem) {
-    threadgroup float *xs = smem, *ws = smem + M * GK;
-    uint ti = tg.y;
-    if (ti >= group[2 * a.experts + 1]) return;
-    uint e = tile_expert(group, a.experts, ti);
-    uint r0 = group[e] + (ti - group[a.experts + 1 + e]) * M, mt = min(M, group[e + 1] - r0);
-    uint n0 = tg.x * GN;
-    if (n0 >= a.n) return;
-    uint nt = min(GN, a.n - n0);
-    ulong rb = row_bytes(a.type, a.k);
-    device const uchar *base = w + ulong(e) * a.expert_bytes;
-    bool vec = a.k % GK == 0;
-    auto tx = tensor(xs, dextents<int32_t, 2>(GK, M));
-    auto tw = tensor(ws, dextents<int32_t, 2>(GK, GN));
-    Ink2MmM<M> mm;
-    auto acc = mm.template get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
-    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    for (uint k0 = 0; k0 < a.k; k0 += GK) {
-        if (vec) {
-            for (uint i = tid; i < M * GK / 4; i += G_THREADS) {
-                uint r = i / (GK / 4), c = (i % (GK / 4)) * 4;
-                if (r < mt) stage_row(act, r0 + r, a.k, k0, xs + r * GK, c);
-                else *(threadgroup float4 *)(xs + r * GK + c) = float4(0.0f);
-            }
-        } else {
-            for (uint i = tid; i < M * GK; i += G_THREADS) {
-                uint r = i / GK, c = i % GK;
-                xs[i] = r < mt ? act[ulong(r0 + r) * a.k + k0 + c] : 0.0f;
-            }
-        }
-        for (uint r = tid; r < GN; r += G_THREADS) {
-            threadgroup float *dst = ws + r * GK;
-            if (r < nt) decode32(base + ulong(n0 + r) * rb, a.type, k0 / GK, dst);
-            else for (uint i = 0; i < GK; i++) dst[i] = 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto sx = tx.slice(0, 0);
-        auto sw = tw.slice(0, 0);
-        mm.run(sx, sw, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    auto to = tensor(smem, dextents<int32_t, 2>(GN, M));
-    acc.store(to);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float f = a.type == INK2_NVFP4 ? factor[e] : 1.0f;
-    for (uint i = tid; i < M * GN; i += G_THREADS) {
-        uint r = i / GN, c = i % GN;
-        if (r < mt && c < nt) y[ulong(r0 + r) * a.n + n0 + c] = smem[i] * f;
-    }
-}
-
-/* threadgroup floats: the staging (M x GK rows of x, then the weight tiles) or the output tiles,
- * whichever is larger (a first version sized it by the output only: the 32-row staging overflowed) */
 #define SMEM_MAX(a, b) ((a) > (b) ? (a) : (b))
-#define GATE_SMEM(M) SMEM_MAX((M) * GK + 2 * GN * GK, 2 * (M) * GN)
-#define DOWN_SMEM(M) SMEM_MAX((M) * GK + GN * GK, (M) * GN)
-#define GATE_UP_KERNEL(name, M)                                                                                     \
-kernel void name(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],                    \
-                 device const uint *group [[buffer(2)]], device const uint *order [[buffer(3)]],                   \
-                 device const float *x [[buffer(4)]], device float *act [[buffer(5)]],                             \
-                 constant ExpertGemmArgs &a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],              \
-                 uint tid [[thread_index_in_threadgroup]]) {                                                       \
-    threadgroup float smem[GATE_SMEM(M)];                                                                          \
-    gate_up_impl<M>(w, factor, group, order, x, act, a, tg, tid, smem);                                            \
-}
-#define DOWN_KERNEL(name, M)                                                                                        \
-kernel void name(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],                    \
-                 device const uint *group [[buffer(2)]], device const float *act [[buffer(3)]],                    \
-                 device float *y [[buffer(4)]], constant ExpertGemmArgs &a [[buffer(5)]],                          \
-                 uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {            \
-    threadgroup float smem[DOWN_SMEM(M)];                                                                          \
-    down_impl<M>(w, factor, group, act, y, a, tg, tid, smem);                                                      \
-}
-GATE_UP_KERNEL(ink2_expert_gate_up_batch, 32)
-GATE_UP_KERNEL(ink2_expert_gate_up_batch64, 64)
-GATE_UP_KERNEL(ink2_expert_gate_up_batch16, 16)
-GATE_UP_KERNEL(ink2_expert_gate_up_batch8, 8)
-DOWN_KERNEL(ink2_expert_down_batch, 32)
-DOWN_KERNEL(ink2_expert_down_batch64, 64)
-DOWN_KERNEL(ink2_expert_down_batch16, 16)
-DOWN_KERNEL(ink2_expert_down_batch8, 8)
 
 /* out[t, :] = sum over the token's k slots, in slot order, of weight * y[where[t*k + slot], :] */
 struct CombineArgs { uint t, n, k; };
@@ -1163,6 +1009,181 @@ kernel void name(device const uchar *w [[buffer(0)]], device const float *x [[bu
 }
 GEMM_KERNEL(ink2_gemm64, 64)
 GEMM_KERNEL(ink2_gemm16, 16)
+
+/* The same tile for K a multiple of GK: the unit reads x and writes y in device memory, so only the
+ * weight tile is staged (8 KB, not 16): the same products in the same order, the same bits. */
+static inline tensor<device float, dextents<int32_t, 2>, tensor_inline> rows_at(device const float *p, uint cols, uint rows, uint stride) {
+    return tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        (device float *)p, dextents<int32_t, 2>(int(cols), int(rows)), array<int32_t, 2>({1, int(stride)}));
+}
+template <uint M>
+static inline void gemm_direct(device const uchar *w, device const float *x, device float *y, constant GemmArgs &a,
+                               uint2 tg, uint tid, threadgroup float4 *ws4) {
+    uint n0 = tg.x * GN, t0 = tg.y * M;
+    if (n0 >= a.n || t0 >= a.t) return;
+    uint nt = min(GN, a.n - n0), mt = min(M, a.t - t0);
+    auto tx = rows_at(x + ulong(t0) * a.x_stride, a.k, mt, a.x_stride);
+    auto ty = rows_at(y + ulong(t0) * a.y_stride + n0, nt, mt, a.y_stride);
+    auto tw = tensor((threadgroup float *)ws4, dextents<int32_t, 2>(GK, GN));
+    Ink2MmM<M> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    for (uint k0 = 0; k0 < a.k; k0 += GK) {
+        for (uint i = tid; i < GN * GK / 4; i += G_THREADS) {
+            uint r = i / (GK / 4), c = (i % (GK / 4)) * 4;
+            float4 v = float4(0.0f);
+            if (r < nt) {
+                ulong at = ulong(n0 + r) * a.k + k0 + c;
+                if (a.wtype == 30) v = bf16x4(*(device const ushort4 *)((device const ushort *)w + at));
+                else v = *(device const float4 *)((device const float *)w + at);
+            }
+            ws4[i] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(int(k0), 0);
+        auto sw = tw.slice(0, 0);
+        mm.run(sx, sw, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    auto sy = ty.slice(0, 0);
+    acc.store(sy);
+}
+#define GEMM_DIRECT(name, M)                                                                                        \
+kernel void name(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                         \
+                 device float *y [[buffer(2)]], constant GemmArgs &a [[buffer(3)]],                                \
+                 uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {            \
+    threadgroup float4 ws[GN * GK / 4];                                                                            \
+    gemm_direct<M>(w, x, y, a, tg, tid, ws);                                                                       \
+}
+GEMM_DIRECT(ink2_gemm64d, 64)
+GEMM_DIRECT(ink2_gemm16d, 16)
+
+/* The grouped experts, in the same way (K is always a multiple of GK: the formats' blocks are). Their
+ * rows of x are contiguous (`down`: they are; gate+up: ink2_gather puts them in group order), only
+ * weights are staged, and the activation and the NVFP4 factor run on the accumulators' registers
+ * (elements of gate and up at the same index are the same output). Rows past a tile's last pair are
+ * never read nor written. One kernel per tile size, over that size's list of tiles. */
+kernel void ink2_gather(device const float4 *x [[buffer(0)]], device const uint *order [[buffer(1)]],
+                        device float4 *out [[buffer(2)]], constant CombineArgs &a [[buffer(3)]],   /* t: pairs, n: floats, k: slots */
+                        uint2 g [[thread_position_in_grid]]) {
+    out[ulong(g.y) * (a.n / 4) + g.x] = x[ulong(order[g.y] / a.k) * (a.n / 4) + g.x];
+}
+struct TileAt { uint e, r0, mt; };                  /* tile ti of those of M rows; mt = 0: past the last one */
+template <uint M>
+static inline TileAt tile_at(device const uint *group, uint experts, uint fixed, uint ti) {
+    uint c = M == 64 ? 0 : M == 32 ? 1 : M == 16 ? 2 : 3;
+    device const uint *first = group + (c + 1) * (experts + 1);
+    if (ti >= first[experts]) return {0, 0, 0};
+    uint lo = 0, hi = experts;
+    while (hi - lo > 1) { uint mid = (lo + hi) / 2; if (first[mid] <= ti) lo = mid; else hi = mid; }
+    uint4 larger = tile_split(group[lo + 1] - group[lo], fixed) * uint4(64, 32, 16, 8);   /* rows the larger tiles took */
+    uint r0 = group[lo] + (ti - first[lo]) * M;
+    for (uint j = 0; j < c; j++) r0 += larger[j];
+    return {lo, r0, min(M, group[lo + 1] - r0)};
+}
+template <uint M>
+static inline void gate_up_direct(device const uchar *w, device const float *factor, device const uint *group,
+                                  device const float *x, device float *act, constant ExpertGemmArgs &a, uint2 tg,
+                                  uint tid, threadgroup float4 *ws4) {
+    threadgroup float *ws = (threadgroup float *)ws4;
+    uint half_n = a.n / 2, n0 = tg.x * GN;
+    TileAt t = tile_at<M>(group, a.experts, a.tile_rows, tg.y);
+    if (!t.mt || n0 >= half_n) return;
+    uint nt = min(GN, half_n - n0);
+    ulong rb = row_bytes(a.type, a.k);
+    device const uchar *base = w + ulong(t.e) * a.expert_bytes;
+    auto tx = rows_at(x + ulong(t.r0) * a.k, a.k, t.mt, a.k);
+    auto to = rows_at(act + ulong(t.r0) * half_n + n0, nt, t.mt, half_n);
+    auto tgt = tensor(ws, dextents<int32_t, 2>(GK, GN));
+    auto tut = tensor(ws + GN * GK, dextents<int32_t, 2>(GK, GN));
+    Ink2MmM<M> mm;
+    auto cg = mm.template get_destination_cooperative_tensor<decltype(tx), decltype(tgt), float>();
+    auto cu = mm.template get_destination_cooperative_tensor<decltype(tx), decltype(tut), float>();
+    for (uint16_t i = 0; i < cg.get_capacity(); i++) if (cg.is_valid_element(i)) { cg[i] = 0.0f; cu[i] = 0.0f; }
+    for (uint k0 = 0; k0 < a.k; k0 += GK) {
+        for (uint job = tid; job < 2 * GN; job += G_THREADS) {
+            uint m = job / GN, r = job % GN;
+            threadgroup float *dst = ws + job * GK;
+            if (r < nt) decode32(base + ulong(n0 + r + m * half_n) * rb, a.type, k0 / GK, dst);
+            else for (uint i = 0; i < GK; i++) dst[i] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(int(k0), 0);
+        auto sg = tgt.slice(0, 0);
+        auto su = tut.slice(0, 0);
+        mm.run(sx, sg, cg);
+        mm.run(sx, su, cu);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float f = a.type == INK2_NVFP4 ? factor[t.e] : 1.0f;
+    for (uint16_t i = 0; i < cg.get_capacity(); i++)
+        if (cg.is_valid_element(i)) {
+            float g = cg[i] * f, u = cu[i] * f;
+            cg[i] = tanh(g / a.gate_softcap) * a.gate_softcap * (1.0f / (1.0f + exp(-g))) * (tanh(u / a.up_softcap) * a.up_softcap);
+        }
+    auto so = to.slice(0, 0);
+    cg.store(so);
+}
+template <uint M>
+static inline void down_direct(device const uchar *w, device const float *factor, device const uint *group,
+                               device const float *act, device float *y, constant ExpertGemmArgs &a, uint2 tg,
+                               uint tid, threadgroup float4 *ws4) {
+    threadgroup float *ws = (threadgroup float *)ws4;
+    uint n0 = tg.x * GN;
+    TileAt t = tile_at<M>(group, a.experts, a.tile_rows, tg.y);
+    if (!t.mt || n0 >= a.n) return;
+    uint nt = min(GN, a.n - n0);
+    ulong rb = row_bytes(a.type, a.k);
+    device const uchar *base = w + ulong(t.e) * a.expert_bytes;
+    auto tx = rows_at(act + ulong(t.r0) * a.k, a.k, t.mt, a.k);
+    auto ty = rows_at(y + ulong(t.r0) * a.n + n0, nt, t.mt, a.n);
+    auto tw = tensor(ws, dextents<int32_t, 2>(GK, GN));
+    Ink2MmM<M> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    for (uint k0 = 0; k0 < a.k; k0 += GK) {
+        for (uint r = tid; r < GN; r += G_THREADS) {
+            threadgroup float *dst = ws + r * GK;
+            if (r < nt) decode32(base + ulong(n0 + r) * rb, a.type, k0 / GK, dst);
+            else for (uint i = 0; i < GK; i++) dst[i] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(int(k0), 0);
+        auto sw = tw.slice(0, 0);
+        mm.run(sx, sw, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (a.type == INK2_NVFP4) {
+        float f = factor[t.e];
+        for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = acc[i] * f;
+    }
+    auto sy = ty.slice(0, 0);
+    acc.store(sy);
+}
+#define GATE_UP_DIRECT(name, M)                                                                                     \
+kernel void name(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],                    \
+                 device const uint *group [[buffer(2)]], device const float *x [[buffer(3)]],                      \
+                 device float *act [[buffer(4)]], constant ExpertGemmArgs &a [[buffer(5)]],                        \
+                 uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {            \
+    threadgroup float4 ws[2 * GN * GK / 4];                                                                        \
+    gate_up_direct<M>(w, factor, group, x, act, a, tg, tid, ws);                                                   \
+}
+#define DOWN_DIRECT(name, M)                                                                                        \
+kernel void name(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],                    \
+                 device const uint *group [[buffer(2)]], device const float *act [[buffer(3)]],                    \
+                 device float *y [[buffer(4)]], constant ExpertGemmArgs &a [[buffer(5)]],                          \
+                 uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {            \
+    threadgroup float4 ws[GN * GK / 4];                                                                            \
+    down_direct<M>(w, factor, group, act, y, a, tg, tid, ws);                                                      \
+}
+GATE_UP_DIRECT(ink2_gate_up_direct64, 64)
+GATE_UP_DIRECT(ink2_gate_up_direct32, 32)
+GATE_UP_DIRECT(ink2_gate_up_direct16, 16)
+GATE_UP_DIRECT(ink2_gate_up_direct8, 8)
+DOWN_DIRECT(ink2_down_direct64, 64)
+DOWN_DIRECT(ink2_down_direct32, 32)
+DOWN_DIRECT(ink2_down_direct16, 16)
+DOWN_DIRECT(ink2_down_direct8, 8)
 
 /* ------------------------------------------------------------------ decode: split-key attention */
 
