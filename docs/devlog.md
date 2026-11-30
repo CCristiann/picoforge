@@ -76,6 +76,19 @@ keep the old kernel, and the prefill gate now checks four positions.
 **Next:** decode speed (10.5 tok/s after a 3.7K prompt, 17 on a short one), then the comparison with
 Qwen3.8-Flash-Next.
 
+The same chat for every model (2026-11-30): Inkling had a small chat of its own; now it uses Qwen's.
+The loop (lines, pastes, commands, Ctrl+C) and the terminal UI are in `chat_loop.c` and `chat_ui.c`,
+and an engine gives its operations as a `ChatEngine` (`chat.h`). For Qwen nothing changes: a script
+of 18 lines gives the same bytes as before, timings aside. Inkling gains /info, /read, /ctx, /power, pastes
+of several lines, the context bar, and a Ctrl+C that stops the reply instead of the program; /effort
+stays. It keeps the conversation as token ids. The template states the effort once, at the start, so
+/think, /nothink and /effort rewrite that message and the next turn prefills the conversation again.
+The tiny fixture's tokenizer now has every byte, so the chat is tested offline: each greedy reply
+must be the argmax of the C path over the whole transcript (leaving the old cache in place fails it).
+`ink2_gpu_open` refuses a context that, with the model, is over the GPU budget before allocating the
+caches: the model allows 1M tokens, about 64 GB of keys and values. Chat decode is as fast as `-p`
+(36.5 and 36.4 tok/s, 4 runs each, alternating).
+
 ## pf-server on main, a coherence pass (2026-11-25)
 
 pf-server had stayed on its branch since 11-21, and its old binary broke when the Code5 file

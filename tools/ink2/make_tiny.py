@@ -26,7 +26,7 @@ LOOP = (2, 6, 2)
 MXFP8_LAYERS = (6, 7)
 FULL = [i for i in range(L) if (i + 1) % 6 == 0]
 SPECIALS = ["<|unused|>", "<|endoftext|>", "<|message_user|>", "<|message_model|>", "<|message_system|>",
-            "<|content_text|>", "<|end_message|>", "<|think|>", "<|end_think|>", "<|message_tool|>"]
+            "<|content_text|>", "<|end_message|>", "<|content_thinking|>", "<|content_model_end_sampling|>", "<|message_tool|>"]
 REGEX = ("[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
          "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
          "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
@@ -39,7 +39,7 @@ def bf16(rng, *shape, scale=0.1, center=0.0):
 
 
 def config() -> dict:
-    text = {"model_type": "inkling2_loop_text", "model_max_length": 4096, "eos_token_id": VOCAB - 4, "hidden_size": H, "num_hidden_layers": L,
+    text = {"model_type": "inkling2_loop_text", "model_max_length": 4096, "eos_token_id": VOCAB - 2, "hidden_size": H, "num_hidden_layers": L,
             "vocab_size": PADDED, "unpadded_vocab_size": VOCAB, "num_attention_heads": HEADS,
             "num_key_value_heads": KV, "head_dim": HD, "swa_num_attention_heads": HEADS,
             "swa_num_key_value_heads": KV, "swa_head_dim": HD, "d_rel": DREL, "rel_extent": EXTENT,
@@ -53,7 +53,7 @@ def config() -> dict:
             "route_scale": 8.0, "use_gate_bias": True,
             "loop_config": {"core_start": LOOP[0], "core_end": LOOP[1], "num_passes": LOOP[2], "gate_rank": RANK,
                             "is_varloop": False}}
-    return {"model_type": "inkling2_loop", "eos_token_id": VOCAB - 4, "text_config": text}
+    return {"model_type": "inkling2_loop", "eos_token_id": VOCAB - 2, "text_config": text}
 
 
 def tensors(rng) -> dict:
@@ -119,7 +119,12 @@ def tensors(rng) -> dict:
 
 
 def tokenizer() -> dict:
-    vocab = {f"t{i}": i for i in range(VOCAB - len(SPECIALS))}
+    # ids 0..255 are the bytes (GPT-2's printable alphabet), so any text encodes; then one word per merge
+    printable = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    other = [b for b in range(256) if b not in printable]
+    chars = {b: chr(b) for b in printable} | {b: chr(256 + k) for k, b in enumerate(other)}
+    vocab = {chars[b]: b for b in range(256)} | {"t1": 256, "t10": 257}
+    vocab |= {f"w{i}": i for i in range(258, VOCAB - len(SPECIALS))}
     added = [{"id": VOCAB - len(SPECIALS) + k, "content": s, "single_word": False, "lstrip": False, "rstrip": False,
               "normalized": False, "special": True} for k, s in enumerate(SPECIALS)]
     return {"model": {"type": "BPE", "vocab": vocab, "merges": [["t", "1"], ["t1", "0"]], "byte_fallback": False,
@@ -135,7 +140,7 @@ def make_tiny(out: Path, seed: int = 0) -> None:
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
     (out / "config.json").write_text(json.dumps(config(), indent=1))
-    (out / "generation_config.json").write_text(json.dumps({"eos_token_id": VOCAB - 4, "pad_token_id": VOCAB - 9}))
+    (out / "generation_config.json").write_text(json.dumps({"eos_token_id": VOCAB - 2, "pad_token_id": VOCAB - 9}))
     (out / "tokenizer.json").write_text(json.dumps(tokenizer()))
     (out / "chat_template.jinja").write_text("{%- for m in messages -%}{{ m.content }}{%- endfor -%}")
     weights = tensors(rng)

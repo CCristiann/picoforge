@@ -6,13 +6,15 @@
 
 typedef struct Ink2Gpu Ink2Gpu;
 
-/* The model stays owned by the caller and must outlive the Ink2Gpu. 0 on success. */
+/* The model stays owned by the caller and must outlive the Ink2Gpu. 0 on success; an error, before
+ * the caches are allocated, if the model and this context do not fit in the GPU budget. */
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t errcap);
 void ink2_gpu_close(Ink2Gpu *g);
 /* A new conversation: position 0 and empty short-conv histories (keys/values need no clearing:
  * attention only reads positions written since). */
 void ink2_gpu_reset(Ink2Gpu *g);
 uint32_t ink2_gpu_position(const Ink2Gpu *g);
+void ink2_gpu_memory(const Ink2Gpu *g, uint64_t *in_use, uint64_t *budget);   /* bytes */
 /* `count` tokens from the next position, in blocks of up to PICOFORGE_INK2_CHUNK (default 2048):
  * GEMMs and grouped experts on the Neural Accelerators for a block, the decode kernels for one
  * token. logits and trace (when not NULL) are those of the last token. progress after each block. */

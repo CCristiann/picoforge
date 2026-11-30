@@ -56,7 +56,7 @@ class ConvertTests(unittest.TestCase):
         self.assertEqual(m[a + "vocab_size_unpadded"], 300)
         self.assertEqual(len(m["tokenizer.ggml.tokens"]), 300)
         self.assertEqual(m["tokenizer.ggml.tokens"][291], "<|endoftext|>")
-        self.assertEqual(m["tokenizer.ggml.eos_token_id"], 296)
+        self.assertEqual(m["tokenizer.ggml.eos_token_id"], 298)
         self.assertTrue(m["tokenizer.picoforge.ignore_merges"])
         self.assertAlmostEqual(m[a + "expert_weights_scale"], 8.0)
 

@@ -578,7 +578,6 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
             g->wtab[at] = &plan->weights[i];
         }
         carve(c, g->t_max, g->max_blocks, m->n_steps, n_ctx, &g->r);
-        g->act = [g->dev newBufferWithLength:g->r.total * sizeof(float) options:MTLResourceStorageModeShared];
         /* caches per slot: keys and values (a ring of window + T_max in sliding layers), four conv histories */
         g->k_off = calloc(m->n_steps, sizeof *g->k_off);
         g->v_off = calloc(m->n_steps, sizeof *g->v_off);
@@ -596,7 +595,16 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
                 conv_total += (c->conv_taps - 1) * (j < 2 ? kv : c->hidden);
             }
         }
+        /* past the GPU budget the Mac swaps or freezes: refuse before allocating */
+        double need = (double)m->g.file_size + (double)(g->r.total + kv_total + conv_total) * sizeof(float);
+        double budget = (double)g->dev.recommendedMaxWorkingSetSize;
+        if (need > budget) {
+            ink2_gpu_close(g);
+            return fail(err, cap, "a context of %u tokens needs %.1f GiB with the model, the GPU budget is %.1f GiB",
+                        n_ctx, need / 1073741824.0, budget / 1073741824.0);
+        }
         uint32_t pairs = g->t_max * c->top_k;
+        g->act = [g->dev newBufferWithLength:g->r.total * sizeof(float) options:MTLResourceStorageModeShared];
         g->kv = [g->dev newBufferWithLength:kv_total * sizeof(float) options:MTLResourceStorageModePrivate];
         g->conv = [g->dev newBufferWithLength:conv_total * sizeof(float) options:MTLResourceStorageModeShared];
         memset(g->conv.contents, 0, conv_total * sizeof(float));      /* conv histories start at zero */
@@ -621,6 +629,11 @@ void ink2_gpu_reset(Ink2Gpu *g) {
 }
 
 uint32_t ink2_gpu_position(const Ink2Gpu *g) { return g->pos; }
+
+void ink2_gpu_memory(const Ink2Gpu *g, uint64_t *in_use, uint64_t *budget) {
+    *in_use = g->dev.currentAllocatedSize;
+    *budget = g->dev.recommendedMaxWorkingSetSize;
+}
 
 void ink2_gpu_close(Ink2Gpu *g) {
     if (!g) return;
