@@ -51,11 +51,16 @@ pf pf-bench: build/ink2/ink2.metallib
 
 INK2_GPU_SRC := src/ink2_pack.c src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
 
+INK2_DSPARK_SRC := tests/ink2_dspark_run.c src/ink2_dspark.c src/ink2_dspark_gpu.m src/ink2_gpu.m
+build/ink2_dspark_asan: $(INK2_DSPARK_SRC) src/ink2_dspark.h src/ink2_dspark_gpu.h $(filter-out tests/%,$(INK2_FORWARD_SRC)) $(INK2_FORWARD_HDR)
+	@mkdir -p build
+	$(CC) $(INK2_CFLAGS) -fobjc-arc -o $@ $(INK2_DSPARK_SRC) $(filter-out tests/% src/ink2_gpu.m,$(INK2_FORWARD_SRC)) $(LDFLAGS) $(FRAMEWORKS)
+
 build/test_ink2_gpu_ops: tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(INK2_FORWARD_HDR)
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -fobjc-arc -o $@ tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(LDFLAGS) $(FRAMEWORKS)
 
-test-ink2: build/ink2/tiny.gguf build/ink2/tiny-dspark.gguf build/test_ink2_dspark_open build/test_ink2_config build/test_loop_schedule build/ink2_tokenize build/ink2_forward_asan build/ink2/ink2.metallib build/test_ink2_gpu_ops pf pf-server
+test-ink2: build/ink2/tiny.gguf build/ink2/tiny-dspark.gguf build/test_ink2_dspark_open build/ink2_dspark_asan build/test_ink2_config build/test_loop_schedule build/ink2_tokenize build/ink2_forward_asan build/ink2/ink2.metallib build/test_ink2_gpu_ops pf pf-server
 	@$(PYTHON) -I tests/test_ink2_safetensors.py
 	@$(PYTHON) -I tests/test_ink2_formats.py
 	@$(PYTHON) -I tests/test_ink2_convert.py

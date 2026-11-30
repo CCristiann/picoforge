@@ -56,8 +56,8 @@ struct Ink2Gpu {
      * dispatch and an NSString per pipeline lookup cost ~2 ms of CPU per decoded token. */
     const GgufBinding **wtab;
     size_t wmask;
-    const char *pnames[64];
-    void *pstates[64];
+    const char *pnames[96];
+    void *pstates[96];
     size_t npipes;
     /* PICOFORGE_INK2_PROFILE: GPU time per stage (kernel, and the weight of a dense product) */
     bool profile;

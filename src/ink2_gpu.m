@@ -614,7 +614,9 @@ static const char *const KERNELS[] = {
     "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_gemm64d", "ink2_gemm16d", "ink2_gather",
     "ink2_gate_up_direct64", "ink2_gate_up_direct32", "ink2_gate_up_direct16", "ink2_gate_up_direct8",
     "ink2_down_direct64", "ink2_down_direct32", "ink2_down_direct16", "ink2_down_direct8", "ink2_matvec12",
-    "ink2_matvec12_2", "ink2_matvec12_3", "ink2_matvec12_4", "ink2_matvec12_5", "ink2_matvec12_6", "ink2_matvec12_7", "ink2_matvec12_8"};
+    "ink2_matvec12_2", "ink2_matvec12_3", "ink2_matvec12_4", "ink2_matvec12_5", "ink2_matvec12_6", "ink2_matvec12_7", "ink2_matvec12_8",
+    "ink2_spark_mix", "ink2_spark_heads", "ink2_spark_rows", "ink2_spark_fill", "ink2_spark_attend", "ink2_spark_merge",
+    "ink2_spark_gated", "ink2_spark_concat", "ink2_spark_state", "ink2_spark_transpose", "ink2_spark_pick", "ink2_spark_choose"};
 
 /* About 2 s after the last command buffer the system no longer keeps the buffers ready for the GPU,
  * and the next one waits ~200 ms for them: most chat turns did. A residency set on the queue, or one

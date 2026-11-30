@@ -1605,3 +1605,204 @@ kernel void ink2_expert_down4(device const uchar *w [[buffer(0)]], device const 
     total = simd_sum(total);
     if (lane == 0) out[r] = total;
 }
+
+/* ------------------------------------------------------------------ DSpark, the drafter */
+
+/* The kernels of ink2_dspark_gpu.m (tools/ink2/dspark.py is the reference). A draft only changes the
+ * speed, so their sums may take any order.
+ * mix: out[t] = sum of alpha[v] * visits[v][t], the target's four states under one fuse row. */
+struct SparkMixArgs { uint n, stride; float alpha[4]; };     /* stride: floats from one visit to the next */
+kernel void ink2_spark_mix(device const float *visits [[buffer(0)]], device float *out [[buffer(1)]],
+                           constant SparkMixArgs &a [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    ulong at = ulong(g.y) * a.n + g.x;
+    float v = 0;
+    for (uint j = 0; j < 4; j++) v += a.alpha[j] * visits[ulong(j) * a.stride + at];
+    out[at] = v;
+}
+
+/* Queries or keys [T, heads, d]: each head rms-normed with weight w, then rotated: value i pairs with
+ * value i + d/2, turn[t, i] is (cos, sin). Row t goes to row (first + t) % cap of out.
+ * Grid: (heads, T) threadgroups of d threads, rounded up to 32. */
+struct SparkHeadArgs { uint heads, d, first, cap; float eps; };
+kernel void ink2_spark_heads(device const float *x [[buffer(0)]], device const ushort *w [[buffer(1)]],
+                             device const float2 *turn [[buffer(2)]], device float *out [[buffer(3)]],
+                             constant SparkHeadArgs &a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], uint2 nt2 [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32], y[128];
+    uint nt = nt2.x, half_d = a.d / 2;
+    device const float *xr = x + (ulong(tg.y) * a.heads + tg.x) * a.d;
+    float ss = 0;
+    if (tid < a.d) ss = xr[tid] * xr[tid];
+    float inv = 1.0f / sqrt(tg_sum(ss, tmp, tid, nt) / float(a.d) + a.eps);
+    if (tid < a.d) y[tid] = xr[tid] * inv * bf16(w[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid >= half_d) return;
+    float2 cs = turn[ulong(tg.y) * half_d + tid];
+    device float *o = out + (ulong((a.first + tg.y) % a.cap) * a.heads + tg.x) * a.d;
+    o[tid] = y[tid] * cs.x - y[tid + half_d] * cs.y;
+    o[tid + half_d] = y[tid] * cs.y + y[tid + half_d] * cs.x;
+}
+
+/* T rows of n floats to the rows (first + t) % cap of out */
+struct SparkRowsArgs { uint n, first, cap; };
+kernel void ink2_spark_rows(device const float *x [[buffer(0)]], device float *out [[buffer(1)]],
+                            constant SparkRowsArgs &a [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    out[ulong((a.first + g.y) % a.cap) * a.n + g.x] = x[ulong(g.y) * a.n + g.x];
+}
+
+/* rows copies of a BF16 vector */
+kernel void ink2_spark_fill(device const ushort *v [[buffer(0)]], device float *out [[buffer(1)]],
+                            constant VecArgs &a [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    out[ulong(g.y) * a.n + g.x] = bf16(v[g.x]);
+}
+
+/* Attention of the block's rows (up to 8) over the keys lo .. hi - 1 of a ring, without a mask. A
+ * threadgroup takes one head and SPARK_KEYS keys. Each of its simdgroups walks a quarter of them: a
+ * key's dot products use the 32 lanes (4 dims each) and every row keeps its own running softmax.
+ * The merged (max, sum, out[d]) of each row goes to part[head, split, row]. */
+#define SPARK_KEYS 1024u
+#define SPARK_ROWS 8u
+struct SparkAttnArgs { uint heads, kv_heads, d, rows, lo, hi, cap, splits; };
+kernel void ink2_spark_attend(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
+                              device const float *vc [[buffer(2)]], device float *part [[buffer(3)]],
+                              constant SparkAttnArgs &a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[4 * SPARK_ROWS], sl[4 * SPARK_ROWS];
+    threadgroup float4 so[4 * SPARK_ROWS * 32];
+    uint lane = tid % 32, sg = tid / 32, h = tg.x, dim = lane * 4;
+    uint kv = a.kv_heads * a.d, grp = h / (a.heads / a.kv_heads);
+    uint k0 = a.lo + tg.y * SPARK_KEYS, k1 = min(a.hi, k0 + SPARK_KEYS);
+    bool have = dim < a.d;
+    float4 qv[SPARK_ROWS], o[SPARK_ROWS];
+    float m[SPARK_ROWS], l[SPARK_ROWS], inv = 1.0f / sqrt(float(a.d));
+    for (uint r = 0; r < a.rows; r++) {
+        qv[r] = have ? *(device const float4 *)(q + (ulong(r) * a.heads + h) * a.d + dim) * inv : float4(0.0f);
+        o[r] = float4(0.0f); m[r] = -INFINITY; l[r] = 0.0f;
+    }
+    for (uint p = k0 + sg; p < k1; p += 4) {
+        ulong row = ulong(p % a.cap) * kv + ulong(grp) * a.d + dim;
+        float4 kk = have ? *(device const float4 *)(kc + row) : float4(0.0f);
+        float4 vv = have ? *(device const float4 *)(vc + row) : float4(0.0f);
+        for (uint r = 0; r < a.rows; r++) {
+            float s = simd_sum(dot(qv[r], kk)), mn = max(m[r], s), sc = exp(m[r] - mn), e = exp(s - mn);
+            o[r] = o[r] * sc + e * vv;
+            l[r] = l[r] * sc + e;
+            m[r] = mn;
+        }
+    }
+    for (uint r = 0; r < a.rows; r++) {
+        if (lane == 0) { sm[sg * SPARK_ROWS + r] = m[r]; sl[sg * SPARK_ROWS + r] = l[r]; }
+        so[(sg * SPARK_ROWS + r) * 32 + lane] = o[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg) return;
+    for (uint r = 0; r < a.rows; r++) {
+        float mm = -INFINITY, ll = 0.0f;
+        float4 oo = float4(0.0f);
+        for (uint g = 0; g < 4; g++) mm = max(mm, sm[g * SPARK_ROWS + r]);
+        for (uint g = 0; g < 4; g++) {
+            float gm = sm[g * SPARK_ROWS + r], w = gm == -INFINITY ? 0.0f : exp(gm - mm);
+            ll += sl[g * SPARK_ROWS + r] * w;
+            oo += so[(g * SPARK_ROWS + r) * 32 + lane] * w;
+        }
+        device float *dst = part + ((ulong(h) * a.splits + tg.y) * a.rows + r) * (a.d + 2);
+        if (lane == 0) { dst[0] = mm; dst[1] = ll; }
+        for (uint j = 0; have && j < 4; j++) dst[2 + dim + j] = oo[j];
+    }
+}
+
+/* out[row, head] = the splits joined. Grid: (heads, rows) threadgroups of 32. */
+kernel void ink2_spark_merge(device const float *part [[buffer(0)]], device float *out [[buffer(1)]],
+                             constant SparkAttnArgs &a [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_threadgroup]]) {
+    ulong step = ulong(a.rows) * (a.d + 2);
+    device const float *first = part + (ulong(tg.x) * a.splits * a.rows + tg.y) * (a.d + 2);
+    float mx = -INFINITY, total = 0.0f;
+    for (uint s = 0; s < a.splits; s++) mx = max(mx, first[s * step]);
+    for (uint s = 0; s < a.splits; s++) total += first[s * step + 1] * exp(first[s * step] - mx);
+    for (uint d = lane; d < a.d; d += 32) {
+        float o = 0.0f;
+        for (uint s = 0; s < a.splits; s++) o += first[s * step + 2 + d] * exp(first[s * step] - mx);
+        out[(ulong(tg.y) * a.heads + tg.x) * a.d + d] = o / total;
+    }
+}
+
+/* g = silu(g) * u */
+kernel void ink2_spark_gated(device float *g [[buffer(0)]], device const float *u [[buffer(1)]],
+                             constant VecArgs &a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < a.n) g[i] = g[i] / (1.0f + exp(-g[i])) * u[i];
+}
+
+/* The Markov head's input for draft j: its state, the embedding of token j (the anchor or the last
+ * draft), row j of the block's final states, and the last context token's mix. */
+struct SparkStepArgs { uint rank, hidden, j; };
+kernel void ink2_spark_concat(device const float *state [[buffer(0)]], device const ushort *embed [[buffer(1)]],
+                              device const int *tokens [[buffer(2)]], device const float *rows [[buffer(3)]],
+                              device const float *mixed [[buffer(4)]], device float *out [[buffer(5)]],
+                              constant SparkStepArgs &a [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+    uint R = a.rank, H = a.hidden;
+    if (i < R) out[i] = state[i];
+    else if (i < 2 * R) out[i] = bf16(embed[ulong(tokens[a.j]) * R + i - R]);
+    else if (i < 2 * R + H) out[i] = rows[ulong(a.j) * H + i - 2 * R];
+    else if (i < 2 * R + 2 * H) out[i] = mixed[i - 2 * R - H];
+}
+
+/* z = its projection (gate, new state, output): the next state, and the latent of the bias */
+kernel void ink2_spark_state(device const float *z [[buffer(0)]], device const ushort *bias [[buffer(1)]],
+                             device float *state [[buffer(2)]], device float *latent [[buffer(3)]],
+                             constant SparkStepArgs &a [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    uint R = a.rank;
+    if (i >= R) return;
+    float gate = 1.0f / (1.0f + exp(-(z[i] + bf16(bias[i]))));
+    state[i] = gate * state[i] + (1.0f - gate) * tanh(z[R + i] + bf16(bias[R + i]));
+    latent[i] = tanh(z[2 * R + i] + bf16(bias[2 * R + i]));
+}
+
+/* out[v, r] = x[r, v] as half */
+struct SparkTurnArgs { uint rank, n; };
+kernel void ink2_spark_transpose(device const float *x [[buffer(0)]], device half *out [[buffer(1)]],
+                                 constant SparkTurnArgs &a [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    out[ulong(g.y) * a.rank + g.x] = half(x[ulong(g.x) * a.n + g.y]);
+}
+
+/* The logits of draft j, base + low . latent + bias, under the softcap. Each threadgroup takes 1024
+ * tokens and writes (best logit, its token, sum of exp): the logits are at most `cap` (30), so the
+ * sum stays finite. ink2_spark_choose joins them: tokens[j + 1] and its probability. */
+struct SparkPickArgs { uint n, rank, j; float cap; };
+kernel void ink2_spark_pick(device const float *base [[buffer(0)]], device const half4 *low [[buffer(1)]],
+                            device const float *bias [[buffer(2)]], device const float4 *latent [[buffer(3)]],
+                            device float4 *best [[buffer(4)]], constant SparkPickArgs &a [[buffer(5)]],
+                            uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tv[128], ts[128];
+    threadgroup uint ti[128];
+    float bv = -INFINITY, sum = 0.0f;
+    uint bi = 0;
+    for (uint v = tg * 1024 + tid; v < min(a.n, (tg + 1) * 1024); v += 128) {
+        float x = base[ulong(a.j) * a.n + v] + bias[v];
+        for (uint r = 0; r < a.rank / 4; r++) x += dot(float4(low[ulong(v) * (a.rank / 4) + r]), latent[r]);
+        x = tanh(x / a.cap) * a.cap;
+        sum += exp(x);
+        if (x > bv) { bv = x; bi = v; }
+    }
+    tv[tid] = bv; ti[tid] = bi; ts[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid) return;
+    for (uint i = 1; i < 128; i++) {
+        sum += ts[i];
+        if (tv[i] > bv || (tv[i] == bv && ti[i] < bi)) { bv = tv[i]; bi = ti[i]; }
+    }
+    best[tg] = float4(bv, as_type<float>(bi), sum, 0.0f);
+}
+kernel void ink2_spark_choose(device const float4 *best [[buffer(0)]], device int *tokens [[buffer(1)]],
+                              device float *probs [[buffer(2)]], constant SparkPickArgs &a [[buffer(3)]],
+                              uint i [[thread_position_in_grid]]) {
+    if (i) return;
+    float4 b = best[0];
+    float sum = b.z;
+    for (uint t = 1; t < (a.n + 1023) / 1024; t++) {
+        sum += best[t].z;
+        if (best[t].x > b.x) b = best[t];
+    }
+    tokens[a.j + 1] = int(as_type<uint>(b.y));
+    probs[a.j] = exp(b.x) / sum;
+}

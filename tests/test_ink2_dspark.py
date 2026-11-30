@@ -1,9 +1,14 @@
 """tools/ink2/dspark.py (the FP32 reference of the DSpark drafter) on small random weights, offline.
 No official module exists to compare with, so these check what its definition implies."""
 import math
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ink2"))
@@ -12,6 +17,8 @@ import torch  # noqa: E402
 
 import dspark  # noqa: E402
 import dspark_accept  # noqa: E402
+import make_tiny  # noqa: E402
+import reference  # noqa: E402
 from reference import rms_w, softcap  # noqa: E402
 
 H, HEADS, KV, HD, FFN, RANK, VOCAB, BLOCK, WINDOW = 48, 6, 2, 8, 96, 16, 50, 8, 5
@@ -135,6 +142,62 @@ class DSparkTests(unittest.TestCase):
         self.assertEqual(dspark_accept.rounds({0: 2, 1: 0, 2: 0, 3: 0, 4: 5, 5: 0}, 0, 6, 7), 3)
         self.assertEqual(dspark_accept.rounds({p: 0 for p in range(6)}, 0, 6, 7), 6)
         self.assertEqual(dspark_accept.rounds({p: 7 for p in range(6)}, 0, 6, 1), 3)
+
+
+TINY, TINY_DSPARK = ROOT / "build/ink2/tiny.gguf", ROOT / "build/ink2/tiny-dspark.gguf"
+METALLIB, RUN = ROOT / "build/ink2/ink2.metallib", ROOT / "build/ink2_dspark_asan"
+
+
+def run_metal(binary, model, drafter_gguf, ids, count, pairs, env=None):
+    """The Metal drafter: for each (block, p, skip) of `pairs`, its drafts and their probabilities."""
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "ids").write_text(" ".join(map(str, ids)))
+        r = subprocess.run([str(x) for x in (binary, model, drafter_gguf, f"{d}/ids", f"{d}/out", METALLIB, count)]
+                           + [f"{b}:{p}:{skip}" for b, p, skip in pairs], capture_output=True, text=True, env=os.environ | (env or {}))
+        if r.returncode:
+            raise AssertionError(r.stderr[-2000:])
+        raw = np.fromfile(f"{d}/out", np.int32).reshape(len(pairs), 2, count)
+    return raw[:, 0], raw[:, 1].view(np.float32)
+
+
+@unittest.skipUnless(all(x.exists() for x in (TINY, TINY_DSPARK, METALLIB, RUN)), "fixture, metallib or driver missing")
+class MetalDrafterTests(unittest.TestCase):
+    def test_matches_the_reference(self):
+        """Drafts and their probabilities, at several positions (the window of the local layers is 8)
+        and with the context built in prefill blocks, one token at a time, and from groups with
+        rejected tokens, whose states must not stay in it, or without the first tokens. Chunks of 8 and 16 wrap the local rings
+        (24 and 32 positions)."""
+        torch.set_grad_enabled(False)
+        torch.manual_seed(4)
+        ids, count = torch.randint(0, 250, (90,)).tolist(), 7
+        w = reference.Weights(TINY)
+        cfg = reference.Config(w.meta)
+        target = dspark.Target(lambda t: rms_w(w.rows("token_embd.weight", t), w.get("token_embd_norm.weight"), cfg.eps),
+                               w.get("output.weight"), cfg.logit_softcap)
+        d = dspark.Drafter(dspark.load(ROOT / "build/ink2/tiny/mtp.safetensors"), dspark.Config(make_tiny.MTP), target)
+        trace, final = [], []
+        reference.forward(w, ids, trace=trace, final=final)
+        states = dspark.target_states(trace, final[0], d.c.visits)
+        want = {}
+        for p, skip in ((1, 0), (5, 0), (8, 0), (9, 0), (23, 0), (60, 0), (88, 0), (23, 20), (60, 35), (88, 87)):
+            steps, out = d.steps(d.context(states[skip:], first=skip), p, ids[p]), []
+            logits = next(steps)
+            for k in range(count):
+                top = torch.topk(logits, 2).values
+                out.append((int(logits.argmax()), float(torch.softmax(logits, -1).max()), float(top[0] - top[1])))
+                if k + 1 < count:
+                    logits = steps.send(out[-1][0])
+            want[p, skip] = out
+        for chunk in (None, "8", "16"):
+            pairs = [(b, p, skip) for p, skip in want for b in (90, 7, 0, -1)]
+            drafts, probs = run_metal(RUN, TINY, TINY_DSPARK, ids, count, pairs, {"PICOFORGE_INK2_CHUNK": chunk} if chunk else None)
+            for i, (b, p, skip) in enumerate(pairs):
+                for k, (token, prob, margin) in enumerate(want[p, skip]):
+                    where = f"chunk {chunk}, blocks of {b}, position {p}, first {skip}, draft {k}"
+                    self.assertLess(abs(probs[i][k] - prob) / prob, 2e-3, where)      # U A is half
+                    if drafts[i][k] != token:
+                        self.assertLess(margin, 1e-3, where)                          # a tie in the reference
+                        break                                                         # the next ones depend on it
 
 
 if __name__ == "__main__":
