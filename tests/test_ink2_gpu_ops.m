@@ -4,6 +4,7 @@
  * random inputs; only the summation order differs, so the bound is a relative 1e-5. */
 #import <Metal/Metal.h>
 #include "ink2_model.h"
+#include "ink2_pack.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,6 +62,67 @@ static void run(id<MTLComputePipelineState> p, void (^bind)(id<MTLComputeCommand
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.error) { fprintf(stderr, "command buffer: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+}
+
+/* The packed copy of w: every weight must come back bit for bit, and ink2_matvec12 must give the
+ * bits of ink2_matvec8. wb, off: the BF16 weights on the GPU. Returns the blocks left in BF16. */
+static size_t check_packed(const char *name, const Ink2Mat *w, id<MTLBuffer> wb, NSUInteger off, const float *x) {
+    size_t hb = ink2_pack_head_bytes(w), db = ink2_pack_data_bytes(w), bad = 0;
+    id<MTLBuffer> head = [dev newBufferWithLength:hb options:MTLResourceStorageModeShared];
+    id<MTLBuffer> data = [dev newBufferWithLength:db options:MTLResourceStorageModeShared];
+    size_t raw = ink2_pack(w, head.contents, data.contents);
+    const uint8_t *h = head.contents;
+    const uint32_t *d = data.contents;
+    for (size_t i = 0; i < (size_t)w->rows * w->cols; i++) {
+        uint32_t e = h[i / 32], byte = (d[i / 8 * 3 + (i % 8) / 4] >> (8 * (i % 4))) & 255u, o = (d[i / 8 * 3 + 2] >> (4 * (i % 8))) & 15u;
+        if (e && (((byte & 0x80u) << 8) | ((e - o) << 7) | (byte & 0x7Fu)) != ((const uint16_t *)w->data)[i]) bad++;
+    }
+    id<MTLBuffer> xb = floats(x, w->cols), y8 = floats(NULL, w->rows), y12 = floats(NULL, w->rows);
+    MatArgs a = {w->rows, w->cols, w->type};
+    MTLSize grid = MTLSizeMake((a.rows + 3) / 4, 1, 1);
+    run(kernel_pipe("ink2_matvec8"), ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setBuffer:wb offset:off atIndex:0]; [enc setBuffer:xb offset:0 atIndex:1];
+        [enc setBuffer:y8 offset:0 atIndex:2]; [enc setBytes:&a length:sizeof a atIndex:3];
+    }, grid, 128);
+    run(kernel_pipe("ink2_matvec12"), ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setBuffer:head offset:0 atIndex:0]; [enc setBuffer:data offset:0 atIndex:1]; [enc setBuffer:wb offset:off atIndex:2];
+        [enc setBuffer:xb offset:0 atIndex:3]; [enc setBuffer:y12 offset:0 atIndex:4]; [enc setBytes:&a length:sizeof a atIndex:5];
+    }, grid, 128);
+    const float *p8 = y8.contents, *p12 = y12.contents;
+    size_t diff = 0;
+    for (uint32_t r = 0; r < a.rows; r++) diff += isnan(p8[r]) ? !isnan(p12[r]) : memcmp(&p8[r], &p12[r], sizeof(float)) != 0;
+    printf("packed %-37s %zu of %zu blocks in BF16, %zu weights and %zu results differ %s\n", name, raw, hb, bad, diff,
+           bad || diff ? "FAIL" : "ok");
+    failures += bad || diff;
+    return raw;
+}
+
+/* Rows of every kind a block can meet; the fixture's matrices are too narrow to be packed. */
+static void check_packed_edges(void) {
+    enum { ROWS = 130, COLS = 768 };             /* a partial last threadgroup, three steps per lane */
+    static uint16_t v[ROWS * COLS];
+    for (uint32_t r = 0; r < ROWS; r++)
+        for (uint32_t c = 0; c < COLS; c++) {
+            uint32_t bits = (uint32_t)rand(), e = 120, i = r * COLS + c;
+            switch (r % 6) {
+            case 0: e = 120 - bits % 8; break;                                  /* close exponents */
+            case 1: e = 130 - (c % 32 == 5 ? 15 : bits % 4); break;             /* the largest distance, 15 */
+            case 2: e = 130 - (c % 64 == 5 ? 16 : bits % 4); break;             /* 16: every other block stays in BF16 */
+            case 3: e = c % 96 == 7 ? 0 : 110 - bits % 4; break;                /* zeros and subnormals */
+            case 4: e = 1 + bits % 16; break;                                   /* the smallest normal numbers */
+            default: e = 140 - bits % 30; break;                                /* wide blocks */
+            }
+            v[i] = (uint16_t)(((bits >> 20) & 1) << 15 | e << 7 | ((bits >> 8) & 127));
+            if (r % 6 == 3 && c % 192 == 7) v[i] = (uint16_t)(bits & 0x8000);   /* +0 and -0 */
+        }
+    for (uint32_t c = 0; c < 32; c++) v[129 * COLS + c] = (uint16_t)(0x7F80 | (c & 1));   /* inf and NaN, one block */
+    Ink2Mat w = {v, 30, ROWS, COLS};
+    float x[COLS];
+    for (int c = 0; c < COLS; c++) x[c] = (float)(rand() % 2001 - 1000) / 1000.0f;
+    id<MTLBuffer> wb = [dev newBufferWithBytes:v length:sizeof v options:MTLResourceStorageModeShared];
+    if (!ink2_pack_fits(&w)) { printf("packed edge cases: the matrix does not fit FAIL\n"); failures++; return; }
+    size_t raw = check_packed("edge cases", &w, wb, 0, x);
+    if (!raw || raw == ink2_pack_head_bytes(&w)) { printf("packed edge cases: only one kind of block FAIL\n"); failures++; }
 }
 
 int main(int argc, char **argv) {
@@ -135,6 +197,7 @@ int main(int argc, char **argv) {
                 ink2_matvec(mats[k].w, mats[k].in, cpu);
                 snprintf(what, sizeof what, "matvec %s", name);
                 report(what, yb.contents, cpu, a.rows);
+                if (ink2_pack_fits(mats[k].w)) check_packed(name, mats[k].w, wb, off, mats[k].in);
             }
             /* experts: the first K ids spread over the expert range, router weights 1/K */
             int ids[64];
@@ -258,6 +321,7 @@ int main(int argc, char **argv) {
                 free(xt); free(logit); free(want); free(g2); free(a2); free(e2);
             }
         }
+        check_packed_edges();
         gpu_weights_close(store);
         ink2_model_close(&m);
         free(x); free(cpu);

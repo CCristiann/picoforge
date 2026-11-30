@@ -21,8 +21,8 @@ build/ink2_tokenize: tests/ink2_tokenize.c src/ink2_tokenizer.c src/ink2_tokeniz
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -o $@ tests/ink2_tokenize.c src/ink2_tokenizer.c src/ink2_unicode.c src/qwen4_bpe.c src/gguf.c src/gguf_reader.c src/common.c $(LDFLAGS)
 
-INK2_FORWARD_SRC := tests/ink2_forward.c src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/ink2_gpu.m src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
-INK2_FORWARD_HDR := src/ink2_model.h src/ink2_ops.h src/ink2_config.h src/loop_schedule.h src/ink2_gpu.h src/gguf.h src/common.h
+INK2_FORWARD_SRC := tests/ink2_forward.c src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/ink2_gpu.m src/ink2_pack.c src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
+INK2_FORWARD_HDR := src/ink2_model.h src/ink2_ops.h src/ink2_config.h src/loop_schedule.h src/ink2_gpu.h src/ink2_pack.h src/gguf.h src/common.h
 
 build/ink2_forward_asan: $(INK2_FORWARD_SRC) $(INK2_FORWARD_HDR)
 	@mkdir -p build
@@ -42,7 +42,7 @@ build/ink2/ink2.metallib: src/ink2.metal
 # pf loads the Inkling kernels from build/ink2/ink2.metallib
 pf pf-bench: build/ink2/ink2.metallib
 
-INK2_GPU_SRC := src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
+INK2_GPU_SRC := src/ink2_pack.c src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
 
 build/test_ink2_gpu_ops: tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(INK2_FORWARD_HDR)
 	@mkdir -p build

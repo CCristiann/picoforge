@@ -11,6 +11,7 @@
  * token of the same block still needs. */
 #import <Metal/Metal.h>
 #include "ink2_gpu.h"
+#include "ink2_pack.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -32,6 +33,8 @@ typedef struct {
     size_t total;
 } Regions;
 
+typedef struct { size_t head, data; } Packed;     /* offsets in the packed buffer */
+
 struct Ink2Gpu {
     const Ink2Model *m;
     id<MTLDevice> dev;
@@ -46,6 +49,11 @@ struct Ink2Gpu {
      * one (it reads its token id from `tokens` when it runs); valid only at position next_pos */
     id<MTLCommandBuffer> next;
     uint32_t next_pos;
+    /* the decode copy of the dense matrices (ink2_pack.h); pack_at[i]: 1 + the entry of the Ink2Mat
+     * at byte i * sizeof(void *) of the model, 0 if it is not packed */
+    id<MTLBuffer> packed;
+    Packed *pack;
+    uint16_t *pack_at;
     /* keeps the buffers ready for the GPU while in use (start_keepalive) */
     id residency;                                /* id<MTLResidencySet>, or nil */
     dispatch_queue_t keep_queue;
@@ -60,6 +68,55 @@ struct Ink2Gpu {
     void *pstates[64];
     size_t npipes;
 };
+
+static size_t pad16(size_t n) { return (n + 15) / 16 * 16; }
+
+static size_t mat_slot(const Ink2Gpu *g, const Ink2Mat *w) {
+    return (size_t)((const char *)w - (const char *)g->m) / sizeof(void *);
+}
+
+/* Every dense matrix of the model, to `out` (room for 22 per layer and the output). */
+static size_t dense_matrices(const Ink2Model *m, const Ink2Mat **out) {
+    size_t n = 0;
+    for (uint32_t i = 0; i < m->c.layers; i++) {
+        const Ink2Layer *y = &m->layer[i];
+        const Ink2Mat *one[] = {&y->q, &y->k, &y->v, &y->o, &y->gate, &y->rel, &y->sink, &y->router, &y->k_conv_proj, &y->v_conv_proj};
+        for (size_t j = 0; j < sizeof one / sizeof *one; j++) out[n++] = one[j];
+        for (int k = 0; k < INK2_CTRL_COUNT; k++) {
+            out[n++] = &y->ctrl_down[k]; out[n++] = &y->ctrl_forget[k]; out[n++] = &y->ctrl_gain[k];
+        }
+    }
+    out[n++] = &m->output;
+    return n;
+}
+
+static size_t packed_bytes(const Ink2Model *m) {
+    const Ink2Mat *mats[INK2_MAX_LAYERS * 22 + 1];
+    size_t total = 0;
+    for (size_t i = 0, n = dense_matrices(m, mats); i < n; i++)
+        if (ink2_pack_fits(mats[i])) total += pad16(ink2_pack_head_bytes(mats[i])) + pad16(ink2_pack_data_bytes(mats[i]));
+    return total;
+}
+
+/* Fills g->packed; on no memory decode keeps using the BF16 weights. */
+static void pack_weights(Ink2Gpu *g, size_t bytes) {
+    const Ink2Mat *mats[INK2_MAX_LAYERS * 22 + 1];
+    size_t n = dense_matrices(g->m, mats), at = 0, count = 0;
+    g->pack = calloc(n, sizeof *g->pack);
+    g->pack_at = calloc(sizeof *g->m / sizeof(void *), sizeof *g->pack_at);
+    id<MTLBuffer> packed = [g->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!g->pack || !g->pack_at || !packed) return;
+    for (size_t i = 0; i < n; i++) {
+        if (!ink2_pack_fits(mats[i])) continue;
+        Packed p = {at, at + pad16(ink2_pack_head_bytes(mats[i]))};
+        at = p.data + pad16(ink2_pack_data_bytes(mats[i]));
+        char *base = packed.contents;
+        ink2_pack(mats[i], (uint8_t *)base + p.head, (uint32_t *)(void *)(base + p.data));
+        g->pack[count++] = p;
+        g->pack_at[mat_slot(g, mats[i])] = (uint16_t)count;
+    }
+    g->packed = packed;
+}
 
 static uint64_t uptime_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
@@ -167,6 +224,13 @@ static uint32_t tile_rows(const char *env, uint32_t rows) {
 static void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
     if (e->t == 1) {
         struct { uint32_t rows, cols, type; } a = {shape->rows, shape->cols, shape->type};
+        uint16_t entry = e->g->packed ? e->g->pack_at[mat_slot(e->g, shape)] : 0;
+        if (entry) {
+            Packed p = e->g->pack[entry - 1];
+            go(e, "ink2_matvec12", MTLSizeMake((shape->rows + 3) / 4, 1, 1), 128, 5,
+               (Buf[]){{e->g->packed, p.head}, {e->g->packed, p.data}, w, x, y}, &a, sizeof a);
+            return;
+        }
         if (getenv("PICOFORGE_INK2_MATVEC1"))     /* one row per threadgroup, scalar loads (A/B) */
             go(e, "ink2_matvec", MTLSizeMake(shape->rows, 1, 1), 32, 3, (Buf[]){w, x, y}, &a, sizeof a);
         else
@@ -556,7 +620,7 @@ static const char *const KERNELS[] = {
     "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
     "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
     "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16",
-    "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16",
+    "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_matvec12",
     "ink2_expert_gate_up_batch16", "ink2_expert_gate_up_batch8", "ink2_expert_down_batch16", "ink2_expert_down_batch8"};
 
 /* About 2 s after the last command buffer the system no longer keeps the buffers ready for the GPU,
@@ -576,6 +640,7 @@ static void start_keepalive(Ink2Gpu *g) {
             if (![set containsAllocation:b]) [set addAllocation:b];
         }
         for (id<MTLBuffer> b in @[g->act, g->kv, g->conv]) [set addAllocation:b];
+        if (g->packed) [set addAllocation:g->packed];
         [set commit];
         [g->queue addResidencySet:set];
         g->residency = set;
@@ -686,6 +751,11 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
             ink2_gpu_close(g);
             return fail(err, cap, "ink2 gpu: buffers");
         }
+        size_t pack = getenv("PICOFORGE_INK2_NO_PACK") ? 0 : packed_bytes(m);
+        if (pack && need + (double)pack <= 0.85 * budget) {
+            pack_weights(g, pack);
+            need += (double)pack;
+        }
         if (need <= 0.85 * budget && !getenv("PICOFORGE_INK2_NO_KEEPALIVE")) start_keepalive(g);
         *out = g;
     }
@@ -710,9 +780,11 @@ void ink2_gpu_close(Ink2Gpu *g) {
     stop_keepalive(g);
     if (g->store) gpu_weights_close(g->store);
     free(g->wtab);
+    free(g->pack); free(g->pack_at);
     free(g->k_off); free(g->v_off);
     for (int j = 0; j < 4; j++) free(g->conv_off[j]);
     g->act = nil; g->kv = nil; g->conv = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
+    g->packed = nil;
     g->pipes = nil; g->queue = nil; g->dev = nil; g->next = nil;
     free(g);
 }
