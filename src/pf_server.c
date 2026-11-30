@@ -55,8 +55,9 @@
 #define MAX_EXCHANGES 8              /* past exchanges prompt_after_reply can recognize */
 
 /* One answered request, as prompt_after_reply needs it: the prompt as the
- * client's messages render, how many messages, our reply in the canonical
- * form a client's copy of it is compared in, and the exact tokens of both. */
+ * client's messages render (prompt_key), how many messages, our reply in the
+ * form a client's copy of it is compared in (reply_key), and the exact tokens
+ * of both. */
 typedef struct { Buf prompt, reply; size_t count; int32_t *ids; size_t n; uint64_t serial; } Exchange;
 
 typedef struct {
@@ -108,16 +109,39 @@ static char *render(const Server *sv, const Qwen4Json *msgs, size_t n, const Ren
     text[*len] = 0;
     return text;
 }
-/* A message as the cache compares it: alone after a placeholder user turn,
- * without reasoning, with fixed options (the bytes, not the meaning, decide). */
-static char *canonical(const Server *sv, PfArena *a, const Qwen4Json *message, size_t *len) {
+/* Messages[0..n) as remembered prompts are compared: the rendered text, or for
+ * Inkling its token ids (its template renders straight to them). */
+static bool prompt_key(const Server *sv, const PfChatRequest *rq, size_t n, const Render *r, Buf *key) {
+    if (sv->s.ink) {
+        Qwen4Json list = {.kind = QW4_JSON_ARRAY, .as.array = {rq->messages.as.array.items, n}};
+        int32_t *ids = malloc((size_t)sv->s.run.capacity*sizeof *ids);
+        if (!ids) die("pf-server: out of memory");
+        size_t total = pf_ink_render(sv->s.ink, &list, r->tools, r->o.enable_thinking == QW4_TRUE, ids, sv->s.run.capacity);
+        buf_add(key, ids, total*sizeof *ids);
+        free(ids);
+        return total > 0;
+    }
+    char err[256]; size_t len;
+    char *text = render(sv, rq->messages.as.array.items, n, r, true, &len, err, sizeof err);
+    if (text) buf_add(key, text, len);
+    free(text);
+    return text;
+}
+/* A reply as the cache compares it, without reasoning. For Qwen: alone after a
+ * placeholder user turn, with fixed options (the bytes, not the meaning, decide). */
+static bool reply_key(const Server *sv, PfArena *a, const Qwen4Json *message, Buf *key) {
+    if (sv->s.ink) { pf_ink_reply_key(message, key); return true; }
     Qwen4Json pair[2], content = pf_jstr(a, ".", 1);
     pair[0] = pf_jobject(a, 2);
     pf_jset(a, &pair[0], "role", pf_jstr(a, "user", 4)); pf_jset(a, &pair[0], "content", content);
     pair[1] = pf_message_without_reasoning(a, message);
-    Render r = {.o = {.enable_thinking = QW4_FALSE}}; char err[256];
-    return render(sv, pair, 2, &r, false, len, err, sizeof err);
+    Render r = {.o = {.enable_thinking = QW4_FALSE}}; char err[256]; size_t len;
+    char *text = render(sv, pair, 2, &r, false, &len, err, sizeof err);
+    if (text) buf_add(key, text, len);
+    free(text);
+    return text;
 }
+static bool same_bytes(const Buf *a, const Buf *b) { return a->n == b->n && (!a->n || !memcmp(a->p, b->p, a->n)); }
 static size_t encode(const Server *sv, const char *text, size_t n, int32_t *out, size_t cap, bool *full) {
     size_t count = 0; Qwen4Error e;
     Qwen4Status rc = qwen4_encode(sv->s.run.tok, (Qwen4Bytes){(const uint8_t *)text, n}, out, cap, &count, &e);
@@ -129,40 +153,50 @@ static size_t encode(const Server *sv, const char *text, size_t n, int32_t *out,
 
 /* ------------------------------------------------------------ the prompt */
 
+/* The messages after messages[k] (our reply), encoded in sv->next after the n
+ * exact tokens of everything up to it. The prompt length, 0 on failure. */
+static size_t append_messages(Server *sv, PfArena *a, const PfChatRequest *rq, size_t k, size_t n, const Render *r, bool *full) {
+    uint32_t cap = sv->s.run.capacity;
+    if (sv->s.ink) {
+        size_t made = pf_ink_render_after(sv->s.ink, &rq->messages, k, sv->next, n, cap);
+        *full = !made;
+        return made ? made : cap;
+    }
+    /* The new messages after a placeholder user turn, the placeholder's bytes cut
+     * off (the template wants a user query; a tool result is not one). */
+    const Qwen4Json *m = rq->messages.as.array.items; size_t count = rq->messages.as.array.count;
+    Qwen4Json *tail = pf_alloc(a, (count-k)*sizeof *tail);
+    tail[0] = pf_jobject(a, 2);
+    pf_jset(a, &tail[0], "role", pf_jstr(a, "user", 4)); pf_jset(a, &tail[0], "content", pf_jstr(a, ".", 1));
+    memcpy(tail+1, m+k+1, (count-k-1)*sizeof *tail);
+    char err[256]; size_t plen, tlen, total = 0;
+    char *placeholder = render(sv, tail, 1, r, false, &plen, err, sizeof err), *text = render(sv, tail, count-k, r, true, &tlen, err, sizeof err);
+    if (placeholder && text && plen <= tlen && !memcmp(placeholder, text, plen)) {
+        /* Close our reply: it ends with <|im_end|> unless it was cut short. */
+        Buf b = {0};
+        buf_str(&b, n && sv->next[n-1] == sv->s.im_end ? "\n" : "<|im_end|>\n");
+        buf_add(&b, text+plen, tlen-plen);
+        total = n + encode(sv, b.p, b.n, sv->next+n, cap-n, full);
+        buf_free(&b);
+    }
+    free(placeholder); free(text);
+    return total;
+}
 /* Case 1 of the header: a past prompt, our reply to it, then new messages.
- * The prompt length in sv->next, 0 if no remembered exchange fits. */
+ * The prompt length in sv->next, 0 if it is not this exchange. The prompt is
+ * compared as the client's messages render, not as the tokens we kept: those
+ * hold our earlier replies, not the client's copies of them. */
 static size_t after_exchange(Server *sv, PfArena *a, const Exchange *x, const PfChatRequest *rq, const Render *r, bool *full) {
     const Qwen4Json *m = rq->messages.as.array.items; size_t n = rq->messages.as.array.count, k = x->count;
     if (!x->ids || n <= k+1 || !pf_json_is(pf_json_get(&m[k], "role"), "assistant")) return 0;
     for (size_t i = k+1; i < n; i++) if (pf_json_is(pf_json_get(&m[i], "role"), "system")) return 0;
-    char err[256]; size_t len, clen;
-    char *before = render(sv, m, k, r, true, &len, err, sizeof err);
-    bool same = before && len == x->prompt.n && !memcmp(before, x->prompt.p, len);
-    free(before);
-    char *theirs = same ? canonical(sv, a, &m[k], &clen) : NULL;
-    same = theirs && clen == x->reply.n && !memcmp(theirs, x->reply.p, clen);
-    free(theirs);
+    Buf before = {0}, theirs = {0};
+    bool same = prompt_key(sv, rq, k, r, &before) && same_bytes(&before, &x->prompt) &&
+                reply_key(sv, a, &m[k], &theirs) && same_bytes(&theirs, &x->reply);
+    buf_free(&before); buf_free(&theirs);
     if (!same) return 0;
-    /* The new messages after a placeholder user turn, the placeholder's bytes cut
-     * off (the template wants a user query; a tool result is not one). */
-    Qwen4Json *tail = pf_alloc(a, (n-k)*sizeof *tail);
-    tail[0] = pf_jobject(a, 2);
-    pf_jset(a, &tail[0], "role", pf_jstr(a, "user", 4)); pf_jset(a, &tail[0], "content", pf_jstr(a, ".", 1));
-    memcpy(tail+1, m+k+1, (n-k-1)*sizeof *tail);
-    size_t plen, tlen, total = 0;
-    char *placeholder = render(sv, tail, 1, r, false, &plen, err, sizeof err), *text = render(sv, tail, n-k, r, true, &tlen, err, sizeof err);
-    bool ok = placeholder && text && plen <= tlen && !memcmp(placeholder, text, plen);
-    if (ok) {
-        /* Close our reply: it ends with <|im_end|> unless it was cut short. */
-        Buf b = {0}; uint32_t cap = sv->s.run.capacity;
-        buf_str(&b, x->n && x->ids[x->n-1] == sv->s.im_end ? "\n" : "<|im_end|>\n");
-        buf_add(&b, text+plen, tlen-plen);
-        memcpy(sv->next, x->ids, x->n*sizeof *x->ids);
-        total = x->n + encode(sv, b.p, b.n, sv->next+x->n, cap-x->n, full);
-        buf_free(&b);
-    }
-    free(placeholder); free(text);
-    return ok ? total : 0;
+    memcpy(sv->next, x->ids, x->n*sizeof *x->ids);
+    return append_messages(sv, a, rq, k, x->n, r, full);
 }
 static size_t prompt_after_reply(Server *sv, PfArena *a, const PfChatRequest *rq, const Render *r, bool *full) {
     const Exchange *order[MAX_EXCHANGES]; size_t n = 0;
@@ -177,7 +211,7 @@ static size_t prompt_after_reply(Server *sv, PfArena *a, const PfChatRequest *rq
 }
 /* Remember this exchange, replacing the oldest (or one with the same prompt:
  * a retried request supersedes its earlier answer). */
-static void remember(Server *sv, Buf *prompt, const char *canon, size_t clen, size_t count) {
+static void remember(Server *sv, Buf *prompt, Buf *reply, size_t count) {
     Exchange *x = &sv->past[0];
     for (size_t i = 0; i < MAX_EXCHANGES; i++) {
         Exchange *y = &sv->past[i];
@@ -186,7 +220,7 @@ static void remember(Server *sv, Buf *prompt, const char *canon, size_t clen, si
     }
     buf_free(&x->prompt); buf_free(&x->reply);
     x->prompt = *prompt; *prompt = (Buf){0};
-    buf_add(&x->reply, canon, clen);
+    x->reply = *reply; *reply = (Buf){0};
     x->ids = realloc(x->ids, (sv->s.n ? sv->s.n : 1)*sizeof *x->ids);
     if (!x->ids) die("pf-server: out of memory");
     memcpy(x->ids, sv->s.ids, sv->s.n*sizeof *x->ids);
@@ -292,20 +326,24 @@ static bool checkpoint(Server *sv, size_t *held, size_t upto, size_t *prefilled,
 }
 
 /* An Inkling 2 model (src/pf_ink.c): the conversation rendered in its template, the cache reused
- * when the prompt extends what it holds (our last reply swapped back to the generated tokens),
- * else rebuilt; the reply goes through the same splitter and reply builder as qwen4's. No disk
+ * when the prompt extends what it holds (our replies as generated: prompt_after_reply), else rebuilt; the reply goes through the same splitter and reply builder as qwen4's. No disk
  * checkpoints yet. */
 static void chat_ink(Server *sv, PfArena *a, const PfChatRequest *rq) {
     PfSession *s = &sv->s;
     bool thinking = rq->thinking == QW4_OMITTED ? sv->thinking : rq->thinking == QW4_TRUE;
-    size_t total = pf_ink_render(s->ink, &rq->messages, &rq->tools, thinking, sv->next, s->run.capacity);
-    if (total) total = pf_ink_substitute(s->ink, sv->next, total, s->run.capacity);
-    if (!total || total >= s->run.capacity) {
+    Render r = {.o = {.enable_thinking = thinking ? QW4_TRUE : QW4_FALSE}, .tools = &rq->tools};
+    Buf rendered = {0}; bool full = false;
+    size_t total = 0;
+    if (prompt_key(sv, rq, rq->messages.as.array.count, &r, &rendered) && !(total = prompt_after_reply(sv, a, rq, &r, &full))) {
+        total = rendered.n/sizeof *sv->next;
+        memcpy(sv->next, rendered.p, rendered.n);
+    }
+    if (full || !total || total >= s->run.capacity) {
         Buf body = {0};
         pf_error_body(&body, rq->protocol, "invalid_request_error", "context_length_exceeded", "the prompt exceeds the context");
         pf_http_respond(sv->fd, 400, "application/json", body.p, body.n);
         logf_("400 the prompt exceeds the context\n");
-        buf_free(&body);
+        buf_free(&body); buf_free(&rendered);
         return;
     }
     size_t held = pf_ink_position(s->ink), same = 0;
@@ -330,13 +368,14 @@ static void chat_ink(Server *sv, PfArena *a, const PfChatRequest *rq) {
     PfReply reply = {.finish = st.length ? "length" : "stop", .prompt = total, .cached = total-st.prefilled, .generated = got};
     pf_reply_build(a, &sv->split, &rq->tools, &reply);
     if (!sv->out.gone) pf_out_end(&sv->out, &reply);
-    Qwen4Json mine = pf_reply_message(a, &reply);
-    pf_ink_remember(s->ink, &mine, s->ids, s->ids+total, got, total);
+    Qwen4Json mine = pf_reply_message(a, &reply); Buf said = {0};
+    if (got && reply_key(sv, a, &mine, &said)) remember(sv, &rendered, &said, rq->messages.as.array.count);
+    buf_free(&said);
     logf_("%s %zu tokens (%zu reused), prefill %.1f t/s, %zu generated at %.1f t/s, %s, %.1f s\n",
           rq->protocol == PF_ANTHROPIC ? "messages" : "chat", total, reply.cached,
           st.prefill_s > 0 ? (double)st.prefilled/st.prefill_s : 0.0, got, st.decode_s > 0 && got > 1 ? (double)(got-1)/st.decode_s : 0.0,
           sv->out.gone ? "client gone" : reply.finish, qw4_now()-start);
-    pf_split_free(&sv->split);
+    pf_split_free(&sv->split); buf_free(&rendered);
 }
 
 static void chat(Server *sv, PfArena *a, const PfChatRequest *rq) {
@@ -397,10 +436,9 @@ static void chat(Server *sv, PfArena *a, const PfChatRequest *rq) {
     if (!sv->out.gone) pf_out_end(&sv->out, &reply);
     /* Remember the exchange for prompt_after_reply (a cut reply too: the
      * client may send back what it received). */
-    Qwen4Json mine = pf_reply_message(a, &reply); size_t len;
-    char *canon = canonical(sv, a, &mine, &len);
-    if (canon) remember(sv, &rendered, canon, len, rq->messages.as.array.count);
-    free(canon);
+    Qwen4Json mine = pf_reply_message(a, &reply); Buf said = {0};
+    if (reply_key(sv, a, &mine, &said)) remember(sv, &rendered, &said, rq->messages.as.array.count);
+    buf_free(&said);
 
     double decode_s = got ? t.end-t.decode_start : 0;
     logf_("%s %zu tokens (%zu reused%s), prefill %.1f t/s, %zu generated at %.1f t/s, %s, %.1f s\n",

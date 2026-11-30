@@ -112,5 +112,54 @@ class InklingServerTests(unittest.TestCase):
               "; second prompt", second["usage"]["prompt_tokens"], "cached", cached)
         self.assertGreaterEqual(cached, first["usage"]["prompt_tokens"] + first["usage"]["completion_tokens"] - 1)
 
+    def streamed(self, messages):
+        """The same request streamed: the message put together from the deltas, as opencode does, and the usage."""
+        body = {"model": "inkling", "messages": messages, "tools": TOOLS, "max_tokens": 512, "stream": True,
+                "stream_options": {"include_usage": True}}
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+        mine, usage = {"role": "assistant", "content": "", "reasoning_content": ""}, None
+        with urllib.request.urlopen(req, timeout=900) as r:
+            for line in r.read().decode().splitlines():
+                if not line.startswith("data: ") or line == "data: [DONE]":
+                    continue
+                event = json.loads(line[6:])
+                usage = event.get("usage") or usage
+                for choice in event["choices"]:
+                    for key in ("content", "reasoning_content"):
+                        mine[key] += choice["delta"].get(key) or ""
+        return mine, usage
+
+    def rounds(self, system, with_reasoning):
+        """Three requests of one conversation, each reply sent back: [(needed, cached)] for the second
+        and the third, needed being everything the cache held after the request before."""
+        msgs, needed, out = [{"role": "system", "content": system}], 0, []
+        for i, question in enumerate(("Say hello in one short sentence.", "Now in French.", "Now in German.")):
+            msgs.append({"role": "user", "content": question})
+            mine, usage = self.streamed(msgs)
+            cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+            if i:
+                out.append((needed, cached))
+            needed = usage["prompt_tokens"] + usage["completion_tokens"] - 1
+            if with_reasoning:
+                self.assertTrue(mine["reasoning_content"], "the reply has no reasoning: the test shows nothing")
+            else:
+                mine.pop("reasoning_content")
+            msgs.append(mine)
+        print("needed, cached:", out)
+        return out
+
+    def test_4_reasoning_sent_back(self):
+        """opencode sends the reasoning back with the reply: each request still extends the cache."""
+        for needed, cached in self.rounds("You are a polite translator.", True):
+            self.assertGreaterEqual(cached, needed)
+
+    def test_5_third_request_without_reasoning(self):
+        """The replies come back without their reasoning: the request after the second reply must
+        recognize a prompt that itself holds an earlier reply."""
+        for needed, cached in self.rounds("You are a terse translator.", False):
+            self.assertGreaterEqual(cached, needed)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,11 +34,12 @@ size_t pf_ink_position(const PfInk *);                 /* tokens the cache holds
 size_t pf_ink_generate(PfInk *, int32_t *ids, size_t held, size_t total, size_t limit,
                        void (*textfn)(void *, const uint8_t *, size_t), void (*progress)(void *, size_t, size_t, size_t),
                        void *ctx, PfReplyStats *);
-/* Our reply as the client sends it back (message rendered by the template) and as generated, after
- * prompt[0..at); pf_ink_substitute swaps the first for the second in a next prompt that starts with
- * the same prompt[0..at), so the cache stays valid. Returns the prompt's new length. */
-void pf_ink_remember(PfInk *, const Qwen4Json *message, const int32_t *prompt, const int32_t *generated, size_t count, size_t at);
-size_t pf_ink_substitute(PfInk *, int32_t *ids, size_t n, size_t cap);
+/* messages[k+1..) rendered after out[0..n), which ends with the exact tokens of messages[k] (an
+ * assistant reply; one that was cut is closed first). The prompt's length, 0 if it does not fit. */
+size_t pf_ink_render_after(PfInk *, const Qwen4Json *messages, size_t k, int32_t *out, size_t n, size_t cap);
+/* What an assistant message says, to compare a client's copy of our reply with ours: the trimmed
+ * content and the tool calls (sorted keys). No reasoning: clients drop it, or add a newline. */
+void pf_ink_reply_key(const Qwen4Json *message, Buf *out);
 
 /* Tool definitions (OpenAI format) as the template's tool_declare JSON: sorted keys, ","/":". */
 void pf_ink_tools_json(const Qwen4Json *tools, Buf *out);

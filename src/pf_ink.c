@@ -43,8 +43,6 @@ struct PfInk {
     bool effort_sent;
     char *pending[MAX_PENDING];        /* names of the last reply's tool calls, for the tool results */
     size_t n_pending, next_pending;
-    int32_t *canon, *actual, *before;  /* pf-server: our last reply, re-rendered and as generated, and the prompt it answered */
-    size_t n_canon, n_actual, remembered_at;
 };
 
 extern volatile sig_atomic_t qw4_stopped;
@@ -99,7 +97,6 @@ static void clear_pending(PfInk *k) {
 void pf_ink_close(PfInk *k) {
     if (!k) return;
     clear_pending(k);
-    free(k->canon); free(k->actual); free(k->before);
     ink2_gpu_close(k->gpu);
     ink2_tokenizer_free(k->tok);
     ink2_model_close(&k->m);
@@ -237,13 +234,17 @@ static void effort(PfInk *k, Ids *o, bool thinking) {
     k->effort_sent = true;
 }
 
+/* A reply that was cut does not end with the stop token: close it as the template would. */
+static void close_reply(PfInk *k, Ids *o, int32_t last) {
+    if (last == k->id[S_STOP]) return;
+    put(o, k->id[S_END]);
+    put(o, k->id[S_STOP]);
+}
+
 size_t pf_ink_append(PfInk *k, PfSession *s, const PfMsg *msgs, size_t n) {
     Ids o = {s->ids + s->n, 0, s->run.capacity - s->n, false};
     bool first = s->n == 0;
-    if (s->n && s->ids[s->n - 1] != k->id[S_STOP]) {    /* a reply that was cut: close it as the template would */
-        put(&o, k->id[S_END]);
-        put(&o, k->id[S_STOP]);
-    }
+    if (s->n) close_reply(k, &o, s->ids[s->n - 1]);
     if (first) {
         k->effort_sent = false;
         if (s->has_tools) {
@@ -469,9 +470,10 @@ static void assistant(PfInk *k, Ids *o, const Qwen4Json *m) {
 }
 
 /* messages[from..to) rendered after what o holds; the effort message goes before the first
- * non-system message when `effort` is set. Tool results take the names of the calls before them. */
+ * non-system message when `effort_due`. Tool results take the names of the calls before them
+ * (those of messages[from-1] for the first ones). */
 static void render_list(PfInk *k, Ids *o, const Qwen4Json *msgs, size_t from, size_t to, bool thinking, bool effort_due) {
-    const Qwen4Json *last_calls = NULL;
+    const Qwen4Json *last_calls = from ? pf_json_get(&msgs->as.array.items[from - 1], "tool_calls") : NULL;
     size_t next_call = 0;
     for (size_t i = from; i < to; i++) {
         const Qwen4Json *m = &msgs->as.array.items[i], *role = pf_json_get(m, "role");
@@ -529,31 +531,24 @@ size_t pf_ink_generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t
     return made;
 }
 
-/* The last reply as the client will send it back (the template's rendering of our canonical
- * message) next to the tokens the model actually generated, which the cache holds. */
-void pf_ink_remember(PfInk *k, const Qwen4Json *message, const int32_t *prompt, const int32_t *generated, size_t count, size_t at) {
-    free(k->canon); free(k->actual); free(k->before);
-    k->before = malloc((at ? at : 1) * sizeof *k->before);
-    if (!k->before) die("out of memory");
-    memcpy(k->before, prompt, at * sizeof *prompt);
-    k->canon = malloc((count * 2 + 4096) * sizeof *k->canon);
-    k->actual = malloc((count ? count : 1) * sizeof *k->actual);
-    if (!k->canon || !k->actual) die("out of memory");
-    Ids o = {k->canon, 0, count * 2 + 4096, false};
-    Qwen4Json list = {.kind = QW4_JSON_ARRAY, .as.array = {message, 1}};
-    render_list(k, &o, &list, 0, 1, false, false);
-    k->n_canon = o.full ? 0 : o.n;
-    memcpy(k->actual, generated, count * sizeof *generated);
-    k->n_actual = count;
-    k->remembered_at = at;
+size_t pf_ink_render_after(PfInk *k, const Qwen4Json *messages, size_t at, int32_t *out, size_t n, size_t cap) {
+    Ids o = {out, n, cap, false};
+    close_reply(k, &o, n ? out[n - 1] : -1);
+    render_list(k, &o, messages, at + 1, messages->as.array.count, false, false);
+    return o.full ? 0 : o.n;
 }
 
-size_t pf_ink_substitute(PfInk *k, int32_t *ids, size_t n, size_t cap) {
-    size_t at = k->remembered_at, nc = k->n_canon, na = k->n_actual;
-    /* only the same conversation: the whole prompt before the reply must match too */
-    if (!nc || at + nc > n || memcmp(ids, k->before, at * sizeof *ids) || memcmp(ids + at, k->canon, nc * sizeof *ids)) return n;
-    if (n - nc + na > cap) return n;
-    memmove(ids + at + na, ids + at + nc, (n - at - nc) * sizeof *ids);
-    memcpy(ids + at, k->actual, na * sizeof *ids);
-    return n - nc + na;
+void pf_ink_reply_key(const Qwen4Json *message, Buf *out) {
+    size_t n;
+    const char *c = str(pf_json_get(message, "content"), &n);
+    while (n && strchr(" \t\r\n", *c)) { c++; n--; }
+    while (n && strchr(" \t\r\n", c[n - 1])) n--;
+    json_string(out, (const uint8_t *)c, n);
+    const Qwen4Json *calls = pf_json_get(message, "tool_calls");
+    for (size_t i = 0; calls && calls->kind == QW4_JSON_ARRAY && i < calls->as.array.count; i++) {
+        const Qwen4Json *fn = pf_json_get(&calls->as.array.items[i], "function");
+        const Qwen4Json *name = pf_json_get(fn, "name"), *args = pf_json_get(fn, "arguments");
+        if (name) json_value(out, name, true);
+        if (args) json_value(out, args, true);
+    }
 }
