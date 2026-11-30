@@ -118,10 +118,10 @@ On the same Mac, on AC power:
 
 | | | how it was measured |
 |---|---:|---|
-| Prefill, 3668 tokens | 356 tok/s | 20 runs, before the last changes ([`l5_decode_20261130`](bench/ink2/l5_decode_20261130/README.md)) |
-| Decode, after 3668 tokens | 32.2 tok/s | the same runs |
+| Prefill, 3668 tokens | 509 tok/s | 6 alternating pairs, was 365 ([`prefill_20261130`](bench/ink2/prefill_20261130/README.md)) |
+| Decode, after 3668 tokens | 38.0 tok/s | the same pairs |
 | Decode, short prompt | 42.2 tok/s | 6 alternating pairs; 20-run bench not done yet ([`l6_stages_20261130`](bench/ink2/l6_stages_20261130/README.md)) |
-| Prefill of a 14-token message, 5 s after the last | 172 ms | 5 alternating pairs, was 499 ms ([`l6_prefill_20261130`](bench/ink2/l6_prefill_20261130/README.md)) |
+| Prefill of a 14-token message, 3 s after the last | 171 ms | 5 alternating pairs ([`prefill_20261130`](bench/ink2/prefill_20261130/README.md)); it was 499 ms before [`l6_prefill_20261130`](bench/ink2/l6_prefill_20261130/README.md) |
 
 For decode, the dense BF16 weights are packed at load into 12.25 bits each, without loss. The logits
 are within 1e-3 of the reference: FP32, or FP64 for the 1100-token prompt, where FP32 drifts.

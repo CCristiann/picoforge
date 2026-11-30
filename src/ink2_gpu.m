@@ -243,9 +243,9 @@ static void elems(Enc *e, const char *kernel, size_t n, int nbuf, const Buf *buf
 }
 static void copy(Enc *e, Buf src, Buf dst, size_t n) { elems(e, "ink2_copy", n, 2, (Buf[]){src, dst}, 0); }
 
-/* The rows of a prefill tile. The GPU computes the empty rows of a tile too, so a short block takes
- * smaller tiles (14 tokens: GPU 284 ms with 64 dense and 32 expert rows, 156 ms with 16 and 8;
- * bench/ink2/l6_prefill_20261130). The result is the same bits. `env` overrides it (A/B). */
+/* The rows of a dense prefill tile. The GPU computes the empty rows of a tile too, so a short block
+ * takes smaller tiles, with the same bits (bench/ink2/l6_prefill_20261130); the experts' tiles mix
+ * sizes (ink2.metal tile_split). `env` overrides the default (A/B; also used for other numbers). */
 static uint32_t tile_rows(const char *env, uint32_t rows) {
     const char *v = getenv(env);
     return v ? (uint32_t)atoi(v) : rows;

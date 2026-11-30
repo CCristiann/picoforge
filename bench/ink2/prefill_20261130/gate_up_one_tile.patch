@@ -1,0 +1,49 @@
+--- a/src/ink2.metal
++++ b/src/ink2.metal
+@@ -1110,25 +1110,23 @@
+     auto tx = rows_at(x + ulong(t.r0) * a.k, a.k, t.mt, a.k);
+     auto to = rows_at(act + ulong(t.r0) * half_n + n0, nt, t.mt, half_n);
+     auto tgt = tensor(ws, dextents<int32_t, 2>(GK, GN));
+-    auto tut = tensor(ws + GN * GK, dextents<int32_t, 2>(GK, GN));
+     Ink2MmM<M> mm;
+     auto cg = mm.template get_destination_cooperative_tensor<decltype(tx), decltype(tgt), float>();
+-    auto cu = mm.template get_destination_cooperative_tensor<decltype(tx), decltype(tut), float>();
++    auto cu = mm.template get_destination_cooperative_tensor<decltype(tx), decltype(tgt), float>();
+     for (uint16_t i = 0; i < cg.get_capacity(); i++) if (cg.is_valid_element(i)) { cg[i] = 0.0f; cu[i] = 0.0f; }
+     for (uint k0 = 0; k0 < a.k; k0 += GK) {
+-        for (uint job = tid; job < 2 * GN; job += G_THREADS) {
+-            uint m = job / GN, r = job % GN;
+-            threadgroup float *dst = ws + job * GK;
+-            if (r < nt) decode32(base + ulong(n0 + r + m * half_n) * rb, a.type, k0 / GK, dst);
+-            else for (uint i = 0; i < GK; i++) dst[i] = 0.0f;
++        for (uint m = 0; m < 2; m++) {
++            for (uint r = tid; r < GN; r += G_THREADS) {
++                threadgroup float *dst = ws + r * GK;
++                if (r < nt) decode32(base + ulong(n0 + r + m * half_n) * rb, a.type, k0 / GK, dst);
++                else for (uint i = 0; i < GK; i++) dst[i] = 0.0f;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            auto sx = tx.slice(int(k0), 0);
++            auto sg = tgt.slice(0, 0);
++            if (m == 0) mm.run(sx, sg, cg); else mm.run(sx, sg, cu);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
+         }
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
+-        auto sx = tx.slice(int(k0), 0);
+-        auto sg = tgt.slice(0, 0);
+-        auto su = tut.slice(0, 0);
+-        mm.run(sx, sg, cg);
+-        mm.run(sx, su, cu);
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
+     }
+     float f = a.type == INK2_NVFP4 ? factor[t.e] : 1.0f;
+     for (uint16_t i = 0; i < cg.get_capacity(); i++)
+@@ -1180,7 +1178,7 @@
+                  device const uint *group [[buffer(2)]], device const float *x [[buffer(3)]],                      \
+                  device float *act [[buffer(4)]], constant ExpertGemmArgs &a [[buffer(5)]],                        \
+                  uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {            \
+-    threadgroup float4 ws[2 * GN * GK / 4];                                                                        \
++    threadgroup float4 ws[GN * GK / 4];                                                                            \
+     gate_up_direct<M>(w, factor, group, x, act, a, tg, tid, ws);                                                   \
+ }
+ #define DOWN_DIRECT(name, M)                                                                                        \
