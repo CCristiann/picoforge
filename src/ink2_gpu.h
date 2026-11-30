@@ -3,6 +3,7 @@
 #ifndef PICOFORGE_INK2_GPU_H
 #define PICOFORGE_INK2_GPU_H
 #include "ink2_model.h"
+#include <stdio.h>
 
 typedef struct Ink2Gpu Ink2Gpu;
 
@@ -14,6 +15,12 @@ void ink2_gpu_close(Ink2Gpu *g);
  * attention only reads positions written since). */
 void ink2_gpu_reset(Ink2Gpu *g);
 uint32_t ink2_gpu_position(const Ink2Gpu *g);
+/* The state after the tokens so far (the keys and values later tokens can read, the conv
+ * histories), to continue from it later with the same model. The file does not depend on the
+ * context or block size; read fails (and leaves an empty cache) if it is damaged or the context too
+ * small. The caller checks that the model is the same. 0 on success. */
+int ink2_gpu_state_write(Ink2Gpu *g, FILE *f);
+int ink2_gpu_state_read(Ink2Gpu *g, FILE *f);
 void ink2_gpu_memory(const Ink2Gpu *g, uint64_t *in_use, uint64_t *budget);   /* bytes */
 /* `count` tokens from the next position, in blocks of up to PICOFORGE_INK2_CHUNK (default 2048):
  * GEMMs and grouped experts on the Neural Accelerators for a block, the decode kernels for one

@@ -43,8 +43,6 @@ struct PfInk {
     bool effort_sent;
     char *pending[MAX_PENDING];        /* names of the last reply's tool calls, for the tool results */
     size_t n_pending, next_pending;
-    int32_t *canon, *actual, *before;  /* pf-server: our last reply, re-rendered and as generated, and the prompt it answered */
-    size_t n_canon, n_actual, remembered_at;
 };
 
 extern volatile sig_atomic_t qw4_stopped;
@@ -99,7 +97,6 @@ static void clear_pending(PfInk *k) {
 void pf_ink_close(PfInk *k) {
     if (!k) return;
     clear_pending(k);
-    free(k->canon); free(k->actual); free(k->before);
     ink2_gpu_close(k->gpu);
     ink2_tokenizer_free(k->tok);
     ink2_model_close(&k->m);
@@ -237,13 +234,17 @@ static void effort(PfInk *k, Ids *o, bool thinking) {
     k->effort_sent = true;
 }
 
+/* A reply that was cut does not end with the stop token: close it as the template would. */
+static void close_reply(PfInk *k, Ids *o, int32_t last) {
+    if (last == k->id[S_STOP]) return;
+    put(o, k->id[S_END]);
+    put(o, k->id[S_STOP]);
+}
+
 size_t pf_ink_append(PfInk *k, PfSession *s, const PfMsg *msgs, size_t n) {
     Ids o = {s->ids + s->n, 0, s->run.capacity - s->n, false};
     bool first = s->n == 0;
-    if (s->n && s->ids[s->n - 1] != k->id[S_STOP]) {    /* a reply that was cut: close it as the template would */
-        put(&o, k->id[S_END]);
-        put(&o, k->id[S_STOP]);
-    }
+    if (s->n) close_reply(k, &o, s->ids[s->n - 1]);
     if (first) {
         k->effort_sent = false;
         if (s->has_tools) {
@@ -363,10 +364,23 @@ static void convert(Conv *c, int32_t id) {
     else if (c->mode == THINK || c->mode == TEXT) emit(c, (const char *)b, len);
 }
 
-typedef struct { ProgressFn fn; void *ctx; } Progress;
-static void on_block(void *ctx, size_t done, size_t total) {
-    Progress *p = ctx;
-    if (p->fn) p->fn(p->ctx, done, total, 0);
+enum { BLOCK = 2048 };      /* one prefill block: a stop takes effect between two */
+
+/* ids[held..total) into the cache; false if stopped or failed (a failed block may have left half
+ * its state behind: the cache starts over). *done counts the tokens that went in. */
+static bool prefill(PfInk *k, const int32_t *ids, size_t held, size_t total, float *logits, ProgressFn progress, void *ctx,
+                    size_t *done) {
+    for (*done = 0; held + *done < total && !qw4_stopped;) {
+        size_t left = total - held - *done, n = left < BLOCK ? left : BLOCK;
+        if (ink2_gpu_forward(k->gpu, ids + held + *done, n, n == left ? logits : NULL, NULL, NULL, NULL)) {
+            fprintf(stderr, "inkling: the prefill failed\n");
+            pf_ink_reset(k);
+            return false;
+        }
+        *done += n;
+        if (progress) progress(ctx, *done, total - held, 0);
+    }
+    return !qw4_stopped;
 }
 
 /* Prefill ids[held..total) (the cache already holds ids[0..held)), then generate into ids[total..)
@@ -376,12 +390,12 @@ static size_t generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t
     *stats = (PfReplyStats){0};
     clear_pending(k);
     double t0 = clock_s();
-    if (total > held) {                                 /* the prompt in blocks (prefill) */
-        Progress pr = {progress, ctx};
-        if (ink2_gpu_forward(k->gpu, ids + held, total - held, k->logits, NULL, on_block, &pr)) { stats->length = true; return 0; }
-        if (qw4_stopped) { stats->cancelled = true; return 0; }
-    }
+    size_t done;
+    bool ready = prefill(k, ids, held, total, k->logits, progress, ctx, &done);
     double t1 = clock_s();
+    stats->prefilled = done;
+    stats->prefill_s = t1 - t0;
+    if (!ready) { stats->cancelled = qw4_stopped; stats->length = !qw4_stopped; return 0; }
     Conv c = {k, text, ctx, {0}, {0}, {0}, HEAD, false};
     size_t made = 0;
     while (made < limit) {
@@ -394,9 +408,7 @@ static size_t generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t
         if (id == k->id[S_STOP] || id == ink2_eos_id(k->tok)) break;
     }
     if (c.mode == THINK) emits(&c, "\n</think>\n\n");   /* cut inside the reasoning: close it */
-    stats->prefilled = total - held;
     stats->generated = made;
-    stats->prefill_s = t1 - t0;
     stats->decode_s = clock_s() - t1;
     buf_free(&c.name);
     buf_free(&c.call);
@@ -469,9 +481,10 @@ static void assistant(PfInk *k, Ids *o, const Qwen4Json *m) {
 }
 
 /* messages[from..to) rendered after what o holds; the effort message goes before the first
- * non-system message when `effort` is set. Tool results take the names of the calls before them. */
+ * non-system message when `effort_due`. Tool results take the names of the calls before them
+ * (those of messages[from-1] for the first ones). */
 static void render_list(PfInk *k, Ids *o, const Qwen4Json *msgs, size_t from, size_t to, bool thinking, bool effort_due) {
-    const Qwen4Json *last_calls = NULL;
+    const Qwen4Json *last_calls = from ? pf_json_get(&msgs->as.array.items[from - 1], "tool_calls") : NULL;
     size_t next_call = 0;
     for (size_t i = from; i < to; i++) {
         const Qwen4Json *m = &msgs->as.array.items[i], *role = pf_json_get(m, "role");
@@ -519,41 +532,71 @@ size_t pf_ink_render(PfInk *k, const Qwen4Json *messages, const Qwen4Json *tools
 
 size_t pf_ink_position(const PfInk *k) { return ink2_gpu_position(k->gpu); }
 
+int pf_ink_state_write(PfInk *k, FILE *f) { return ink2_gpu_state_write(k->gpu, f); }
+int pf_ink_state_read(PfInk *k, FILE *f) { return ink2_gpu_state_read(k->gpu, f); }
+const Gguf *pf_ink_gguf(const PfInk *k) { return &k->m.g; }
+
+void pf_ink_sampler(PfInk *k, float temperature, float top_p, int top_k, float min_p) {
+    qw4_sampler_init(&k->sampler, temperature < 0 ? 1.0f : temperature, top_k < 0 ? 0 : (uint32_t)top_k,
+                     top_p < 0 ? 1.0f : top_p, min_p < 0 ? 0.0f : min_p, (uint64_t)time(NULL) ^ arc4random());
+}
+
+/* Where the cache is: behind `held` it catches up from there, past it it starts over. */
+static size_t catch_up(PfInk *k, size_t held) {
+    size_t at = ink2_gpu_position(k->gpu);
+    if (at <= held) return at;
+    pf_ink_reset(k);
+    return 0;
+}
+
+bool pf_ink_prefill(PfInk *k, const int32_t *ids, size_t held, size_t upto, ProgressFn progress, void *ctx, size_t *prefilled) {
+    return prefill(k, ids, catch_up(k, held), upto, NULL, progress, ctx, prefilled);
+}
+
 size_t pf_ink_generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t limit,
                        void (*textfn)(void *, const uint8_t *, size_t), void (*progress)(void *, size_t, size_t, size_t),
                        void *ctx, PfReplyStats *stats) {
-    if (held != ink2_gpu_position(k->gpu)) { pf_ink_reset(k); held = 0; }
     Buf out = {0};
-    size_t made = generate(k, ids, held, total, limit, textfn, progress, ctx, stats, &out);
+    size_t made = generate(k, ids, catch_up(k, held), total, limit, textfn, progress, ctx, stats, &out);
     buf_free(&out);
     return made;
 }
 
-/* The last reply as the client will send it back (the template's rendering of our canonical
- * message) next to the tokens the model actually generated, which the cache holds. */
-void pf_ink_remember(PfInk *k, const Qwen4Json *message, const int32_t *prompt, const int32_t *generated, size_t count, size_t at) {
-    free(k->canon); free(k->actual); free(k->before);
-    k->before = malloc((at ? at : 1) * sizeof *k->before);
-    if (!k->before) die("out of memory");
-    memcpy(k->before, prompt, at * sizeof *prompt);
-    k->canon = malloc((count * 2 + 4096) * sizeof *k->canon);
-    k->actual = malloc((count ? count : 1) * sizeof *k->actual);
-    if (!k->canon || !k->actual) die("out of memory");
-    Ids o = {k->canon, 0, count * 2 + 4096, false};
-    Qwen4Json list = {.kind = QW4_JSON_ARRAY, .as.array = {message, 1}};
-    render_list(k, &o, &list, 0, 1, false, false);
-    k->n_canon = o.full ? 0 : o.n;
-    memcpy(k->actual, generated, count * sizeof *generated);
-    k->n_actual = count;
-    k->remembered_at = at;
+size_t pf_ink_system_end(const PfInk *k, const int32_t *ids, size_t n) {
+    for (size_t i = 0; i < n; i++) if (ids[i] == k->id[S_USER]) return i;
+    return 0;
 }
 
-size_t pf_ink_substitute(PfInk *k, int32_t *ids, size_t n, size_t cap) {
-    size_t at = k->remembered_at, nc = k->n_canon, na = k->n_actual;
-    /* only the same conversation: the whole prompt before the reply must match too */
-    if (!nc || at + nc > n || memcmp(ids, k->before, at * sizeof *ids) || memcmp(ids + at, k->canon, nc * sizeof *ids)) return n;
-    if (n - nc + na > cap) return n;
-    memmove(ids + at + na, ids + at + nc, (n - at - nc) * sizeof *ids);
-    memcpy(ids + at, k->actual, na * sizeof *ids);
-    return n - nc + na;
+const char *pf_ink_token_text(const PfInk *k, int32_t id, size_t *len) {
+    *len = 0;
+    const unsigned char *b = ink2_token_bytes(k->tok, id, len);
+    return b ? (const char *)b : "";
+}
+
+size_t pf_ink_render_reply(PfInk *k, const Qwen4Json *message, int32_t *out, size_t cap) {
+    Ids o = {out, 0, cap, false};
+    assistant(k, &o, message);
+    return o.full ? 0 : o.n;
+}
+
+size_t pf_ink_render_after(PfInk *k, const Qwen4Json *messages, size_t at, int32_t *out, size_t n, size_t cap) {
+    Ids o = {out, n, cap, false};
+    close_reply(k, &o, n ? out[n - 1] : -1);
+    render_list(k, &o, messages, at + 1, messages->as.array.count, false, false);
+    return o.full ? 0 : o.n;
+}
+
+void pf_ink_reply_key(const Qwen4Json *message, Buf *out) {
+    size_t n;
+    const char *c = str(pf_json_get(message, "content"), &n);
+    while (n && strchr(" \t\r\n", *c)) { c++; n--; }
+    while (n && strchr(" \t\r\n", c[n - 1])) n--;
+    json_string(out, (const uint8_t *)c, n);
+    const Qwen4Json *calls = pf_json_get(message, "tool_calls");
+    for (size_t i = 0; calls && calls->kind == QW4_JSON_ARRAY && i < calls->as.array.count; i++) {
+        const Qwen4Json *fn = pf_json_get(&calls->as.array.items[i], "function");
+        const Qwen4Json *name = pf_json_get(fn, "name"), *args = pf_json_get(fn, "arguments");
+        if (name) json_value(out, name, true);
+        if (args) json_value(out, args, true);
+    }
 }

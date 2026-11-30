@@ -3,12 +3,35 @@
  *   ink2_forward MODEL.gguf IDS.txt OUT.bin KEEP [ink2.metallib [block]]
  * block: the whole sequence through ink2_gpu_forward (prefill blocks); only the last position's
  * argmax and logits are written (KEEP 1, the other argmax entries -1).
+ * INK2_RESTART=N (token mode on Metal): after N tokens the state is saved, the engine reopened (with
+ * blocks of INK2_RESTART_CHUNK tokens, so rings of another size), its caches dirtied, and the state
+ * loaded; a truncated file must be refused. The decode then goes on.
  * IDS.txt: whitespace-separated token ids. OUT.bin (float32 / int32, little-endian):
  *   int32 T, V, STEPS, H, KEEP; int32 argmax[T]; float logits[KEEP][V] (last KEEP positions);
  *   float trace[STEPS][H] (hidden after every layer application, last position). */
 #include "ink2_gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
+
+static int restart(Ink2Gpu **gpu, const Ink2Model *m, const char *metallib, uint32_t n_ctx, const int32_t *ids, uint32_t at) {
+    char err[256];
+    FILE *whole = tmpfile(), *cut = tmpfile();
+    if (!whole || !cut || ink2_gpu_state_write(*gpu, whole) || ink2_gpu_state_write(*gpu, cut)) return -1;
+    fflush(cut);
+    if (ftruncate(fileno(cut), ftell(cut) - 4)) return -1;
+    rewind(whole); rewind(cut);
+    ink2_gpu_close(*gpu);
+    *gpu = NULL;
+    const char *chunk = getenv("INK2_RESTART_CHUNK");
+    if (chunk) setenv("PICOFORGE_INK2_CHUNK", chunk, 1);
+    if (ink2_gpu_open(gpu, m, metallib, n_ctx, err, sizeof err)) return -1;
+    for (uint32_t t = at; t-- > 0;) if (ink2_gpu_token(*gpu, ids[t], NULL, NULL)) return -1;   /* other rows everywhere */
+    if (!ink2_gpu_state_read(*gpu, cut) || ink2_gpu_position(*gpu)) return -1;                 /* refused, and empty */
+    if (ink2_gpu_state_read(*gpu, whole) || ink2_gpu_position(*gpu) != at) return -1;
+    fclose(whole); fclose(cut);
+    return 0;
+}
 
 int main(int argc, char **argv) {
     if (argc < 5 || argc > 7) { fprintf(stderr, "usage: %s MODEL.gguf IDS.txt OUT.bin KEEP [ink2.metallib]\n", argv[0]); return 2; }
@@ -39,7 +62,9 @@ int main(int argc, char **argv) {
         argmax[t_count - 1] = (int32_t)best;
         t_count = -t_count;                            /* skip the token loop below */
     }
+    int at = gpu && getenv("INK2_RESTART") ? atoi(getenv("INK2_RESTART")) : -1;
     for (int t = 0; t < t_count; t++) {
+        if (t == at && restart(&gpu, &m, argv[5], (uint32_t)t_count, ids, (uint32_t)at)) { fprintf(stderr, "restart failed\n"); return 1; }
         int slot = t - (t_count - keep);
         float *row = slot >= 0 ? logits + (size_t)slot * V : logits;
         float *tr = t == t_count - 1 ? trace : NULL;

@@ -7,6 +7,7 @@ speak the OpenAI or Anthropic formats (opencode, Claude Code, Pi, scripts) can u
 make pf-server
 ./pf-server -m q2                       # http://127.0.0.1:8080/v1, context 100000 tokens
 ./pf-server -m code5                    # the code-tuned file (README: Code-tuned weights)
+./pf-server -m inkling                  # Inkling 2 Mini (README; experimental)
 ```
 
 The model loads once (a minute or so for Q2); the server prints `serving <id> on ...` when ready.
@@ -73,22 +74,54 @@ tokens takes over a minute on this machine. So the server avoids prefilling what
   reply and new messages, and the client's copy says the same thing as ours, the server keeps the
   exact tokens the model sampled, reasoning included, and renders only the new messages. The last 8
   exchanges are remembered, so a request from another conversation in between does not lose them.
-- **Checkpoints on disk.** The recurrent layers of the model cannot be rewound, so a graph that went
-  past the common prefix would start from zero. The server saves the graph state instead: the live
+- **Checkpoints on disk.** Neither engine can be rewound (recurrent layers in Qwen, sliding windows and
+  convolutions in Inkling), so a graph that went past the common prefix would start from zero. The server saves the graph state instead: the live
   conversation before an unrelated request replaces it (a title generator, a second session), the
   system prompt and tools of a long new prompt (shared by every session of the same agent), the end of
   a prompt that needed a long prefill (a retry is then immediate), and the conversation at shutdown.
   A request starts from the longest saved prefix of its tokens.
 
 Checkpoints live in `~/.picoforge/kv-cache` (`--cache-dir`, or `$PICOFORGE_KV_CACHE`), up to
-16 GiB (`--cache-mb`); the least recently used go first. Prefixes under 4096 tokens are not saved
+16 GiB (`--cache-mb`) and always leaving 8 GiB free on the disk (`--cache-free-mb`): the least
+recently used go first, and if that is not enough nothing is saved (the log says so). Prefixes under 4096 tokens are not saved
 (`--cache-min`): they are faster to prefill than to keep. A checkpoint grows with its conversation,
 not with the context size. Each checkpoint belongs to one model file, recognized by a hash of its
 GGUF header, so several models can share the directory. `--no-cache` turns them off. The files contain prompt text and model state:
 treat the directory as private. It is disposable; stop the server before deleting it.
 
-Every request logs one line: prompt tokens and how many were reused, prefill and decode speed, why
-it stopped.
+## The log
+
+Each request has a number. From a real opencode session (Inkling; the dates and the `pf-server`
+prefix left out):
+
+```
+#6 cache miss: 4963 tokens live, the prompt shares the first 1: another system prompt or other tools
+kv cache: saved 4963 tokens (634 MiB in 0.10 s)
+#6 chat, 3 messages, 0 tools: 600 tokens, 0 reused, 600 to read
+...
+#7 cache miss: 814 tokens live, the prompt shares the first 1: another system prompt or other tools
+kv cache: loaded 4620 tokens in 0.07 s
+#7 chat, 2 messages, 5 tools: 4638 tokens, 4620 from a checkpoint, 18 to read
+#7 first token after 0.4 s
+#7 done in 1.9 s: read 18 tokens at 61.9 t/s, wrote 57 at 37.2 t/s, calls read, tool_calls
+#8 chat, 4 messages, 5 tools: 4805 tokens, 4695 in the live cache (our reply recognized), 110 to read
+```
+
+Here #6 is opencode's title request, and #7 the first request of its new session. A long prompt or
+reply also logs its progress every 5 s. On a terminal the lines are coloured (`NO_COLOR=1`: no).
+
+When a prompt is slow to start, look at its "to read" and at the cache miss above it:
+
+| The log says | Usually |
+|---|---|
+| another system prompt or other tools | a title request or a subagent in between; if it comes at every step, the client's system prompt or tools change (a date or time, a list of files) |
+| another conversation, or an earlier message changed | a second session, or a client that edits or compacts its history |
+| our last reply came back changed | the client edited our reply, and it no longer says the same: please report it if the client did not mean to |
+| a shorter prompt (a retry, or messages taken back) | a retry or an undo |
+
+After a miss the request may still start from a checkpoint ("from a checkpoint").
+`--trace FILE` also writes the tokens around the first one that differs. They are parts of your
+conversations: the file is readable only by you, keep it private.
 
 ## Options
 
@@ -100,12 +133,13 @@ it stopped.
 | `--api-key KEY` | none | require `Authorization: Bearer KEY` or `x-api-key: KEY` |
 | `--alias NAME` | the file name | the model id clients see |
 | `--no-think`, `--effort E` | on, medium | reasoning defaults (`low`, `medium`, `high`) |
-| `--temp`, `--top-p`, `--top-k`, `--min-p` | 0.6, 0.95, 20, 0 | sampling defaults |
+| `--temp`, `--top-p`, `--top-k`, `--min-p` | 0.6, 0.95, 20, 0 | sampling defaults (Inkling: 1, 1, none, 0, unless the request sets them) |
 | `-n N` | 32768 | reply limit when the request sets none |
 | `--no-mtp` | MTP on | |
 | `--power N` | 100 | GPU duty cycle in percent, for a cooler machine; output unchanged |
 | `--cors` | off | browser cross-origin headers (no access control) |
-| `--cache-dir`, `--cache-mb`, `--cache-min`, `--no-cache` | see above | checkpoints |
+| `--cache-dir`, `--cache-mb`, `--cache-free-mb`, `--cache-min`, `--no-cache` | see above | checkpoints |
+| `--trace FILE` | none | the tokens behind each cache miss ([the log](#the-log)) |
 
 Memory: the Q2 model keeps ~42 GiB resident and the graph grows with `-c`. On a 64 GB Mac, close
 other large processes, and run one picoforge (or other GPU-heavy) process at a time.
@@ -228,3 +262,5 @@ print(r.choices[0].message.content)
 `make test-pf-server-model` runs both formats, tool calls, the exact replay and the checkpoints on
 the synthetic checkpoint (under the GPU lock). Canned replies (`--script`) stand in for the model
 where the text matters; real generations check that a restored state decodes the same tokens.
+`make test-ink2` and `make test-ink2-model` do the same for Inkling, on a tiny fixture and on the real
+weights.

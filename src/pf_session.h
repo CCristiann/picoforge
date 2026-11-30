@@ -59,6 +59,7 @@ void pf_session_close(PfSession *);
 void pf_session_set_system(PfSession *, const char *text);
 void pf_session_set_tools(PfSession *, const PfToolSpec *(*spec)(size_t), size_t count);
 void pf_session_reset(PfSession *);       /* a new conversation, empty graph */
+size_t pf_session_position(const PfSession *);   /* the tokens the graph holds */
 /* A new conversation with the system block already in the graph: loaded from
  * its checkpoint when the ids match, else prefilled (stream: progress) and
  * saved. False (and an empty graph) if stopped or impossible. */

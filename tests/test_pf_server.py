@@ -162,7 +162,7 @@ class Server(unittest.TestCase):
         self.assertLessEqual(r2['usage']['completion_tokens'], 4)
         state = self.transcript()
         self.assertEqual(state['kv'], len(state['ids']) - 1)   # the graph holds the transcript, minus the last token
-        self.assertIn('prefill', self.server_log())
+        self.assertIn(f"read {r2['usage']['prompt_tokens']} tokens at", self.server_log())   # all of it: the canned turn left no graph
 
     def test_errors(self):
         self.start([])
@@ -235,6 +235,29 @@ class Server(unittest.TestCase):
         self.assertEqual(len(list(self.cache.glob('*.pfc'))), saved + 1)   # the live conversation, saved at shutdown
         self.proc = None
         self.log.close(); self.tmp.cleanup()
+
+    def test_the_log_says_why_a_prompt_is_read_again(self):
+        self.start([], '--no-cache', '--trace', str(Path(tempfile.gettempdir()) / f'pf-trace-{os.getpid()}'))
+        trace = Path(tempfile.gettempdir()) / f'pf-trace-{os.getpid()}'
+        self.addCleanup(trace.unlink)
+        body = {**self.chat_body(), 'max_tokens': 4, 'temperature': 0}
+        more = {'role': 'user', 'content': 'go on'}
+
+        def miss(request):
+            self.assertEqual(self.post('/v1/chat/completions', request)[0], 200)
+            return [line for line in self.server_log().splitlines() if 'cache miss' in line][-1]
+
+        self.post('/v1/chat/completions', body)
+        self.assertNotIn('cache miss', self.server_log())
+        edited = {**body, 'messages': body['messages'] + [{'role': 'assistant', 'content': 'not your words'}, more]}
+        self.assertIn('our last reply came back changed', miss(edited))
+        self.assertIn('a shorter prompt', miss(edited))
+        self.assertIn('another conversation, or an earlier message changed',
+                      miss({**body, 'messages': [body['messages'][0], {'role': 'user', 'content': 'something else'}]}))
+        self.assertIn('another system prompt or other tools', miss({**body, 'tools': []}))
+        self.assertEqual(trace.read_text().count('cache miss'), 4)
+        self.assertRegex(trace.read_text(), r'!= live \d+ ".*" \| prompt \d+ ".+"')
+        self.assertEqual(trace.stat().st_mode & 0o777, 0o600)
 
     # ------------------------------------------------------------ Anthropic
     def test_a_checkpoint_never_loads_into_another_model(self):
