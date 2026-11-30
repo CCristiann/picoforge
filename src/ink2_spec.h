@@ -24,6 +24,8 @@ typedef int (*Ink2DraftFn)(void *ctx, int32_t anchor, uint32_t count, int32_t *i
  * no such file. depth: -1 = the number of drafts that pays, from the measured times, possibly none;
  * 0 to INK2_SPEC_MAX = always as many. g and m must outlive it. */
 int ink2_spec_open(Ink2Spec **out, const Ink2Model *m, Ink2Gpu *g, const char *model_path, int depth, char *err, size_t errcap);
+/* "auto" (-1) or "0" to INK2_SPEC_MAX; NULL or empty: 0, off. -2: something else. */
+int ink2_spec_depth(const char *value);
 /* The same, with the drafts of `draft` instead of a drafter (tests). */
 int ink2_spec_open_with(Ink2Spec **out, const Ink2Model *m, Ink2Gpu *g, Ink2DraftFn draft, void *ctx, int depth);
 void ink2_spec_close(Ink2Spec *s);

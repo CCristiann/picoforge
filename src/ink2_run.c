@@ -18,6 +18,7 @@
 #include "ink2_run.h"
 #include "chat.h"
 #include "ink2_gpu.h"
+#include "ink2_spec.h"
 #include "ink2_tokenizer.h"
 #include "qwen4_run.h"       /* the reply printer, qw4_stopped, qw4_power_pause */
 #include "qwen4_sample.h"
@@ -36,6 +37,8 @@ typedef struct {
     Ink2Model m;
     Ink2Tokenizer *tok;
     Ink2Gpu *gpu;
+    Ink2Spec *spec;              /* speculative decoding with DSpark; NULL: plain */
+    int draft;                   /* --draft (ink2_spec_depth); 0: off */
     Ink2State cpu;               /* --cpu: the C path instead of Metal */
     int use_cpu;
     const char *metallib, *path, *ids_path;
@@ -55,7 +58,7 @@ typedef struct {
 } Run;
 
 static int step(Run *r, int32_t id) {
-    return r->use_cpu ? ink2_cpu_token(&r->m, &r->cpu, id, r->logits, NULL) : ink2_gpu_token(r->gpu, id, r->logits, NULL);
+    return r->use_cpu ? ink2_cpu_token(&r->m, &r->cpu, id, r->logits, NULL) : ink2_spec_step(r->spec, r->gpu, id, r->logits);
 }
 
 /* New caches for n_ctx tokens, the old ones freed first so the peak memory does not double. */
@@ -63,9 +66,15 @@ static int open_engine(Run *r, uint32_t n_ctx, char *err, size_t cap) {
     r->held = 0;
     r->stale = false;
     if (!r->use_cpu) {
+        ink2_spec_close(r->spec);
+        r->spec = NULL;
         ink2_gpu_close(r->gpu);
         r->gpu = NULL;
-        return ink2_gpu_open(&r->gpu, &r->m, r->metallib, n_ctx, err, cap);
+        if (ink2_gpu_open(&r->gpu, &r->m, r->metallib, n_ctx, err, cap)) return -1;
+        char why[256] = "there is no .dspark file beside the model";
+        if (r->draft && (ink2_spec_open(&r->spec, &r->m, r->gpu, r->path, r->draft, why, sizeof why) || !r->spec))
+            fprintf(stderr, "picoforge: no drafts: %s\n", why);
+        return 0;
     }
     ink2_state_free(&r->cpu, &r->m);
     if (!ink2_state_init(&r->cpu, &r->m, n_ctx)) return 0;
@@ -76,7 +85,10 @@ static int open_engine(Run *r, uint32_t n_ctx, char *err, size_t cap) {
 static void empty_cache(Run *r) {
     char err[256];
     if (r->use_cpu) { if (open_engine(r, r->n_ctx, err, sizeof err)) die("pf: %s", err); }
-    else ink2_gpu_reset(r->gpu);
+    else {
+        ink2_gpu_reset(r->gpu);
+        ink2_spec_reset(r->spec);
+    }
     r->held = 0;
     r->stale = false;
 }
@@ -160,7 +172,8 @@ static bool prefill(Run *r, size_t total) {
         size_t left = total - r->held, n = r->use_cpu ? 1 : left < BLOCK ? left : BLOCK;
         double t0 = qw4_now();
         if (r->use_cpu ? step(r, r->ids[r->held])
-                       : ink2_gpu_forward(r->gpu, r->ids + r->held, n, n == left ? r->logits : NULL, NULL, NULL, NULL))
+                       : ink2_gpu_forward(r->gpu, r->ids + r->held, n, n == left ? r->logits : NULL, NULL,
+                               r->spec ? ink2_spec_progress : NULL, r->spec))
             die("pf: the prefill failed");
         r->held += n;
         if (r->held < total) qw4_power_pause(r->power, &r->power_prefill, qw4_now() - t0);
@@ -209,6 +222,7 @@ static bool turn(Run *r, const char *user, QW4Printer *printer, ChatStats *s) {
     double t1 = qw4_now(), last = t1;
     size_t prefilled = r->held - from;
     Output out = {HEADER, r->show_think, printer};
+    Ink2SpecStats before = ink2_spec_stats(r->spec);
     while (ready && made < limit && !qw4_stopped) {
         int32_t id = qw4_sample(&r->sampler, r->logits, r->m.c.vocab_unpadded);
         r->ids[total + made++] = id;
@@ -220,12 +234,16 @@ static bool turn(Run *r, const char *user, QW4Printer *printer, ChatStats *s) {
         r->held++;
         qw4_power_pause(r->power, &r->power_decode, qw4_now() - last);
     }
+    if (ink2_spec_settle(r->spec)) die("pf: the decode failed");
+    Ink2SpecStats after = ink2_spec_stats(r->spec);
+    size_t verified = after.verified - before.verified;
     close_think(&out);
     /* stopped before the first token: the user's turn goes too, and the cache may be past ids[0..n) */
     if (made) r->n = total + made;
     else r->stale = r->held > r->n;
     *s = (ChatStats){.prefilled = prefilled, .generated = made, .used = r->n, .capacity = r->n_ctx,
-                     .prefill_s = t1 - t0, .decode_s = last - t1, .accepted = -1, .cancelled = qw4_stopped != 0};
+                     .prefill_s = t1 - t0, .decode_s = last - t1, 
+                     .accepted = verified ? (double)(after.accepted - before.accepted) / (double)verified : -1, .cancelled = qw4_stopped != 0};
     dump_ids(r);
     return true;
 }
@@ -368,7 +386,7 @@ static const char *default_metallib(const char *argv0) {
 int ink2_cli(int argc, char **argv) {
     if (argc < 3) die("pf: missing model path");
     Run r = {0};
-    const char *path = argv[2], *prompt = NULL;
+    const char *path = argv[2], *prompt = NULL, *draft = getenv("PICOFORGE_INK2_DRAFT");
     float temp = 1.0f, top_p = 1.0f;          /* Thinking Machines' recommendation: T 1, top-p 1, no top-k */
     uint32_t top_k = QW4_SAMPLE_MAX_K;
     uint64_t seed = (uint64_t)time(NULL);
@@ -395,9 +413,11 @@ int ink2_cli(int argc, char **argv) {
         else if (!strcmp(o, "--think")) r.show_think = 1;
         else if (!strcmp(o, "--no-think")) r.show_think = 0;
         else if (!strcmp(o, "--cpu")) r.use_cpu = 1;
+        else if (!strcmp(o, "--draft")) draft = VALUE();
         else if (!strcmp(o, "-h") || !strcmp(o, "--help")) {
             puts("Inkling 2 (inkling2_loop) options: -p TEXT  -c CTX  -n N  --effort 0..0.99  --temp T  --top-p P\n"
                  "  --top-k K  --seed S  --think / --no-think (show or hide the reasoning)  --power 1..100  --cpu\n"
+                 "  --draft auto|0..7 (speculative decoding with MODEL.dspark: the same text; default off)\n"
                  "  --metallib FILE  --token-ids FILE\n"
                  "Without -p, the chat (/help inside).");
             return 0;
@@ -407,6 +427,7 @@ int ink2_cli(int argc, char **argv) {
     if (!(r.effort >= 0 && r.effort <= 0.99f)) die("pf: --effort must be in 0..0.99");
     if (r.power < 1 || r.power > 100) die("pf: --power must be in 1..100");
     if (r.n_ctx < 64) die("pf: context too small");
+    if ((r.draft = ink2_spec_depth(draft)) < -1) die("pf: --draft must be auto or 0..%d", INK2_SPEC_MAX);
     r.on_effort = r.effort > 0 ? r.effort : 0.9f;
     if (prompt && !r.max_new) r.max_new = 8192;             /* the chat: until it stops or the context is full */
     if (!prompt && isatty(STDIN_FILENO) && isatty(STDERR_FILENO)) fprintf(stderr, "loading %s ...\n", path);
@@ -445,6 +466,7 @@ int ink2_cli(int argc, char **argv) {
             .resize = chat_resize, .power_changed = chat_power_changed, .command = chat_command,
             .help = "  /effort [E]    Reasoning effort 0..0.99, or none to xhigh (the next reply rereads the chat)."});
     }
+    ink2_spec_close(r.spec);
     ink2_gpu_close(r.gpu);
     ink2_state_free(&r.cpu, &r.m);
     ink2_tokenizer_free(r.tok);

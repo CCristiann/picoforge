@@ -66,7 +66,7 @@ static void terminal_stats(FILE *f, const ChatStats *s) {
     fprintf(f, LABEL " · decode" VALUE " %.1f t/s " LABEL "(%s tok, %.1f s)",
             s->decode_s > 0 && s->generated > 1 ? (double)(s->generated - 1) / s->decode_s : 0.0, g,
             s->decode_s > 0 ? s->decode_s : 0.0);
-    if (s->accepted >= 0) fprintf(f, " · MTP" VALUE " %.0f%%" LABEL " of drafts accepted", 100.0 * s->accepted);
+    if (s->accepted >= 0) fprintf(f, " · drafts" VALUE " %.0f%%" LABEL " accepted", 100.0 * s->accepted);
     if (s->cancelled) fputs(" · \x1b[38;5;214minterrupted" LABEL, f);
     fputs("  ", f);
     bar(f, s->used, s->capacity);

@@ -60,6 +60,24 @@ class TinyChatTests(unittest.TestCase):
         self.assertEqual(sum(ids[i:i + 2] == [USER, TEXT] for i in range(len(ids))), 3)
         self.assert_greedy(ids, 6)
 
+    @unittest.skipUnless(TINY.with_suffix(".dspark").exists(), "tiny drafter missing")
+    def test_drafts_change_nothing(self):
+        """Three turns, greedy and sampled: the same conversation and cache with drafts and without."""
+        ENV["PICOFORGE_INK2_TIMING"] = "1"                          # the engine prints the size of every pass
+        self.addCleanup(ENV.pop, "PICOFORGE_INK2_TIMING")
+        for flags in ((), ("--temp", "1.3", "--seed", "5")):
+            want = None
+            for draft in ("0", "1", "3", "7", "auto"):
+                done, state = self.chat(["first message", "second", "third"], *flags, "--draft", draft, new=40, context=900)
+                want = want or state
+                self.assertEqual(state, want, f"{flags}, --draft {draft}")
+                self.assertNotIn(b"no drafts", done.stderr)
+                if draft in ("0", "3"):                             # groups of a token and 3 drafts, or none
+                    self.assertEqual(b"timing: T 4," in done.stderr, draft == "3", draft)
+        bad = subprocess.run(Chat(self.tmp.name, TINY, "--draft", "9").cmd, cwd=ROOT, env=ENV, input=b"", capture_output=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn(b"--draft must be", bad.stderr)
+
     def test_effort_keeps_the_conversation(self):
         _, plain = self.chat(["first", "/effort 0.9"])             # no change: nothing to prefill again
         self.assertEqual(plain["replays"], 0)

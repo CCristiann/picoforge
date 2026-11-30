@@ -82,8 +82,10 @@ test-ink2: build/ink2/tiny.gguf build/ink2/tiny.dspark build/test_ink2_dspark_op
 	@$(PYTHON) -I tests/test_ink2_forward.py
 	@$(QW4_LOCK) build/test_ink2_gpu_ops build/ink2/tiny.gguf build/ink2/ink2.metallib > /dev/null
 	@$(QW4_LOCK) build/test_ink2_spec build/ink2/tiny.gguf build/ink2/ink2.metallib > /dev/null
-	@$(QW4_LOCK) $(PYTHON) -I tests/test_ink2_chat.py
-	@$(QW4_LOCK) $(PYTHON) -I tests/test_ink2_server.py
+	@for d in 0 3 auto; do \
+		$(QW4_LOCK) env PICOFORGE_INK2_DRAFT=$$d $(PYTHON) -I tests/test_ink2_chat.py && \
+		$(QW4_LOCK) env PICOFORGE_INK2_DRAFT=$$d $(PYTHON) -I tests/test_ink2_server.py || exit 1; \
+	done
 
 test-ink2-model: build/ink2_forward build/ink2/ink2.metallib build/test_ink2_gpu_ops build/ink2_forward_asan pf pf-server
 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_forward.py RealG3Tests -v
