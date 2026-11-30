@@ -56,6 +56,23 @@ fixture's 16-wide heads) and a threadgroup buffer sized by the output tile only 
 saw logits 39 off, and the 'speedup' it gave was garbage computed fast). 64-row expert tiles measured
 slower than 32 and stay opt-in.
 
+L5 decode (2026-11-29/30): 17 -> 34.8 tok/s at a short context, 10.5 -> 32.2 after 3668 tokens
+(`bench/ink2/l5_decode_20261130`; 20 runs each, the earlier figures are from the first Metal
+versions). The big steps were split-key attention, wider matvec loads, a parallel router (one thread
+was choosing the experts: 13 ms of a 45 ms token) and finer lane work in the experts. Then hashed
+weight lookups, gate and up in one pass, 512-thread norms, the next token's commands encoded while
+the GPU runs this one (+3.2%, same logits), depth states scored in parallel (+2.5%) and the k experts
+of a down row spread over the lanes (+2%). Slower or useless, with their numbers: a fused norm, a
+4-row matvec, E2M1 codes without the table, scales from exponent bits.
+
+An instructive one: the parallel depth kernel passed G3 in the prefill blocks too, 8.7e-4 against
+1e-3. That test reads only the last position; at three others it reached 1.2-1.6e-3. Ten prompt
+prefixes looked like ten samples, but they share 1085 tokens, so the router logits of every token
+were compared with the FP64 reference. The kernel is as accurate as the old one on average, but
+flips a near tie in the router's top-8 (FP64 margin 9.4e-5), and a different expert is a jump in the
+logits. It runs only in decode, where none of the 52800 expert choices differs from FP64. The blocks
+keep the old kernel, and the prefill gate now checks four positions.
+
 **Next:** decode speed (10.5 tok/s after a 3.7K prompt, 17 on a short one), then the comparison with
 Qwen3.8-Flash-Next.
 
