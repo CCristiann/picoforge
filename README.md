@@ -118,8 +118,9 @@ On the same Mac, on AC power:
 
 | | | how it was measured |
 |---|---:|---|
-| Prefill, 3668 tokens | 509 tok/s | 6 alternating pairs, was 365 ([`prefill_20261130`](bench/ink2/prefill_20261130/README.md)) |
-| Decode, after 3668 tokens | 38.0 tok/s | the same pairs |
+| Prefill, 3668 tokens | 553 tok/s | 6 alternating pairs ([`long_context_20261130`](bench/ink2/long_context_20261130/README.md)); 365 before [`prefill_20261130`](bench/ink2/prefill_20261130/README.md) |
+| Prefill, 24576 tokens | 487 tok/s | GPU time, 3 alternating pairs, was 408 (the same evidence) |
+| Decode, after 3668 tokens | 38.3 tok/s | the same 6 pairs |
 | Decode, short prompt | 42.2 tok/s | 6 alternating pairs; 20-run bench not done yet ([`l6_stages_20261130`](bench/ink2/l6_stages_20261130/README.md)) |
 | Prefill of a 14-token message, 3 s after the last | 171 ms | 5 alternating pairs ([`prefill_20261130`](bench/ink2/prefill_20261130/README.md)); it was 499 ms before [`l6_prefill_20261130`](bench/ink2/l6_prefill_20261130/README.md) |
 

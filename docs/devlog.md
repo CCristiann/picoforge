@@ -2,6 +2,23 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: attention in long contexts, half the time with the same bits (2026-11-30)
+
+At 24K tokens the prefill attention was 45% of a block. The first guess, memory bandwidth, came from
+counting the keys and values each tile reads. It was wrong, or at least not enough: 64-token tiles,
+which read about half as much per token, were no faster. A benchmark of the kernel alone, on random
+data, showed where the time went instead: the copy of each chunk of values into threadgroup memory,
+with its barriers. Reading values in place took 23K keys from 70.0 to 42.6 ms, and a staging buffer
+half the size to 41.8. The scores kept between the two passes also stopped at ~9K keys, where they
+no longer fit. Now batches go down to 128 tokens (64 are too few threadgroups), and past the keys
+that fit only the other scores are formed twice, unless under 40% would be kept (past ~46K keys).
+On the real weights the last 24K block's attention went from 2705 to 1387 ms. Alternating runs: 24K
+tokens 408 -> 487 tok/s, 10K 495 -> 554, 3.7K 519 -> 553; decode unchanged. Same bits for every
+prompt compared with main, up to 24576 tokens (`bench/ink2/long_context_20261130`).
+
+**Next:** attention is still 30% of the last 24K block and grows with the context. Nothing over 24K
+tokens was run through the whole engine. Outside attention, a block takes ~3.2 s at any length.
+
 ## Inkling: new prompts prefill 1.4x faster, with the same bits (2026-11-30)
 
 The wait left in opencode is a new prompt's first read. `PICOFORGE_INK2_PROFILE=1` now gives the GPU

@@ -1,0 +1,12 @@
+block  0 (T 2048): 3469.8 ms, attention 252.3 ms
+block  1 (T 2048): 3607.1 ms, attention 401.3 ms
+block  2 (T 2048): 3693.9 ms, attention 488.1 ms
+block  3 (T 2048): 3796.5 ms, attention 589.8 ms
+block  4 (T 2048): 3909.5 ms, attention 704.1 ms
+block  5 (T 2048): 4005.0 ms, attention 798.9 ms
+block  6 (T 2048): 4138.1 ms, attention 931.3 ms
+block  7 (T 2048): 4147.4 ms, attention 939.5 ms
+block  8 (T 2048): 4223.9 ms, attention 1017.4 ms
+block  9 (T 2048): 4347.5 ms, attention 1141.1 ms
+block 10 (T 2048): 4474.8 ms, attention 1266.4 ms
+block 11 (T 2048): 4597.4 ms, attention 1387.2 ms
