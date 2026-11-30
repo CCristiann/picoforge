@@ -271,8 +271,9 @@ def layer(w, cfg, i, h, blocks, pos, messages=None):
     return residual + short_conv(m, w.get(b + "ffn_post_conv.weight"), cfg.taps)
 
 
-def forward(w: Weights, ids, trace=None) -> torch.Tensor:
-    """Logits [T, unpadded vocab] for every position of the token sequence `ids`."""
+def forward(w: Weights, ids, trace=None, final=None) -> torch.Tensor:
+    """Logits [T, unpadded vocab] for every position of the token sequence `ids`. Lists, when given:
+    trace gets (layer, pass, output) of every application, final the state that is unembedded."""
     cfg = Config(w.meta)
     pos = torch.arange(len(ids))
     h = rms_w(w.rows("token_embd.weight", ids), w.get("token_embd_norm.weight"), cfg.eps)
@@ -298,6 +299,8 @@ def forward(w: Weights, ids, trace=None) -> torch.Tensor:
             trace.append((step.layer, step.pass_, h.clone()))
     h = depth_attention(w.get("output_res_query.weight").view(1, -1), torch.cat([blocks, h[:, None]], 1))[:, 0]
     h = rms_w(h, w.get("output_norm.weight"), cfg.eps)
+    if final is not None:
+        final.append(h)
     return softcap(h @ w.get("output.weight").T, cfg.logit_softcap)
 
 
