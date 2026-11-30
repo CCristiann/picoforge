@@ -449,10 +449,14 @@ kernel void ink2_group(device const int *ids [[buffer(0)]], device uint *group [
                        constant GroupArgs &a [[buffer(4)]], uint e [[thread_position_in_threadgroup]],
                        uint nt [[threads_per_threadgroup]]) {
     threadgroup uint count[512];
+    device const packed_int4 *ids4 = (device const packed_int4 *)ids;      /* 4 pairs at a time, then the last ones */
+    uint fours = a.pairs / 4;
     for (uint x = e; x < a.experts; x += nt) {
+        uint4 n4 = 0;
         uint n = 0;
-        for (uint p = 0; p < a.pairs; p++) n += ids[p] == int(x);
-        count[x] = n;
+        for (uint p = 0; p < fours; p++) n4 += uint4(int4(ids4[p]) == int(x));
+        for (uint p = 4 * fours; p < a.pairs; p++) n += ids[p] == int(x);
+        count[x] = n + n4.x + n4.y + n4.z + n4.w;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (e == 0) {
@@ -467,7 +471,12 @@ kernel void ink2_group(device const int *ids [[buffer(0)]], device uint *group [
     threadgroup_barrier(mem_flags::mem_device);
     for (uint x = e; x < a.experts; x += nt) {
         uint row = group[x];
-        for (uint p = 0; p < a.pairs; p++)
+        for (uint q = 0; q < fours; q++) {
+            bool4 mine = int4(ids4[q]) == int(x);
+            if (!any(mine)) continue;
+            for (uint j = 0; j < 4; j++) if (mine[j]) { order[row] = 4 * q + j; where_[4 * q + j] = row; row++; }
+        }
+        for (uint p = 4 * fours; p < a.pairs; p++)
             if (ids[p] == int(x)) { order[row] = p; where_[p] = row; row++; }
     }
 }
@@ -666,21 +675,25 @@ kernel void ink2_depth1(device const float *queries [[buffer(0)]], device const 
     }
 }
 
-/* Short convolutions over T tokens, one thread per channel walking the tokens in order with its
- * history (the previous taps-1 inputs; at most 8 taps). Static (w BF16 [C, taps], last tap = current
+/* Short convolutions over T tokens, one thread per channel and CONV_T tokens, walked in order with the
+ * previous taps-1 inputs (at most 8 taps): rows of x, or the history before the block. Only the
+ * first tokens' threads touch the history: they read it, then write the block's last inputs. Static (w BF16 [C, taps], last tap = current
  * token) or dynamic (stat BF16 [taps, C], tap 0 = current, plus dyn [T, kv_heads, taps]). The
  * output row of token t is out + t * out_stride, or the cache ring row (pos0 + t) % cap. add: plus
  * the row of `base` (strided as out), the residual sum that follows the post convs. */
+#define CONV_T 64u
 struct ConvTArgs { uint C, taps, head_dim, t, x_stride, out_stride, ring, pos0, cap, dynamic, dyn_stride, add; };
 kernel void ink2_conv_t(device const ushort *w [[buffer(0)]], device const float *dyn [[buffer(1)]],
                         device float *hist [[buffer(2)]], device const float *x [[buffer(3)]],
                         device float *out [[buffer(4)]], device const float *base [[buffer(5)]],
-                        constant ConvTArgs &a [[buffer(6)]], uint ch [[thread_position_in_grid]]) {
+                        constant ConvTArgs &a [[buffer(6)]], uint2 g [[thread_position_in_grid]]) {
+    uint ch = g.x, t0 = g.y * CONV_T;
     if (ch >= a.C) return;
-    float past[8];                                   /* past[j]: input j+1 tokens back */
-    for (uint j = 0; j + 1 < a.taps; j++) past[j] = hist[ulong(a.taps - 2 - j) * a.C + ch];
+    float past[8], before[8];                        /* past[j]: input j+1 tokens back */
+    for (uint j = 0; j + 1 < a.taps; j++)
+        past[j] = before[j] = t0 ? x[ulong(t0 - 1 - j) * a.x_stride + ch] : hist[ulong(a.taps - 2 - j) * a.C + ch];
     float sc = a.dynamic ? 1.0f / sqrt(float(2 * a.taps + 1)) : 1.0f / sqrt(float(a.taps + 1));
-    for (uint t = 0; t < a.t; t++) {
+    for (uint t = t0; t < min(t0 + CONV_T, a.t); t++) {
         float xv = x[ulong(t) * a.x_stride + ch], acc;
         if (a.dynamic) {
             device const float *d = dyn + ulong(t) * a.dyn_stride + ulong(ch / a.head_dim) * a.taps;
@@ -696,7 +709,9 @@ kernel void ink2_conv_t(device const ushort *w [[buffer(0)]], device const float
         for (uint j = a.taps - 2; j > 0; j--) past[j] = past[j - 1];
         past[0] = xv;
     }
-    for (uint j = 0; j + 1 < a.taps; j++) hist[ulong(a.taps - 2 - j) * a.C + ch] = past[j];
+    if (!t0)
+        for (uint j = 0; j + 1 < a.taps; j++)
+            hist[ulong(a.taps - 2 - j) * a.C + ch] = j < a.t ? x[ulong(a.t - 1 - j) * a.x_stride + ch] : before[j - a.t];
 }
 
 /* Blocked attention: one threadgroup per (head, token), head_dim threads. Keys lo..pos of the token

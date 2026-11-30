@@ -325,7 +325,7 @@ static void conv(Enc *e, Buf w, Buf dyn, Buf hist, Buf x, Buf out, Buf base, uin
     struct { uint32_t C, taps, head_dim, t, x_stride, out_stride, ring, pos0, cap, dynamic, dyn_stride, add; } a = {
         C, c->conv_taps, head_dim ? head_dim : 1, e->t, x_stride, C, (uint32_t)ring, e->g->pos, cap ? cap : 1, (uint32_t)dynamic,
         max_u(c->kv_heads, c->kv_heads_swa) * c->conv_taps, base.b != nil};
-    go(e, "ink2_conv_t", MTLSizeMake((C + 255) / 256, 1, 1), 256, 6,
+    go(e, "ink2_conv_t", MTLSizeMake((C + 255) / 256, (e->t + 63) / 64, 1), 256, 6,
        (Buf[]){w, dynamic ? dyn : w, hist, x, out, base.b ? base : x}, &a, sizeof a);
 }
 
