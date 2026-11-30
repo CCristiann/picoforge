@@ -454,7 +454,16 @@ static id<MTLCommandBuffer> encode_block(Ink2Gpu *g, uint32_t T, bool trace, boo
         layer(&e, step->layer, step->slot, nb, step->pass > 0);
         if (step->layer % c->block == 0) nb++;      /* layer() saved its input there */
         if (trace) copy(&e, Aplus(g, r->h, last), Aplus(g, r->trace, k * H), H);
+        for (uint32_t j = 0; g->visits && j < INK2_GPU_VISITS; j++)
+            if (g->visit[j] == k + 1 && k + 1 < m->n_steps) copy(&e, A(g, r->h), (Buf){g->visits, j * TH(g) * sizeof(float)}, n);
     }
+    for (uint32_t j = 0; g->visits && j < INK2_GPU_VISITS; j++)      /* the final state of every token */
+        if (g->visit[j] == m->n_steps) {
+            Buf out = {g->visits, j * TH(g) * sizeof(float)};
+            uint32_t all = states(g, r->blocks, nb, 1, (size_t[]){r->h}, st);
+            depth(&e, W(g, "output_res_query.weight"), 1, st, all, A(g, r->tmp), T);
+            rms(&e, A(g, r->tmp), W(g, "output_norm.weight"), out, T, H, H, H, c->eps);
+        }
     /* the output head, for the block's last token (exact: for every token) */
     uint32_t out = exact ? T : 1, ns = states(g, r->blocks, nb, 1, (size_t[]){r->h}, st);
     for (uint32_t s = 0; s < ns; s++) st[s] += (size_t)(T - out) * H;
@@ -489,6 +498,7 @@ static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *l
         const Ink2Config *c = &g->m->c;
         CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
         atomic_store(&g->last_use, uptime_ns());
+        g->visit_rows = 0;
         g->rows_count = 0;                          /* this block's state replaces the one rows could take back */
         id<MTLCommandBuffer> cb = g->next;
         bool reused = cb && T == 1 && !trace && !exact && g->next_pos == g->pos;     /* exact: it also logs the convs */
@@ -517,6 +527,7 @@ static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *l
             return -1;
         }
         const float *base = g->act.contents;
+        g->visit_rows = T;
         if (logits) memcpy(logits, base + g->r.logits, (size_t)(exact ? T : 1) * c->vocab_unpadded * sizeof(float));
         if (trace) memcpy(trace, base + g->r.trace, g->m->n_steps * c->hidden * sizeof(float));
     }
@@ -565,7 +576,27 @@ int ink2_gpu_keep(Ink2Gpu *g, uint32_t keep) {
         }
     }
     g->pos = g->rows_from + keep;
+    g->visit_rows = g->visits ? keep : 0;
     g->rows_count = 0;
+    return 0;
+}
+
+int ink2_gpu_keep_visits(Ink2Gpu *g, const uint32_t visits[INK2_GPU_VISITS]) {
+    for (int j = 0; j < INK2_GPU_VISITS; j++) if (!visits[j] || visits[j] > g->m->n_steps) return -1;
+    if (!g->visits) g->visits = [g->dev newBufferWithLength:INK2_GPU_VISITS * TH(g) * sizeof(float) options:MTLResourceStorageModeShared];
+    if (!g->visits) return -1;
+    memcpy(g->visit, visits, sizeof g->visit);
+    g->visit_rows = 0;
+    g->next = nil;                                  /* encoded without the copies */
+    return 0;
+}
+
+int ink2_gpu_visits(const Ink2Gpu *g, uint32_t count, float *out) {
+    size_t H = g->m->c.hidden;
+    if (!g->visits || !count || count > g->visit_rows) return -1;
+    const float *all = g->visits.contents;
+    for (size_t t = 0; t < count; t++)
+        for (size_t j = 0; j < INK2_GPU_VISITS; j++) memcpy(out + (t * INK2_GPU_VISITS + j) * H, all + j * TH(g) + t * H, H * sizeof *out);
     return 0;
 }
 
@@ -732,6 +763,7 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
 
 void ink2_gpu_reset(Ink2Gpu *g) {
     g->pos = 0;
+    g->visit_rows = 0;
     g->rows_count = 0;
     g->next = nil;
     memset(g->conv.contents, 0, g->conv.length);
@@ -816,7 +848,7 @@ void ink2_gpu_close(Ink2Gpu *g) {
     free(g->pack); free(g->pack_at);
     free(g->k_off); free(g->v_off);
     for (int j = 0; j < 4; j++) free(g->conv_off[j]);
-    g->act = nil; g->kv = nil; g->conv = nil; g->log = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
+    g->act = nil; g->kv = nil; g->conv = nil; g->log = nil; g->visits = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
     g->packed = nil;
     g->stages = nil; g->pipes = nil; g->queue = nil; g->dev = nil; g->next = nil;
     free(g);

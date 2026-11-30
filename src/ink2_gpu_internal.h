@@ -34,6 +34,9 @@ struct Ink2Gpu {
     size_t *k_off, *v_off, *conv_off[4];         /* per slot, in floats */
     uint32_t n_ctx, pos, t_max, max_blocks;
     uint32_t rows_from, rows_count;              /* the last ink2_gpu_rows, for ink2_gpu_keep (count 0: none) */
+    /* for the drafter (nil: off): of every token of the last block, the states at `visit`, [4][T_max, H] */
+    id<MTLBuffer> visits;
+    uint32_t visit[INK2_GPU_VISITS], visit_rows;     /* visit_rows: the last block's tokens */
     /* the next decode token's command buffer, encoded on the CPU while the GPU runs the current
      * one (it reads its token id from `tokens` when it runs); valid only at position next_pos */
     id<MTLCommandBuffer> next;

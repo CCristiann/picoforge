@@ -13,7 +13,10 @@
  * is a plain one, so its trace is that of a whole decode.
  * IDS.txt: whitespace-separated token ids. OUT.bin (float32 / int32, little-endian):
  *   int32 T, V, STEPS, H, KEEP; int32 argmax[T]; float logits[KEEP][V] (last KEEP positions);
- *   float trace[STEPS][H] (hidden after every layer application, last position). */
+ *   float trace[STEPS][H] (hidden after every layer application, last position).
+ * INK2_VISITS=a,b,c,d (Metal): the engine keeps these states (ink2_gpu_keep_visits), and those of
+ * every token of the sequence are written to OUT.bin.visits, float32 [T][4][H].
+ */
 #include "ink2_gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +42,27 @@ static int restart(Ink2Gpu **gpu, const Ink2Model *m, const char *metallib, uint
     return 0;
 }
 
+static float *seen;                                /* INK2_VISITS: [T][4][H] */
+static size_t seen_row;
+
+/* the states of the last block's first `count` tokens, which start at position `from` */
+static int see(const Ink2Gpu *gpu, int from, int count) {
+    return !seen || !count ? 0 : ink2_gpu_visits(gpu, (uint32_t)count, seen + (size_t)from * seen_row);
+}
+
+typedef struct { Ink2Gpu *gpu; int from, done, failed; } Blocks;
+static void see_block(void *ctx, size_t done, size_t total) {
+    Blocks *b = ctx;
+    (void)total;
+    b->failed |= see(b->gpu, b->from + b->done, (int)done - b->done);
+    b->done = (int)done;
+}
+/* ink2_gpu_forward, with the states of each of its blocks */
+static int forward(Ink2Gpu *gpu, const int32_t *ids, int from, int count, float *logits, float *trace) {
+    Blocks b = {gpu, from, 0, 0};
+    return ink2_gpu_forward(gpu, ids, (size_t)count, logits, trace, see_block, &b) || b.failed ? -1 : 0;
+}
+
 static int32_t argmax_of(const float *row, uint32_t V) {
     uint32_t best = 0;
     for (uint32_t v = 1; v < V; v++) if (row[v] > row[best]) best = v;
@@ -61,7 +85,8 @@ static int rows_mode(Ink2Gpu *gpu, const char *list, const int32_t *ids, int cou
         if (size > count - t) size = count - t;
         float *tr = t + size == count ? trace : NULL;
         if (want ? ink2_gpu_rows(gpu, ids + t, (uint32_t)size, rows, tr)
-                 : ink2_gpu_forward(gpu, ids + t, (size_t)size, rows, tr, NULL, NULL)) { free(rows); return -1; }
+                 : forward(gpu, ids + t, t, size, rows, tr)) { free(rows); return -1; }
+        if (want && see(gpu, t, size)) { free(rows); return -1; }
         for (int i = 0; i < size; i++) {
             int pos = t + i, slot = pos - (count - keep);
             const float *row = rows + (size_t)(want ? i : 0) * V;
@@ -95,6 +120,8 @@ static int draft_mode(Ink2Gpu *gpu, const char *list, const int32_t *ids, int co
         for (int i = 0; i < N; i++) group[i] = i < K ? ids[t + i] : (ids[t + i] + 1 + i) % 250;   /* never the right one */
         rc = plain ? ink2_gpu_token(gpu, group[0], rows, last ? trace : NULL) : ink2_gpu_rows(gpu, group, (uint32_t)N, rows, NULL);
         if (!rc && !plain) rc = ink2_gpu_keep(gpu, (uint32_t)K);
+        if (!rc && seen && N > K && !plain && !ink2_gpu_visits(gpu, (uint32_t)K + 1, seen)) rc = -1;   /* gone with its token */
+        if (!rc) rc = see(gpu, t, K);
         if (!rc && !plain && ink2_gpu_keep(gpu, 0) != -1) rc = -1;       /* only once */
         if (!rc && ink2_gpu_position(gpu) != (uint32_t)(t + K)) rc = -1;
         for (int i = 0; !rc && i < K; i++) {
@@ -128,6 +155,17 @@ int main(int argc, char **argv) {
     uint32_t V = m.c.vocab_unpadded, H = m.c.hidden, steps = (uint32_t)m.n_steps;
     float *logits = malloc((size_t)keep * V * sizeof *logits), *trace = malloc((size_t)steps * H * sizeof *trace);
     int32_t *argmax = malloc((size_t)t_count * sizeof *argmax);
+    const char *want = getenv("INK2_VISITS");
+    uint32_t v[INK2_GPU_VISITS];
+    int total = t_count;
+    if (gpu && want) {
+        seen_row = (size_t)INK2_GPU_VISITS * H;
+        seen = malloc((size_t)t_count * seen_row * sizeof *seen);
+        if (!seen || sscanf(want, "%u,%u,%u,%u", &v[0], &v[1], &v[2], &v[3]) != 4 || ink2_gpu_keep_visits(gpu, v)) {
+            fprintf(stderr, "visits failed\n");
+            return 1;
+        }
+    }
     if (argc == 7 && !strncmp(argv[6], "rows:", 5)) {
         if (rows_mode(gpu, argv[6] + 5, ids, t_count, keep, V, argmax, logits, trace)) { fprintf(stderr, "rows failed\n"); return 1; }
         t_count = -t_count;                            /* skip the token loop below */
@@ -137,7 +175,7 @@ int main(int argc, char **argv) {
     } else if (argc == 7) {                            /* block mode */
         keep = 1;
         for (int t = 0; t < t_count; t++) argmax[t] = -1;
-        if (ink2_gpu_forward(gpu, ids, (size_t)t_count, logits, trace, NULL, NULL)) { fprintf(stderr, "forward failed\n"); return 1; }
+        if (forward(gpu, ids, 0, t_count, logits, trace)) { fprintf(stderr, "forward failed\n"); return 1; }
         argmax[t_count - 1] = argmax_of(logits, V);
         t_count = -t_count;                            /* skip the token loop below */
     }
@@ -148,6 +186,7 @@ int main(int argc, char **argv) {
         float *row = slot >= 0 ? logits + (size_t)slot * V : logits;
         float *tr = t == t_count - 1 ? trace : NULL;
         int rc = gpu ? ink2_gpu_token(gpu, ids[t], row, tr) : ink2_cpu_token(&m, &s, ids[t], row, tr);
+        if (gpu && !rc) rc = see(gpu, t, 1);
         if (rc) { fprintf(stderr, "token %d failed\n", t); return 1; }
         argmax[t] = argmax_of(row, V);
     }
@@ -159,6 +198,13 @@ int main(int argc, char **argv) {
     fwrite(logits, sizeof *logits, (size_t)keep * V, o);
     fwrite(trace, sizeof *trace, (size_t)steps * H, o);
     fclose(o);
+    if (seen) {
+        char name[4096];
+        snprintf(name, sizeof name, "%s.visits", argv[3]);
+        FILE *f2 = fopen(name, "wb");
+        if (!f2 || fwrite(seen, seen_row * sizeof *seen, (size_t)total, f2) != (size_t)total || fclose(f2)) return 1;
+        free(seen);
+    }
     ink2_gpu_close(gpu);
     ink2_state_free(&s, &m);
     ink2_model_close(&m);

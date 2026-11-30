@@ -24,12 +24,13 @@ ORACLE = ROOT / "build/ink2/oracle"
 METALLIB = ROOT / "build/ink2/ink2.metallib"
 
 
-def run_driver(binary, gguf, ids, keep, gpu=False, block=0, rows=None, draft=None, chunk=0):
+def run_driver(binary, gguf, ids, keep, gpu=False, block=0, rows=None, draft=None, chunk=0, visits=None):
     """block > 0: the whole sequence through the prefill path in blocks of `block` tokens. rows: sizes
     of the groups decoded by ink2_gpu_rows, repeated (0: a prefill block of 32 tokens). draft: pairs
     (group size, tokens kept), the others of each group being wrong and taken back; (0, 1) is one
     plain token. chunk: the largest block. A sliding layer's cache holds window + chunk positions, or
-    the whole sequence if that is shorter, so only a small chunk makes a short test wrap its ring."""
+    the whole sequence if that is shorter, so only a small chunk makes a short test wrap its ring. visits: also return
+    the states [T, 4, H] that the engine keeps for the drafter."""
     with tempfile.TemporaryDirectory() as d:
         ids_path, out = Path(d) / "ids.txt", Path(d) / "out.bin"
         ids_path.write_text(" ".join(map(str, ids)))
@@ -44,16 +45,19 @@ def run_driver(binary, gguf, ids, keep, gpu=False, block=0, rows=None, draft=Non
             args.append("rows:" + ",".join(map(str, rows)))
         if draft:
             args.append("draft:" + ",".join(f"{n}:{k}" for n, k in draft))
+        if visits:
+            env["INK2_VISITS"] = ",".join(map(str, visits))
         r = subprocess.run(args, capture_output=True, text=True, env=env)
         if r.returncode:
             raise AssertionError(r.stderr[-2000:])
         b = out.read_bytes()
+        states = np.fromfile(f"{out}.visits", np.float32) if visits else None
     t, v, steps, h, k = np.frombuffer(b[:20], np.int32)
     at = 20
     argmax = np.frombuffer(b[at:at + 4 * t], np.int32); at += 4 * t
     logits = np.frombuffer(b[at:at + 4 * k * v], np.float32).reshape(k, v); at += 4 * k * v
     trace = np.frombuffer(b[at:at + 4 * steps * h], np.float32).reshape(steps, h)
-    return argmax, logits, trace
+    return (argmax, logits, trace, states.reshape(t, len(visits), h)) if visits else (argmax, logits, trace)
 
 
 @unittest.skipUnless(TINY.exists() and (ROOT / "build/ink2_forward_asan").exists(), "tiny fixture or driver missing")
@@ -132,6 +136,32 @@ class TinyForwardTests(unittest.TestCase):
     def same(self, got, want, label):
         for what, a, b in zip(("argmax", "logits", "hidden states"), got, want):
             np.testing.assert_array_equal(a, b, err_msg=f"{label}: {what}")
+
+    @unittest.skipUnless(METALLIB.exists(), "ink2.metallib missing")
+    def test_visits(self):
+        """The states kept for the drafter, of every token, against the FP32 reference: one token at a
+        time, prefill blocks, groups, and groups whose last tokens are taken back (their states go
+        too). Keeping them does not change a bit of the logits or of the trace."""
+        import torch
+        import dspark
+        import reference
+        torch.set_grad_enabled(False)
+        torch.manual_seed(2)
+        ids, visits = torch.randint(0, 250, (45,)).tolist(), [1, 4, 8, 12]
+        trace, final = [], []
+        reference.forward(reference.Weights(TINY), ids, trace=trace, final=final)
+        want = dspark.target_states(trace, final[0], visits).numpy()
+        driver, n = ROOT / "build/ink2_forward_asan", len(ids)
+        for label, args in (("single", {"gpu": True}), ("one block", {"block": 45}), ("blocks of 7", {"block": 7}),
+                            ("groups", {"rows": (3, 1, 8, 5)}), ("drafts", {"draft": ((4, 2), (8, 1), (5, 5), (0, 1), (3, 1))})):
+            keep = 1 if "block" in args else n
+            plain = run_driver(driver, TINY, ids, keep, **args)
+            *got, states = run_driver(driver, TINY, ids, keep, visits=visits, **args)
+            self.same(got, plain, label)
+            self.assertEqual(states.shape, want.shape)
+            for j, v in enumerate(visits):
+                e = np.abs(states[:, j] - want[:, j]).max(-1) / np.maximum(1.0, np.abs(want[:, j]).max(-1))
+                self.assertLess(e.max(), 2e-5, f"{label}: visit {v}, token {int(e.argmax())}: relative {e.max()}")
 
     @unittest.skipUnless(METALLIB.exists(), "ink2.metallib missing")
     def test_taking_tokens_back(self):

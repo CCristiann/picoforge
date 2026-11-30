@@ -36,6 +36,14 @@ int ink2_gpu_rows(Ink2Gpu *g, const int32_t *tokens, uint32_t count, float *logi
  * state is then, bit for bit, the one after those tokens alone. -1 if the last call was not
  * ink2_gpu_rows, or keep is over its count. */
 int ink2_gpu_keep(Ink2Gpu *g, uint32_t keep);
+/* From now on every block also keeps, for each of its tokens, the states a drafter reads: for each v
+ * of `visits`, the output of layer application v - 1, or, for v = all the applications, the final
+ * normed state. ink2_gpu_visits copies them [count, 4, hidden]: of the first `count` tokens of the
+ * last block. The logits do not change. -1: no memory, or a v out of range; or, for
+ * ink2_gpu_visits, states not kept or a count over the block. */
+enum { INK2_GPU_VISITS = 4 };
+int ink2_gpu_keep_visits(Ink2Gpu *g, const uint32_t visits[INK2_GPU_VISITS]);
+int ink2_gpu_visits(const Ink2Gpu *g, uint32_t count, float *out);
 /* Decode one token at the next position: logits [vocab_unpadded]; trace as in ink2_cpu_token. */
 int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace);
 
