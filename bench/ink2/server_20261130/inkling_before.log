@@ -1,0 +1,25 @@
+pf-server 15:54:35 chat 602 tokens (0 reused), prefill 375.3 t/s, 287 generated at 39.4 t/s, stop, 8.9 s
+pf-server 15:54:35 prefill of 4640 new tokens (0 reused) ...
+pf-server 15:54:40 prefill 2048/4640 tokens (399 t/s, about 6 s left)
+pf-server 15:54:45 prefill 4096/4640 tokens (376 t/s, about 1 s left)
+pf-server 15:54:49 chat 4640 tokens (0 reused), prefill 361.8 t/s, 62 generated at 37.1 t/s, tool_calls, 14.5 s
+pf-server 15:54:49 prefill of 4822 new tokens (0 reused) ...
+pf-server 15:54:54 prefill 2048/4822 tokens (398 t/s, about 7 s left)
+pf-server 15:55:00 prefill 4096/4822 tokens (374 t/s, about 2 s left)
+pf-server 15:55:04 chat 4822 tokens (0 reused), prefill 360.4 t/s, 48 generated at 36.3 t/s, stop, 14.7 s
+pf-server 15:55:05 prefill of 4892 new tokens (0 reused) ...
+pf-server 15:55:10 prefill 2048/4892 tokens (393 t/s, about 7 s left)
+pf-server 15:55:16 prefill 4096/4892 tokens (372 t/s, about 2 s left)
+pf-server 15:55:21 chat 4892 tokens (0 reused), prefill 359.3 t/s, 105 generated at 36.8 t/s, stop, 16.4 s
+pf-server 15:55:23 prefill of 5013 new tokens (0 reused) ...
+pf-server 15:55:28 prefill 2048/5013 tokens (397 t/s, about 7 s left)
+pf-server 15:55:34 prefill 4096/5013 tokens (375 t/s, about 2 s left)
+pf-server 15:55:38 chat 5013 tokens (0 reused), prefill 362.1 t/s, 54 generated at 36.3 t/s, tool_calls, 15.3 s
+pf-server 15:55:38 prefill of 5177 new tokens (0 reused) ...
+pf-server 15:55:43 prefill 2048/5177 tokens (398 t/s, about 8 s left)
+pf-server 15:55:49 prefill 4096/5177 tokens (375 t/s, about 3 s left)
+pf-server 15:55:53 chat 5177 tokens (0 reused), prefill 361.6 t/s, 22 generated at 35.6 t/s, stop, 14.9 s
+pf-server 15:55:54 prefill of 5204 new tokens (0 reused) ...
+pf-server 15:55:59 prefill 2048/5204 tokens (397 t/s, about 8 s left)
+pf-server 15:56:05 prefill 4096/5204 tokens (374 t/s, about 3 s left)
+pf-server 15:56:09 chat 5204 tokens (0 reused), prefill 360.6 t/s, 28 generated at 34.6 t/s, stop, 15.2 s

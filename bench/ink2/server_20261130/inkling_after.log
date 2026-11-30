@@ -1,0 +1,35 @@
+pf-server 19:43:54 #1 chat, 3 messages, 0 tools: 602 tokens, 0 reused, 602 to read
+pf-server 19:43:56 #1 first token after 1.6 s
+pf-server 19:44:01 #1 writing: 196 tokens, 38.8 t/s
+pf-server 19:44:05 #1 done in 10.6 s: read 602 tokens at 373.1 t/s, wrote 352 at 38.8 t/s, stop
+pf-server 19:44:05 #2 cache miss: 954 tokens live, the prompt shares the first 1: another system prompt or other tools
+pf-server 19:44:05 #2 chat, 2 messages, 5 tools: 4640 tokens, 0 reused, 4640 to read
+pf-server 19:44:10 #2 reading: 2048 of 4640 tokens (44%), 395 t/s, about 7 s left
+pf-server 19:44:16 #2 reading: 4096 of 4640 tokens (88%), 373 t/s, about 1 s left
+pf-server 19:44:18 kv cache: saved 4620 tokens (612 MiB in 0.08 s)
+pf-server 19:44:18 #2 first token after 13.3 s
+pf-server 19:44:20 #2 done in 15.0 s: read 4640 tokens at 351.6 t/s, wrote 62 at 36.0 t/s, calls read, tool_calls
+pf-server 19:44:20 #3 chat, 4 messages, 5 tools: 4821 tokens, 4702 in the live cache (our reply recognized), 119 to read
+pf-server 19:44:21 #3 first token after 0.6 s
+pf-server 19:44:22 #3 done in 2.5 s: read 119 tokens at 183.2 t/s, wrote 68 at 36.5 t/s, stop
+pf-server 19:44:24 #4 chat, 6 messages, 5 tools: 4910 tokens, 4889 in the live cache (our reply recognized), 21 to read
+pf-server 19:44:24 #4 first token after 0.3 s
+pf-server 19:44:25 #4 done in 1.0 s: read 21 tokens at 65.2 t/s, wrote 26 at 35.5 t/s, stop
+pf-server 19:44:26 #5 chat, 8 messages, 5 tools: 4940 tokens, 4936 in the live cache (our reply recognized), 4 to read
+pf-server 19:44:26 #5 first token after 0.2 s
+pf-server 19:44:26 #5 done in 0.9 s: read 4 tokens at 16.7 t/s, wrote 23 at 35.3 t/s, stop
+pf-server 19:44:28 #6 cache miss: 4963 tokens live, the prompt shares the first 1: another system prompt or other tools
+pf-server 19:44:28 kv cache: saved 4963 tokens (634 MiB in 0.10 s)
+pf-server 19:44:28 #6 chat, 3 messages, 0 tools: 600 tokens, 0 reused, 600 to read
+pf-server 19:44:29 #6 first token after 1.7 s
+pf-server 19:44:34 #6 writing: 198 tokens, 39.2 t/s
+pf-server 19:44:35 #6 done in 7.2 s: read 600 tokens at 375.1 t/s, wrote 214 at 39.1 t/s, stop
+pf-server 19:44:35 #7 cache miss: 814 tokens live, the prompt shares the first 1: another system prompt or other tools
+pf-server 19:44:35 kv cache: loaded 4620 tokens in 0.07 s
+pf-server 19:44:35 #7 chat, 2 messages, 5 tools: 4638 tokens, 4620 from a checkpoint, 18 to read
+pf-server 19:44:35 #7 first token after 0.4 s
+pf-server 19:44:37 #7 done in 1.9 s: read 18 tokens at 61.9 t/s, wrote 57 at 37.2 t/s, calls read, tool_calls
+pf-server 19:44:37 #8 chat, 4 messages, 5 tools: 4805 tokens, 4695 in the live cache (our reply recognized), 110 to read
+pf-server 19:44:37 #8 first token after 0.6 s
+pf-server 19:44:38 #8 done in 1.4 s: read 110 tokens at 176.4 t/s, wrote 29 at 36.5 t/s, stop
+pf-server 19:44:38 kv cache: saved 4834 tokens (625 MiB in 0.10 s)

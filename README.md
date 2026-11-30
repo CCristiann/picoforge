@@ -110,8 +110,9 @@ python3 -I tools/ink2/convert.py models/Inkling-2-Mini models/Inkling-2-Mini/Ink
 ./pf-agent -m inkling                  # also ./pf-server -m inkling
 ```
 
-With the 32K context of `pf` it uses ~23 GiB of GPU memory. Text only. It has no saved sessions,
-conversation compaction or disk cache yet, and does not use the checkpoint's draft model.
+With the 32K context of `pf` it uses ~23 GiB of GPU memory. Text only. `pf-server` keeps its
+checkpoints on disk as for Qwen; `pf-agent` has no saved sessions or compaction with it yet. The
+checkpoint's draft model is not used.
 
 On the same Mac, on AC power:
 

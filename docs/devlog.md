@@ -2,6 +2,24 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## pf-server: opencode no longer rereads everything; a log that says why (2026-11-30)
+
+With Inkling, opencode waited ~14 s at every step: the server read the whole conversation again. A
+capture of its real requests showed an unchanged prefix, so the miss was ours. Inkling had its own
+copy of the reply matching, with two bugs. It compared the client's copy, which holds the reasoning,
+with ours without it (the streamed reasoning also ends with a newline the model did not write, so
+the raw tokens differed too). And it compared the prompt with tokens that already held our earlier
+replies, which fails from the third request. The old test could not see them: it dropped the
+reasoning and stopped at the second request. A first new test did not either, because it did not
+stream. Inkling now uses Qwen's matching and the same request flow, which brings checkpoints on disk
+(bit-exact state files), prefills that stop when the client hangs up, and the request's sampling.
+Steps now start in 0.2-0.6 s, a new session in 0.4 s instead of 13.3 s. Q2 reused its prompts in
+the same session: 0.2-1.2 s per step, 0.5 s instead of 20.1 s for a new session. Each request now
+says in the log what it reuses, and why not more; `--trace` shows the tokens
+(`bench/ink2/server_20261130`).
+
+**Next:** cold prompts are the remaining wait (~350 tok/s on Inkling, ~220 on Q2 at 4.4K tokens).
+
 ## Looped models, an experimental branch: Inkling 2 Mini L0-L1 (2026-11-25)
 
 Thinking Machines' Inkling 2 Mini is a looped transformer: 24 stored layers, the middle 12 run three
