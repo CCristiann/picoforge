@@ -25,8 +25,9 @@ E, TOPK, FFN, RANK, VOCAB, PADDED, TAPS = 8, 2, 64, 8, 300, 320, 4
 LOOP = (2, 6, 2)
 MXFP8_LAYERS = (6, 7)
 FULL = [i for i in range(L) if (i + 1) % 6 == 0]
-SPECIALS = ["<|unused|>", "<|endoftext|>", "<|message_user|>", "<|message_model|>", "<|message_system|>",
-            "<|content_text|>", "<|end_message|>", "<|content_thinking|>", "<|content_model_end_sampling|>", "<|message_tool|>"]
+SPECIALS = ["<|content_xml|>", "<|content_invoke_tool_json|>", "<|unused|>", "<|endoftext|>", "<|message_user|>",
+            "<|message_model|>", "<|message_system|>", "<|content_text|>", "<|end_message|>",
+            "<|content_thinking|>", "<|content_model_end_sampling|>", "<|message_tool|>"]
 REGEX = ("[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
          "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
          "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")

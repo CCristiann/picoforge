@@ -613,11 +613,16 @@ bool pf_session_compact(PfSession *s, const PfStream *stream) {
 
 /* ------------------------------------------------------------ lifetime */
 
+/* The header holds the metadata and the tensor table: two files of the same size (Code5
+ * built from two rankings) differ there, so a state saved with one never loads into the other. */
+static uint64_t header_id(const Gguf *g) { return fnv1a(g->header, g->data_offset < g->header_size ? g->data_offset : g->header_size); }
+
 void pf_session_open(PfSession *s, const PfSessionOptions *o) {
     if (pf_ink_detect(o->model)) {
         s->model_path = strdup(o->model);
         s->ink = pf_ink_open(o->model, o->metallib, o->context, o->temperature);
         s->run.capacity = o->context;
+        s->model_id = header_id(pf_ink_gguf(s->ink));
         s->ids = malloc((size_t)o->context*sizeof *s->ids); s->generated = malloc((size_t)o->context*sizeof *s->generated);
         if (!s->ids || !s->generated || !s->model_path) die("out of memory");
         return;
@@ -628,9 +633,7 @@ void pf_session_open(PfSession *s, const PfSessionOptions *o) {
     qw4_policy_init(&r->policy, getenv("PICOFORGE_MTP_DRAFT"), getenv("PICOFORGE_MTP_COST"));
     qw4_sampler_init(&r->sampler, o->temperature, 20, 0.95f, 0.0f, (uint64_t)time(NULL));   /* as the chat; 0: greedy */
     qw4_run_open(r, o->model);
-    /* The header holds the metadata and the tensor table: two files of the same size (Code5
-     * built from two rankings) differ there, so a state saved with one never loads into the other. */
-    s->model_id = fnv1a(r->g.header, r->g.data_offset < r->g.header_size ? r->g.data_offset : r->g.header_size);
+    s->model_id = header_id(&r->g);
     if (o->context > r->c->max_positions) die("a context of %u exceeds the model's %u positions", o->context, r->c->max_positions);
     if (qwen4_encode(r->tok, (Qwen4Bytes){(const uint8_t *)"<|im_end|>", 10}, probe, 2, &one, &e) || one != 1)
         die("the model needs <|im_end|> as a single token");
@@ -653,6 +656,9 @@ void pf_session_set_system(PfSession *s, const char *text) {
     if (s->primed_n && s->n == s->primed_n) pf_session_reset(s);   /* the primed block is the old one */
     free(s->system); s->system = strdup(text ? text : "");
     if (!s->system) die("out of memory");
+}
+size_t pf_session_position(const PfSession *s) {
+    return s->ink ? pf_ink_position(s->ink) : (size_t)qwen4_gpu_forward_info(s->run.graph).next_pos;
 }
 void pf_session_reset(PfSession *s) {
     if (s->ink) pf_ink_reset(s->ink);

@@ -364,10 +364,23 @@ static void convert(Conv *c, int32_t id) {
     else if (c->mode == THINK || c->mode == TEXT) emit(c, (const char *)b, len);
 }
 
-typedef struct { ProgressFn fn; void *ctx; } Progress;
-static void on_block(void *ctx, size_t done, size_t total) {
-    Progress *p = ctx;
-    if (p->fn) p->fn(p->ctx, done, total, 0);
+enum { BLOCK = 2048 };      /* one prefill block: a stop takes effect between two */
+
+/* ids[held..total) into the cache; false if stopped or failed (a failed block may have left half
+ * its state behind: the cache starts over). *done counts the tokens that went in. */
+static bool prefill(PfInk *k, const int32_t *ids, size_t held, size_t total, float *logits, ProgressFn progress, void *ctx,
+                    size_t *done) {
+    for (*done = 0; held + *done < total && !qw4_stopped;) {
+        size_t left = total - held - *done, n = left < BLOCK ? left : BLOCK;
+        if (ink2_gpu_forward(k->gpu, ids + held + *done, n, n == left ? logits : NULL, NULL, NULL, NULL)) {
+            fprintf(stderr, "inkling: the prefill failed\n");
+            pf_ink_reset(k);
+            return false;
+        }
+        *done += n;
+        if (progress) progress(ctx, *done, total - held, 0);
+    }
+    return !qw4_stopped;
 }
 
 /* Prefill ids[held..total) (the cache already holds ids[0..held)), then generate into ids[total..)
@@ -377,12 +390,12 @@ static size_t generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t
     *stats = (PfReplyStats){0};
     clear_pending(k);
     double t0 = clock_s();
-    if (total > held) {                                 /* the prompt in blocks (prefill) */
-        Progress pr = {progress, ctx};
-        if (ink2_gpu_forward(k->gpu, ids + held, total - held, k->logits, NULL, on_block, &pr)) { stats->length = true; return 0; }
-        if (qw4_stopped) { stats->cancelled = true; return 0; }
-    }
+    size_t done;
+    bool ready = prefill(k, ids, held, total, k->logits, progress, ctx, &done);
     double t1 = clock_s();
+    stats->prefilled = done;
+    stats->prefill_s = t1 - t0;
+    if (!ready) { stats->cancelled = qw4_stopped; stats->length = !qw4_stopped; return 0; }
     Conv c = {k, text, ctx, {0}, {0}, {0}, HEAD, false};
     size_t made = 0;
     while (made < limit) {
@@ -395,9 +408,7 @@ static size_t generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t
         if (id == k->id[S_STOP] || id == ink2_eos_id(k->tok)) break;
     }
     if (c.mode == THINK) emits(&c, "\n</think>\n\n");   /* cut inside the reasoning: close it */
-    stats->prefilled = total - held;
     stats->generated = made;
-    stats->prefill_s = t1 - t0;
     stats->decode_s = clock_s() - t1;
     buf_free(&c.name);
     buf_free(&c.call);
@@ -521,14 +532,45 @@ size_t pf_ink_render(PfInk *k, const Qwen4Json *messages, const Qwen4Json *tools
 
 size_t pf_ink_position(const PfInk *k) { return ink2_gpu_position(k->gpu); }
 
+int pf_ink_state_write(PfInk *k, FILE *f) { return ink2_gpu_state_write(k->gpu, f); }
+int pf_ink_state_read(PfInk *k, FILE *f) { return ink2_gpu_state_read(k->gpu, f); }
+const Gguf *pf_ink_gguf(const PfInk *k) { return &k->m.g; }
+
+void pf_ink_sampler(PfInk *k, float temperature, float top_p, int top_k, float min_p) {
+    qw4_sampler_init(&k->sampler, temperature < 0 ? 1.0f : temperature, top_k < 0 ? 0 : (uint32_t)top_k,
+                     top_p < 0 ? 1.0f : top_p, min_p < 0 ? 0.0f : min_p, (uint64_t)time(NULL) ^ arc4random());
+}
+
+/* Where the cache is: behind `held` it catches up from there, past it it starts over. */
+static size_t catch_up(PfInk *k, size_t held) {
+    size_t at = ink2_gpu_position(k->gpu);
+    if (at <= held) return at;
+    pf_ink_reset(k);
+    return 0;
+}
+
+bool pf_ink_prefill(PfInk *k, const int32_t *ids, size_t held, size_t upto, ProgressFn progress, void *ctx, size_t *prefilled) {
+    return prefill(k, ids, catch_up(k, held), upto, NULL, progress, ctx, prefilled);
+}
+
 size_t pf_ink_generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t limit,
                        void (*textfn)(void *, const uint8_t *, size_t), void (*progress)(void *, size_t, size_t, size_t),
                        void *ctx, PfReplyStats *stats) {
-    if (held != ink2_gpu_position(k->gpu)) { pf_ink_reset(k); held = 0; }
     Buf out = {0};
-    size_t made = generate(k, ids, held, total, limit, textfn, progress, ctx, stats, &out);
+    size_t made = generate(k, ids, catch_up(k, held), total, limit, textfn, progress, ctx, stats, &out);
     buf_free(&out);
     return made;
+}
+
+size_t pf_ink_system_end(const PfInk *k, const int32_t *ids, size_t n) {
+    for (size_t i = 0; i < n; i++) if (ids[i] == k->id[S_USER]) return i;
+    return 0;
+}
+
+size_t pf_ink_render_reply(PfInk *k, const Qwen4Json *message, int32_t *out, size_t cap) {
+    Ids o = {out, 0, cap, false};
+    assistant(k, &o, message);
+    return o.full ? 0 : o.n;
 }
 
 size_t pf_ink_render_after(PfInk *k, const Qwen4Json *messages, size_t at, int32_t *out, size_t n, size_t cap) {

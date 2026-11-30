@@ -23,8 +23,9 @@
  *      The last few exchanges are remembered (MAX_EXCHANGES), not only the
  *      last one, so a request from another conversation in between does not
  *      lose them.
- *   2. The recurrent layers (Gated DeltaNet) cannot be rewound: a graph that
- *      went past the common prefix starts over. That is the case for an
+ *   2. Neither engine can be rewound (recurrent layers in Qwen, sliding
+ *      windows and convolutions in Inkling): a graph that went past the
+ *      common prefix starts over. That is the case for an
  *      unrelated request in between (a title generator, a second session) and
  *      for a retried request. So states are checkpointed on disk (pf_cache):
  *      the live graph before a request throws it away, the system block of a
@@ -111,7 +112,7 @@ static char *render(const Server *sv, const Qwen4Json *msgs, size_t n, const Ren
 }
 /* Messages[0..n) as remembered prompts are compared: the rendered text, or for
  * Inkling its token ids (its template renders straight to them). */
-static bool prompt_key(const Server *sv, const PfChatRequest *rq, size_t n, const Render *r, Buf *key) {
+static bool prompt_key(const Server *sv, const PfChatRequest *rq, size_t n, const Render *r, Buf *key, char *err, size_t cap) {
     if (sv->s.ink) {
         Qwen4Json list = {.kind = QW4_JSON_ARRAY, .as.array = {rq->messages.as.array.items, n}};
         int32_t *ids = malloc((size_t)sv->s.run.capacity*sizeof *ids);
@@ -119,10 +120,12 @@ static bool prompt_key(const Server *sv, const PfChatRequest *rq, size_t n, cons
         size_t total = pf_ink_render(sv->s.ink, &list, r->tools, r->o.enable_thinking == QW4_TRUE, ids, sv->s.run.capacity);
         buf_add(key, ids, total*sizeof *ids);
         free(ids);
+        if (!total) snprintf(err, cap, "This model's maximum context length is %u tokens. However, your messages "
+                             "resulted in more than %u tokens.", sv->s.run.capacity, sv->s.run.capacity);
         return total > 0;
     }
-    char err[256]; size_t len;
-    char *text = render(sv, rq->messages.as.array.items, n, r, true, &len, err, sizeof err);
+    size_t len;
+    char *text = render(sv, rq->messages.as.array.items, n, r, true, &len, err, cap);
     if (text) buf_add(key, text, len);
     free(text);
     return text;
@@ -190,8 +193,8 @@ static size_t after_exchange(Server *sv, PfArena *a, const Exchange *x, const Pf
     const Qwen4Json *m = rq->messages.as.array.items; size_t n = rq->messages.as.array.count, k = x->count;
     if (!x->ids || n <= k+1 || !pf_json_is(pf_json_get(&m[k], "role"), "assistant")) return 0;
     for (size_t i = k+1; i < n; i++) if (pf_json_is(pf_json_get(&m[i], "role"), "system")) return 0;
-    Buf before = {0}, theirs = {0};
-    bool same = prompt_key(sv, rq, k, r, &before) && same_bytes(&before, &x->prompt) &&
+    Buf before = {0}, theirs = {0}; char err[256];
+    bool same = prompt_key(sv, rq, k, r, &before, err, sizeof err) && same_bytes(&before, &x->prompt) &&
                 reply_key(sv, a, &m[k], &theirs) && same_bytes(&theirs, &x->reply);
     buf_free(&before); buf_free(&theirs);
     if (!same) return 0;
@@ -230,16 +233,13 @@ static void remember(Server *sv, Buf *prompt, Buf *reply, size_t count) {
  * tokens already match. 0 with err set on a client error. */
 static size_t build_prompt(Server *sv, PfArena *a, const PfChatRequest *rq, const Render *r, size_t *reuse,
                            Buf *rendered, char *err, size_t cap) {
-    size_t len; bool full = false;
-    char *text = render(sv, rq->messages.as.array.items, rq->messages.as.array.count, r, true, &len, err, cap);
-    if (!text) return 0;
-    buf_add(rendered, text, len);
-    size_t total = prompt_after_reply(sv, a, rq, r, &full), cap_tokens = sv->s.run.capacity;
-    if (!total) total = encode(sv, text, len, sv->next, cap_tokens, &full);
-    size_t i = 0;
+    bool full = false;
+    if (!prompt_key(sv, rq, rq->messages.as.array.count, r, rendered, err, cap)) return 0;
+    size_t total = prompt_after_reply(sv, a, rq, r, &full), cap_tokens = sv->s.run.capacity, i = 0;
+    if (!total && sv->s.ink) memcpy(sv->next, rendered->p, (total = rendered->n/sizeof *sv->next)*sizeof *sv->next);
+    else if (!total) total = encode(sv, rendered->p, rendered->n, sv->next, cap_tokens, &full);
     while (i < total && i < sv->s.n && sv->next[i] == sv->s.ids[i]) i++;
     *reuse = i;
-    free(text);
     if (full || total+1 >= cap_tokens) {
         snprintf(err, cap, "This model's maximum context length is %u tokens. However, your messages resulted in %s%zu tokens.",
                  sv->s.run.capacity, full ? "more than " : "", total);
@@ -272,22 +272,36 @@ static void on_progress(void *ctx, size_t prefilled, size_t prompt, size_t gener
     if (sv->out.gone || pf_http_gone(sv->fd)) { sv->out.gone = true; qw4_stopped = 1; }
 }
 static void sampler(Server *sv, const PfChatRequest *rq) {
+    if (sv->s.ink) { pf_ink_sampler(sv->s.ink, rq->temperature, rq->top_p, rq->top_k, rq->min_p); return; }
     float t = rq->temperature >= 0 ? rq->temperature : sv->temperature, p = rq->top_p > 0 ? rq->top_p : sv->top_p;
     float mp = rq->min_p >= 0 ? rq->min_p : sv->min_p; int k = rq->top_k >= 0 ? rq->top_k : sv->top_k;
     qw4_sampler_init(&sv->s.run.sampler, t > 10 ? 10 : t, (uint32_t)k, p > 1 ? 1 : p, mp, (uint64_t)time(NULL) ^ (uint64_t)arc4random());
 }
 /* --script (tests): the next canned reply instead of a generation, appended to
  * the tokens as if sampled (the graph catches up on the next real request). */
-static void scripted(Server *sv, size_t total, size_t *got) {
+static void scripted(Server *sv, PfArena *a, const Qwen4Json *tools, size_t total, size_t *got) {
     PfSession *s = &sv->s;
     const char *end = strstr(s->script, "\n=====\n"), *start = s->script;
     size_t len = end ? (size_t)(end-start) : strlen(start);
     s->script += len + (end ? 7 : 0);
     if (len && start[len-1] == '\n') len--;
+    pf_split_feed(&sv->split, start, len);
+    if (s->ink) {       /* as the model would write it: the reasoning without its last newline, then the message */
+        PfReply reply = {0}; pf_reply_build(a, &sv->split, tools, &reply);
+        Qwen4Json m = pf_reply_message(a, &reply);
+        if (*reply.reasoning) {
+            Qwen4Json with = pf_jobject(a, m.as.object.count+1);
+            for (size_t i = 0; i < m.as.object.count; i++)
+                pf_jset(a, &with, pf_strdup(a, (const char *)m.as.object.items[i].key.data, m.as.object.items[i].key.len), *m.as.object.items[i].value);
+            pf_jset(a, &with, "reasoning_content", pf_jstr(a, reply.reasoning, strlen(reply.reasoning)));
+            m = with;
+        }
+        *got = pf_ink_render_reply(s->ink, &m, s->ids+total, s->run.capacity-total);
+        return;
+    }
     Buf b = {0}; buf_add(&b, start, len); buf_str(&b, "<|im_end|>");
     bool full;
     *got = encode(sv, b.p, b.n, s->ids+total, s->run.capacity-total, &full);
-    pf_split_feed(&sv->split, start, len);
     buf_free(&b);
 }
 
@@ -297,89 +311,65 @@ static void scripted(Server *sv, size_t total, size_t *got) {
  * the new prompt (sv->next). Returns how many prompt tokens the graph holds
  * or will continue from. */
 static size_t start_point(Server *sv, size_t reuse, size_t total) {
-    PfSession *s = &sv->s; Qwen4Error e;
-    size_t pos = (size_t)qwen4_gpu_forward_info(s->run.graph).next_pos;
+    PfSession *s = &sv->s;
+    size_t pos = pf_session_position(s);
     if (pos > reuse) pf_cache_save(&sv->cache, s, pos);
     size_t live = pos <= reuse ? pos : 0, loaded = pf_cache_load(&sv->cache, s, sv->next, total-1, live);
     if (loaded) return loaded;
-    if (pos > reuse) { qw4_check(qwen4_gpu_forward_reset(s->run.graph, &e), &e); s->run.last_count = 0; return 0; }
+    if (pos > reuse) { pf_session_reset(s); return 0; }
     return reuse;
 }
 /* The tokens of the system block (system prompt + tool definitions), when the
  * prompt starts with one: the part every session of an agent shares. */
 static size_t system_end(Server *sv, const Buf *rendered, size_t total) {
+    if (sv->s.ink) return pf_ink_system_end(sv->s.ink, sv->s.ids, total);
     const char *user = strstr(rendered->p, "<|im_start|>user");
     if (!user || user == rendered->p) return 0;
     bool full; size_t n = encode(sv, rendered->p, (size_t)(user-rendered->p), sv->next, sv->s.run.capacity, &full);
     return !full && n < total && !memcmp(sv->next, sv->s.ids, n*sizeof *sv->next) ? n : 0;
 }
+/* What a request cost, whichever engine ran it. */
+typedef struct { size_t prefilled, got; double prefill_s, decode_s; const char *reason; bool replayed; } Work;
+
 /* Prefill up to `upto`, then save the state there. False if stopped. */
-static bool checkpoint(Server *sv, size_t *held, size_t upto, size_t *prefilled, double *seconds) {
-    QW4Turn t; bool replayed;
+static bool checkpoint(Server *sv, size_t *held, size_t upto, Work *w) {
+    PfSession *s = &sv->s; size_t done;
     sv->base = *held;
-    *prefilled += qw4_chat_prefill(&sv->s.run, sv->s.ids, *held, upto, on_progress, sv, &t, &replayed);
-    *seconds += t.prefill_end-t.prefill_start;
-    if (qw4_stopped) return false;
+    if (s->ink) {
+        double start = qw4_now();
+        bool ok = pf_ink_prefill(s->ink, s->ids, *held, upto, on_progress, sv, &done);
+        w->prefill_s += qw4_now()-start; w->prefilled += done;
+        if (!ok) return false;
+    } else {
+        QW4Turn t; bool replayed;
+        w->prefilled += qw4_chat_prefill(&s->run, s->ids, *held, upto, on_progress, sv, &t, &replayed);
+        w->prefill_s += t.prefill_end-t.prefill_start; w->replayed |= replayed;
+        if (qw4_stopped) return false;
+    }
     *held = upto;
-    pf_cache_save(&sv->cache, &sv->s, upto);
+    pf_cache_save(&sv->cache, s, upto);
     return true;
 }
-
-/* An Inkling 2 model (src/pf_ink.c): the conversation rendered in its template, the cache reused
- * when the prompt extends what it holds (our replies as generated: prompt_after_reply), else rebuilt; the reply goes through the same splitter and reply builder as qwen4's. No disk
- * checkpoints yet. */
-static void chat_ink(Server *sv, PfArena *a, const PfChatRequest *rq) {
+/* The rest of the prompt, then the reply into s.ids[total..). */
+static void generate(Server *sv, size_t held, size_t total, uint32_t max_new, Work *w) {
     PfSession *s = &sv->s;
-    bool thinking = rq->thinking == QW4_OMITTED ? sv->thinking : rq->thinking == QW4_TRUE;
-    Render r = {.o = {.enable_thinking = thinking ? QW4_TRUE : QW4_FALSE}, .tools = &rq->tools};
-    Buf rendered = {0}; bool full = false;
-    size_t total = 0;
-    if (prompt_key(sv, rq, rq->messages.as.array.count, &r, &rendered) && !(total = prompt_after_reply(sv, a, rq, &r, &full))) {
-        total = rendered.n/sizeof *sv->next;
-        memcpy(sv->next, rendered.p, rendered.n);
-    }
-    if (full || !total || total >= s->run.capacity) {
-        Buf body = {0};
-        pf_error_body(&body, rq->protocol, "invalid_request_error", "context_length_exceeded", "the prompt exceeds the context");
-        pf_http_respond(sv->fd, 400, "application/json", body.p, body.n);
-        logf_("400 the prompt exceeds the context\n");
-        buf_free(&body); buf_free(&rendered);
+    sv->base = held;
+    if (s->ink) {
+        PfReplyStats st;
+        w->got = pf_ink_generate(s->ink, s->ids, held, total, max_new, on_text, on_progress, sv, &st);
+        w->prefilled += st.prefilled; w->prefill_s += st.prefill_s; w->decode_s = st.decode_s;
+        w->reason = st.cancelled ? "cancelled" : st.length ? "length" : "stop";
         return;
     }
-    size_t held = pf_ink_position(s->ink), same = 0;
-    while (same < held && same < total - 1 && sv->next[same] == s->ids[same]) same++;
-    if (same < held) held = 0;                     /* the cache cannot rewind: start over */
-    double start = qw4_now();
-    int32_t *swap = s->ids; s->ids = sv->next; sv->next = swap;
-    s->n = held;
-    uint32_t room = s->run.capacity-(uint32_t)total-1, max_new = rq->max_tokens ? rq->max_tokens : sv->max_tokens;
-    if (!max_new || max_new > room) max_new = room;
-    sv->out = (PfOut){.fd = sv->fd, .protocol = rq->protocol, .stream = rq->stream, .stream_usage = rq->stream_usage,
-                      .model = rq->model ? rq->model : sv->model_id};
-    pf_split_init(&sv->split, thinking, on_delta, sv);
-    pf_out_begin(&sv->out, total, held);
-    sv->gone_check = sv->prefill_start = sv->prefill_note = start; sv->total = total; sv->base = held;
-    if (total-held > 2048) logf_("prefill of %zu new tokens (%zu reused) ...\n", total-held, held);
-    PfReplyStats st;
-    size_t got = pf_ink_generate(s->ink, s->ids, held, total, max_new, on_text, on_progress, sv, &st);
-    s->n = total+got;
-    pf_split_finish(&sv->split);
-    pf_session_dump(s);
-    PfReply reply = {.finish = st.length ? "length" : "stop", .prompt = total, .cached = total-st.prefilled, .generated = got};
-    pf_reply_build(a, &sv->split, &rq->tools, &reply);
-    if (!sv->out.gone) pf_out_end(&sv->out, &reply);
-    Qwen4Json mine = pf_reply_message(a, &reply); Buf said = {0};
-    if (got && reply_key(sv, a, &mine, &said)) remember(sv, &rendered, &said, rq->messages.as.array.count);
-    buf_free(&said);
-    logf_("%s %zu tokens (%zu reused), prefill %.1f t/s, %zu generated at %.1f t/s, %s, %.1f s\n",
-          rq->protocol == PF_ANTHROPIC ? "messages" : "chat", total, reply.cached,
-          st.prefill_s > 0 ? (double)st.prefilled/st.prefill_s : 0.0, got, st.decode_s > 0 && got > 1 ? (double)(got-1)/st.decode_s : 0.0,
-          sv->out.gone ? "client gone" : reply.finish, qw4_now()-start);
-    pf_split_free(&sv->split); buf_free(&rendered);
+    QW4Turn t; bool replayed;
+    w->prefilled += qw4_chat_continue(&s->run, s->ids, held, total, max_new, on_text, sv, on_progress, s->generated, &t, &replayed);
+    w->prefill_s += t.prefill_end-t.prefill_start; w->replayed |= replayed;
+    w->got = t.got; w->reason = t.reason;
+    if (t.got) w->decode_s = t.end-t.decode_start;
+    memcpy(s->ids+total, s->generated, t.got*sizeof *s->ids);
 }
 
 static void chat(Server *sv, PfArena *a, const PfChatRequest *rq) {
-    if (sv->s.ink) { chat_ink(sv, a, rq); return; }
     PfSession *s = &sv->s; char err[512]; size_t reuse = 0;
     bool thinking = rq->thinking == QW4_OMITTED ? sv->thinking : rq->thinking == QW4_TRUE;
     Render r = {.o = {.enable_thinking = thinking ? QW4_TRUE : QW4_FALSE, .reasoning_effort = rq->effort ? rq->effort : sv->effort},
@@ -407,43 +397,37 @@ static void chat(Server *sv, PfArena *a, const PfChatRequest *rq) {
                       .model = rq->model ? rq->model : sv->model_id};
     pf_split_init(&sv->split, thinking, on_delta, sv);
     sampler(sv, rq);
-    QW4Turn t = {.reason = "stop"}; bool replayed = false; size_t prefilled = 0, got = 0; double prefill_s = 0;
+    Work w = {.reason = "stop"};
     pf_out_begin(&sv->out, total, held);
     sv->gone_check = sv->prefill_start = sv->prefill_note = start; sv->total = total; sv->base = held;
     if (total-held > 2048) logf_("prefill of %zu new tokens (%zu reused) ...\n", total-held, held);
-    if (script) { scripted(sv, total, &got); prefilled = total-reuse; }   /* what a generation would have prefilled */
+    if (script) { scripted(sv, a, &rq->tools, total, &w.got); w.prefilled = total-reuse; }   /* what a generation would have prefilled */
     else {
         /* Checkpoints on the way: the system block of a cold prompt, the end of a long prefill. */
         size_t sys = system_end(sv, &rendered, total), min = sv->cache.min_tokens;
         bool going = !sv->cache.on || sys < min || sys <= held || pf_cache_has(&sv->cache, s, s->ids, sys) ||
-                     checkpoint(sv, &held, sys, &prefilled, &prefill_s);
-        if (going && sv->cache.on && total-1 >= held+min) going = checkpoint(sv, &held, total-1, &prefilled, &prefill_s);
-        if (going) {
-            sv->base = held;
-            prefilled += qw4_chat_continue(&s->run, s->ids, held, total, max_new, on_text, sv, on_progress, s->generated, &t, &replayed);
-            prefill_s += t.prefill_end-t.prefill_start;
-            got = t.got;
-            memcpy(s->ids+total, s->generated, got*sizeof *s->ids);
-        } else t.reason = "cancelled";
+                     checkpoint(sv, &held, sys, &w);
+        if (going && sv->cache.on && total-1 >= held+min) going = checkpoint(sv, &held, total-1, &w);
+        if (going) generate(sv, held, total, max_new, &w);
+        else w.reason = "cancelled";
     }
-    s->n = total+got;                     /* even when stopped: the graph holds a prefix of these */
+    s->n = total+w.got;                   /* even when stopped: the graph holds a prefix of these */
     pf_split_finish(&sv->split);
     pf_session_dump(s);
 
-    PfReply reply = {.finish = !strcmp(t.reason, "length") ? "length" : "stop", .prompt = total,
-                     .cached = total-prefilled, .generated = got};
+    PfReply reply = {.finish = !strcmp(w.reason, "length") ? "length" : "stop", .prompt = total,
+                     .cached = total > w.prefilled ? total-w.prefilled : 0, .generated = w.got};
     pf_reply_build(a, &sv->split, &rq->tools, &reply);
     if (!sv->out.gone) pf_out_end(&sv->out, &reply);
     /* Remember the exchange for prompt_after_reply (a cut reply too: the
      * client may send back what it received). */
     Qwen4Json mine = pf_reply_message(a, &reply); Buf said = {0};
-    if (reply_key(sv, a, &mine, &said)) remember(sv, &rendered, &said, rq->messages.as.array.count);
+    if (w.got && reply_key(sv, a, &mine, &said)) remember(sv, &rendered, &said, rq->messages.as.array.count);
     buf_free(&said);
 
-    double decode_s = got ? t.end-t.decode_start : 0;
     logf_("%s %zu tokens (%zu reused%s), prefill %.1f t/s, %zu generated at %.1f t/s, %s, %.1f s\n",
-          rq->protocol == PF_ANTHROPIC ? "messages" : "chat", total, reply.cached, replayed ? ", graph rebuilt" : "",
-          prefill_s > 0 ? (double)prefilled/prefill_s : 0.0, got, decode_s > 0 && got > 1 ? (double)(got-1)/decode_s : 0.0,
+          rq->protocol == PF_ANTHROPIC ? "messages" : "chat", total, reply.cached, w.replayed ? ", graph rebuilt" : "",
+          w.prefill_s > 0 ? (double)w.prefilled/w.prefill_s : 0.0, w.got, w.decode_s > 0 && w.got > 1 ? (double)(w.got-1)/w.decode_s : 0.0,
           sv->out.gone ? "client gone" : reply.finish, qw4_now()-start);
     pf_split_free(&sv->split); buf_free(&rendered);
 }
@@ -536,6 +520,7 @@ static void usage(void) {
         "  --cors            browser cross-origin headers\n"
         "  --cache-dir DIR   checkpoints of the graph state (default ~/.picoforge/kv-cache)\n"
         "  --cache-mb N      their disk budget (default 16384)\n"
+        "  --cache-free-mb N disk space they leave free (default 8192): no checkpoint below it\n"
         "  --cache-min N     the shortest prefix worth a checkpoint (default 4096 tokens)\n"
         "  --no-cache        no checkpoints\n", DEFAULT_MAX_TOKENS);
 }
@@ -566,7 +551,7 @@ int main(int argc, char **argv) {
     static Server sv = {.thinking = true, .effort = QW4_EFFORT_MEDIUM, .temperature = 0.6f, .top_p = 0.95f,
                         .top_k = 20, .max_tokens = DEFAULT_MAX_TOKENS};
     const char *model = NULL, *host = "127.0.0.1", *alias = NULL, *cache_dir = NULL; char *script = NULL;
-    uint32_t cache_mb = 16384, cache_min = 4096; bool cache = true;
+    uint32_t cache_mb = 16384, cache_free_mb = 8192, cache_min = 4096; bool cache = true;
     int port = 8080;
     PfSessionOptions o = {.context = 100000, .mtp = true, .temperature = 0.6f, .power = 100};
     for (int i = 1; i < argc; i++) {
@@ -586,6 +571,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(opt, "--alias")) alias = argv[++i];
         else if (!strcmp(opt, "--cache-dir")) cache_dir = argv[++i];
         else if (!strcmp(opt, "--cache-mb")) cache_mb = number(argv[++i], 1, 1u << 24, "--cache-mb");
+        else if (!strcmp(opt, "--cache-free-mb")) cache_free_mb = number(argv[++i], 0, 1u << 24, "--cache-free-mb");
         else if (!strcmp(opt, "--cache-min")) cache_min = number(argv[++i], 1, QWEN4_MAX_CONTEXT, "--cache-min");
         else if (!strcmp(opt, "--power")) o.power = (int)number(argv[++i], 1, 100, "--power");
         else if (!strcmp(opt, "--temp")) sv.temperature = real(argv[++i], 0, 10, "--temp");
@@ -623,8 +609,7 @@ int main(int argc, char **argv) {
     pf_session_open(&sv.s, &o);
     sv.next = malloc((size_t)sv.s.run.capacity*sizeof *sv.next);
     if (!sv.next) die("pf-server: out of memory");
-    if (cache && sv.s.ink) logf_("kv cache: not available for Inkling 2 models yet\n");
-    else if (cache && !pf_cache_open(&sv.cache, cache_dir, (uint64_t)cache_mb << 20, cache_min)) logf_("kv cache: cannot use %s\n", sv.cache.dir);
+    if (cache && !pf_cache_open(&sv.cache, cache_dir, (uint64_t)cache_mb << 20, (uint64_t)cache_free_mb << 20, cache_min)) logf_("kv cache: cannot use %s\n", sv.cache.dir);
     if (sv.cache.on) logf_("kv cache: %s (budget %u MiB, prefixes of %u+ tokens)\n", sv.cache.dir, cache_mb, cache_min);
     logf_("serving %s on http://%s:%d/v1 (context %u, thinking %s, MTP %s)\n", sv.model_id, host, port,
           sv.s.run.capacity, sv.thinking ? "on" : "off", o.mtp ? "on" : "off");
@@ -639,7 +624,7 @@ int main(int argc, char **argv) {
         close(fd);
     }
     logf_("stopping\n");
-    if (!sv.s.ink) pf_cache_save(&sv.cache, &sv.s, (size_t)qwen4_gpu_forward_info(sv.s.run.graph).next_pos);   /* the conversation survives a restart */
+    pf_cache_save(&sv.cache, &sv.s, pf_session_position(&sv.s));   /* the conversation survives a restart */
     close(listener);
     pf_session_close(&sv.s);
     free(sv.next); free(path); free(script); free((char *)sv.s.ids_path);

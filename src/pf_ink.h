@@ -29,11 +29,26 @@ char *pf_ink_reply(PfInk *, PfSession *s, size_t added, const PfStream *, PfRepl
  * not fit. Tool results take the names of the assistant's calls before them, in order. */
 size_t pf_ink_render(PfInk *, const Qwen4Json *messages, const Qwen4Json *tools, bool thinking, int32_t *out, size_t cap);
 size_t pf_ink_position(const PfInk *);                 /* tokens the cache holds */
-/* Prefill ids[held..total) and generate up to limit tokens into ids[total..); held must be the cache
- * position (else the cache restarts). Canonical text through textfn; the count generated. */
+/* The state on disk (ink2_gpu_state_write/read: 0 on success, an empty cache if the read fails),
+ * and the file's header, which says which model it belongs to. */
+int pf_ink_state_write(PfInk *, FILE *);
+int pf_ink_state_read(PfInk *, FILE *);
+const Gguf *pf_ink_gguf(const PfInk *);
+/* For one request: what it leaves out (negative) is Thinking Machines' T 1, top-p 1, no top-k. */
+void pf_ink_sampler(PfInk *, float temperature, float top_p, int top_k, float min_p);
+/* Prefill ids[held..upto) and sample nothing; false if stopped (between two blocks) or failed. A
+ * cache behind `held` catches up first, one past it starts over. *prefilled: the tokens done. */
+bool pf_ink_prefill(PfInk *, const int32_t *ids, size_t held, size_t upto,
+                    void (*progress)(void *, size_t, size_t, size_t), void *ctx, size_t *prefilled);
+/* The same up to `total`, then generate up to limit tokens into ids[total..). Canonical text
+ * through textfn; the count generated. */
 size_t pf_ink_generate(PfInk *, int32_t *ids, size_t held, size_t total, size_t limit,
                        void (*textfn)(void *, const uint8_t *, size_t), void (*progress)(void *, size_t, size_t, size_t),
                        void *ctx, PfReplyStats *);
+/* The tokens before the first user message: tools, system prompt and effort. 0 if there is none. */
+size_t pf_ink_system_end(const PfInk *, const int32_t *ids, size_t n);
+/* One assistant message as the template renders it (tests' canned replies); the length, 0 if it does not fit. */
+size_t pf_ink_render_reply(PfInk *, const Qwen4Json *message, int32_t *out, size_t cap);
 /* messages[k+1..) rendered after out[0..n), which ends with the exact tokens of messages[k] (an
  * assistant reply; one that was cut is closed first). The prompt's length, 0 if it does not fit. */
 size_t pf_ink_render_after(PfInk *, const Qwen4Json *messages, size_t k, int32_t *out, size_t n, size_t cap);
