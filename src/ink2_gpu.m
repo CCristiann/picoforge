@@ -421,15 +421,18 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
         struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t, t_first, stride; } aa = {
             heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim, e->t, 0, 0};
         /* pass 1 keeps the scores for pass 2 in the experts' regions (act and ypair, free here): as
-         * many tokens at a time as fit; under 256 they are formed twice instead
-         * (PICOFORGE_INK2_SCORES_MIN sets that number: huge = always twice) */
-        uint32_t keys = g->pos + e->t, step = e->t;
+         * many tokens at a time as fit, but at least 128 (fewer are too few threadgroups): then only
+         * the first keys' scores are kept, the others formed twice. Keeping under 40% of them costs
+         * more than it saves (60K keys): then all the tokens go together, keeping what fits.
+         * PICOFORGE_INK2_SCORES_MIN, a multiple of 32, replaces 128 */
+        uint32_t keys = g->pos + e->t, step = (e->t + 31) / 32 * 32;      /* whole tiles */
         if (!full && keys > c->window + 31) keys = c->window + 31;      /* a 32-token tile's keys */
-        uint32_t stride = (keys + 63) / 64 * 64;
-        size_t fit = (r->logits - r->act) / ((size_t)heads * stride) / 32 * 32;
-        if (fit && fit >= tile_rows("PICOFORGE_INK2_SCORES_MIN", min_u(e->t, 256))) {
-            aa.stride = stride;
-            if (fit < step) step = (uint32_t)fit;
+        aa.stride = (keys + 63) / 64 * 64;
+        size_t room = r->logits - r->act, fit = room / ((size_t)heads * aa.stride) / 32 * 32;
+        if (fit < step) {
+            uint32_t few = max_u((uint32_t)fit, min_u(step, tile_rows("PICOFORGE_INK2_SCORES_MIN", 128)));
+            if (5 * (room / ((size_t)heads * few)) >= 2 * (size_t)keys) step = few;
+            aa.stride = min_u(aa.stride, (uint32_t)(room / ((size_t)heads * step) / 64 * 64));
         }
         Buf mb[8] = {ab[0], ab[1], ab[2], ab[3], ab[4], ab[5], ab[6], A(g, r->act)};
         for (; aa.t_first < e->t; aa.t_first += step) {

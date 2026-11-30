@@ -776,8 +776,10 @@ kernel void ink2_embed_t(device const ushort *table [[buffer(0)]], device const 
  * accumulator needs rescaling inside the cooperative tensors (whose element -> row map is not
  * exposed): pass 1 forms S = Q K^T with matmul2d (FP32 operands), adds the relative bias, masks,
  * keeps each row's max and sum (starting from the sink: logit sink, value 0) and writes S to
- * `scores`; pass 2 reads S back (or forms it again when it does not fit), P = exp(S - max) / sum,
- * and accumulates O = P V with matmul2d. The softmax and the bias run on the threads, 4 per row. head_dim <= 128 is
+ * `scores`; pass 2 reads S back (or forms it again past the keys that fit), P = exp(S - max) / sum,
+ * and accumulates O = P V with matmul2d. The softmax and the bias run on the threads, 4 per row.
+ * Whole, contiguous chunks of keys and values are read in place; the others go through `kvs` (8 KB:
+ * more threadgroup memory makes the kernel slower). head_dim <= 128 is
  * staged 64 dims at a time (zero-padded), so 16-wide fixture heads take the same path. */
 #define AQ 32u
 #define AK 64u
@@ -790,8 +792,8 @@ using Ink2MmQK = mpp::tensor_ops::matmul2d<
                                          mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
     execution_simdgroups<4>>;
 
-/* t_first: the dispatch's first token; stride: room for each row's scores (keys, a multiple of AK),
- * 0 = none, form them again in pass 2 */
+/* t_first: the dispatch's first token; stride: the keys (from the tile's first, a multiple of AK)
+ * whose scores each row keeps; the others' are formed again in pass 2 */
 struct AttnMmArgs { uint heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t, t_first, stride; };
 
 static inline float4 bf16x4(ushort4 v) { return as_type<float4>(uint4(v) << 16); }
@@ -819,20 +821,18 @@ static inline void ink2_scores(device const float *q, device const float *kc, de
         }
         acc.store(ts);
     } else {
-    auto tk = tensor(kvs, dextents<int32_t, 2>(64, AK));
+    auto tk = tensor(kvs, dextents<int32_t, 2>(32, AK));
     auto acc = mm.get_destination_cooperative_tensor<decltype(tq), decltype(tk), float>();
     for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    for (uint d0 = 0; d0 < a.head_dim; d0 += 64) {
-        for (uint i = tid; i < AK * 64; i += 128) {
-            uint r = i / 64, c = i % 64;
+    for (uint d0 = 0; d0 < a.head_dim; d0 += 32) {
+        for (uint i = tid; i < AK * 32; i += 128) {
+            uint r = i / 32, c = i % 32;
             kvs[i] = r < nk && d0 + c < a.head_dim ? kc[ulong((c0 + r) % a.cap) * kv + ulong(grp) * a.head_dim + d0 + c] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint kk = 0; kk < 64 && d0 + kk < a.head_dim; kk += 32) {
-            auto sq = tq.slice(int(d0 + kk), 0);
-            auto sk = tk.slice(int(kk), 0);
-            mm.run(sq, sk, acc);
-        }
+        auto sq = tq.slice(int(d0), 0);
+        auto sk = tk.slice(0, 0);
+        mm.run(sq, sk, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     acc.store(ts);
@@ -875,7 +875,7 @@ kernel void ink2_attend_mm(device const float *q [[buffer(0)]], device const flo
                            constant AttnMmArgs &a [[buffer(8)]],
                            uint2 tg [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]]) {
     threadgroup float4 sp4[AQ * AK / 4];
-    threadgroup float kvs[AK * 64], rel_s[AQ * 16], row_m[AQ], row_l[AQ];
+    threadgroup float kvs[AK * 32], rel_s[AQ * 16], row_m[AQ], row_l[AQ];
     threadgroup float *sp = (threadgroup float *)sp4;
     uint tid = tid2.x, h = tg.x, t0 = a.t_first + tg.y * AQ;
     if (t0 >= a.t) return;
@@ -894,7 +894,7 @@ kernel void ink2_attend_mm(device const float *q [[buffer(0)]], device const flo
     for (uint c0 = lo; c0 <= last; c0 += AK) {
         uint nk = min(AK, last + 1 - c0);
         ink2_scores(q, kc, bank, a, h, t0, mt, c0, nk, kvs, sp, rel_s, tid);
-        if (a.stride)
+        if (c0 - lo < a.stride)
             for (uint i = tid; i < AQ * AK / 4; i += 128) kept[ulong(c0 - lo) * AQ / 4 + i] = sp4[i];
         float cm = -INFINITY;
         for (uint col = part; col < AK; col += 4) cm = max(cm, sp[r * AK + col]);
@@ -910,33 +910,42 @@ kernel void ink2_attend_mm(device const float *q [[buffer(0)]], device const flo
     }
     /* pass 2: O = P V, P normalized with the final max and sum */
     auto tp = tensor(sp, dextents<int32_t, 2>(AK, AQ));
-    auto tv = tensor(kvs, dextents<int32_t, 2>(64, AK));
+    auto tv = tensor(kvs, dextents<int32_t, 2>(64, 32));
     Ink2MmNT mm;
     auto o0 = mm.get_destination_cooperative_tensor<decltype(tp), decltype(tv), float>();
     auto o1 = mm.get_destination_cooperative_tensor<decltype(tp), decltype(tv), float>();
     for (uint16_t i = 0; i < o0.get_capacity(); i++) if (o0.is_valid_element(i)) { o0[i] = 0.0f; o1[i] = 0.0f; }
     for (uint c0 = lo; c0 <= last; c0 += AK) {
         uint nk = min(AK, last + 1 - c0);
-        if (a.stride) {
+        if (c0 - lo < a.stride) {
             for (uint i = tid; i < AQ * AK / 4; i += 128) sp4[i] = kept[ulong(c0 - lo) * AQ / 4 + i];
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else ink2_scores(q, kc, bank, a, h, t0, mt, c0, nk, kvs, sp, rel_s, tid);
         float m = row_m[r], inv_l = 1.0f / row_l[r];
         for (uint col = part; col < AK; col += 4) sp[r * AK + col] = exp(sp[r * AK + col] - m) * inv_l;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint d0 = 0; d0 < a.head_dim; d0 += 64) {
-            for (uint i = tid; i < AK * 64; i += 128) {
-                uint kr = i / 64, c = i % 64;
-                kvs[i] = kr < nk && d0 + c < a.head_dim ? vc[ulong((c0 + kr) % a.cap) * kv + ulong(grp) * a.head_dim + d0 + c] : 0.0f;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        bool whole = nk == AK && c0 % a.cap + AK <= a.cap && a.head_dim % 64 == 0;
+        auto dv = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+            (device float *)(vc + ulong(c0 % a.cap) * kv + ulong(grp) * a.head_dim), dextents<int32_t, 2>(int(a.head_dim), AK),
+            array<int32_t, 2>({1, int(kv)}));
+        for (uint d0 = 0; d0 < a.head_dim; d0 += 64)
             for (uint kk = 0; kk < AK; kk += 32) {
                 auto spp = tp.slice(int(kk), 0);
-                auto svv = tv.slice(0, int(kk));
+                if (whole) {
+                    auto svv = dv.slice(int(d0), int(kk));
+                    if (d0 == 0) mm.run(spp, svv, o0); else mm.run(spp, svv, o1);
+                    continue;
+                }
+                for (uint i = tid; i < 32 * 64; i += 128) {
+                    uint kr = kk + i / 64, c = i % 64;
+                    kvs[i] = kr < nk && d0 + c < a.head_dim ? vc[ulong((c0 + kr) % a.cap) * kv + ulong(grp) * a.head_dim + d0 + c] : 0.0f;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                auto svv = tv.slice(0, 0);
                 if (d0 == 0) mm.run(spp, svv, o0); else mm.run(spp, svv, o1);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     /* O through threadgroup memory (sp is free now), valid rows and dims only */
     for (uint d0 = 0; d0 < a.head_dim; d0 += 64) {
