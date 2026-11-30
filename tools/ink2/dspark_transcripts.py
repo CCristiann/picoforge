@@ -1,10 +1,11 @@
 """dspark_transcripts.py — generations of Inkling 2 Mini for dspark_accept.py.
 
-  python -I tools/ink2/dspark_transcripts.py OUT.json [--new 224]
+  python -I tools/ink2/dspark_transcripts.py OUT.json [--new 224] [--only NAME[,NAME]]
 
 Six prompts of different kinds, each answered greedily and at temperature 1 (the chat's default,
 seed 1), through `pf --token-ids`: real weights, one run at a time under the GPU lock, so on AC
-power. Drafters are judged by kind: they can help on code and repeated text and not in chat.
+power. Drafters are judged by kind: they can help on code and repeated text and not in chat. The model reasons first, even at effort 0: use enough
+tokens for the answer to appear (dspark_accept.py splits the two).
 """
 from __future__ import annotations
 
@@ -39,10 +40,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out", type=Path)
     ap.add_argument("--new", type=int, default=224)
+    ap.add_argument("--only", help="prompt names, separated by commas")
     a = ap.parse_args()
     a.out.parent.mkdir(parents=True, exist_ok=True)
     out = []
     for name, (prompt, effort) in PROMPTS.items():
+        if a.only and name not in a.only.split(","):
+            continue
         for mode, flags in (("greedy", ["--temp", "0"]), ("sampled", ["--temp", "1", "--seed", "1"])):
             with tempfile.TemporaryDirectory() as d:
                 ids = Path(d) / "ids.json"

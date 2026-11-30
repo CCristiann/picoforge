@@ -113,6 +113,24 @@ so the large kernels are near the limit of plain decoding. What is left is readi
 (8-bit dense weights would be a model change) or speculating: the checkpoint has a 0.64 GB drafter
 (DSpark) that others report faster on code and repeated text and slower in chat.
 
+DSpark, before any Metal code (2026-11-30, on battery): the checkpoint's drafter now has an FP32
+reference (`tools/ink2/dspark.py`), and its acceptance is measured on 12 real generations
+(`bench/ink2/dspark_20261130`). No official module exists to compare with, but the first draft is
+accepted 46-90% of the time, so its equations are close to right. Of 7 drafts the model accepts 6-7
+where it copies its input (code edits, corrections), 3-4 in new code and on a maths problem, and
+about 1 in chat. The model reasons first even at effort 0: the first edit and correction generations
+ended inside the reasoning, so they measured something else. They are longer now, and reasoning and
+answers are counted apart.
+
+Verifying a block is the problem. Blocks of T > 1 use the prefill kernels: 4 tokens cost 5.0 plain
+tokens, so today DSpark would gain only on copied text, with 7 drafts. A kernel that reads the packed
+dense weights once for several tokens takes 2% longer for 4 tokens than for 1, and 7% for 6, with the
+same bits as one token at a time (synthetic weights). Four consecutive tokens need about 19 distinct
+experts per layer application, not 32. With those and a guess for the rest, a cost model gives 1.8-2.8x
+on edits and corrections, 1.5-2.0x on new code and about 0.8-1.1x in chat, where DSpark would have to
+turn itself off. No real speedup has been measured. Next: a decode path for a few tokens at once, with
+the bits of the single-token path, measured on the real weights before the rest is written.
+
 ## pf-server on main, a coherence pass (2026-11-25)
 
 pf-server had stayed on its branch since 11-21, and its old binary broke when the Code5 file

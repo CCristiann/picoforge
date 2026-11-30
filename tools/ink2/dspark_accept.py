@@ -8,7 +8,8 @@ target's states. At every generated token the drafter proposes up to 7 tokens gr
 drafts equal to the transcript up to the first difference are the accepted ones: for a greedy
 transcript, as plain greedy decoding; for a sampled one, as a verifier that samples the target and
 keeps a draft equal to its sample (qwen4_sample.h). Then whole generations are replayed with K = 1
-to 7 drafts per round. Real weights: run it under tools/qwen4_gpu_lock.py.
+to 7 drafts per round. The model reasons before it answers, and the two are very different texts:
+answer_at is where the answer starts among the generated tokens (null: it never does). Real weights: run it under tools/qwen4_gpu_lock.py.
 """
 from __future__ import annotations
 
@@ -49,7 +50,7 @@ def rounds(accept, first, last, k):
     return n
 
 
-def measure(w, drafter, t):
+def measure(w, drafter, t, text_id):
     ids, first, trace, final = t["ids"], t["prompt"], [], []
     began = time.time()
     logits = reference.forward(w, ids, trace=trace, final=final)
@@ -62,7 +63,9 @@ def measure(w, drafter, t):
     for p in range(first, last):
         accept[p], probs[p] = accepted(drafter, ctx, ids, p, limit)
     whole = [p for p in accept if p + limit <= last]           # positions where all the drafts can be compared
-    out = {"name": t["name"], "prompt": first, "generated": len(ids) - first, "reference_top1": agree,
+    generated = ids[first:]
+    out = {"name": t["name"], "prompt": first, "generated": len(generated), "reference_top1": agree,
+           "answer_at": generated.index(text_id) if text_id in generated else None,
            "reference_s": round(ref_s, 1), "total_s": round(time.time() - began, 1),
            "accept_at_least": [sum(accept[p] >= j for p in whole) / max(1, len(whole)) for j in range(1, limit + 1)],
            "mean_accepted": sum(accept[p] for p in whole) / max(1, len(whole)),
@@ -85,9 +88,11 @@ def main() -> None:
     target = dspark.Target(embed, w.get("output.weight"), cfg.logit_softcap)
     mtp = dspark.Config(json.loads((a.model_dir / "config.json").read_text())["mtp_config"])
     drafter = dspark.Drafter(dspark.load(a.model_dir / "mtp.safetensors"), mtp, target)
+    added = json.loads((a.model_dir / "tokenizer.json").read_text())["added_tokens"]
+    text_id = next(t["id"] for t in added if t["content"] == "<|content_text|>")
     results = []
     for t in json.loads(a.transcripts.read_text()):
-        r = measure(w, drafter, t)
+        r = measure(w, drafter, t, text_id)
         results.append(r)
         a.out.write_text(json.dumps(results))
         print(f"{r['name']}: {r['generated']} tokens, reference agrees {100 * r['reference_top1']:.1f}%, accepted per block "
