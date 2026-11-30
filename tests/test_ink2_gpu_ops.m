@@ -14,7 +14,7 @@ typedef struct { uint32_t type, rows, cols, k; uint64_t expert_bytes; float gate
 typedef struct { uint32_t t, n, k, wtype, x_stride, y_stride; } GemmArgs;
 typedef struct { uint32_t t, experts, k; float scale; } RouterBatchArgs;
 typedef struct { uint32_t pairs, experts, tile_rows; } GroupArgs;
-typedef struct { uint32_t type, n, k, experts, kslots; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
+typedef struct { uint32_t type, n, k, experts, tile_rows; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
 typedef struct { uint32_t t, n, k; } CombineArgs;
 
 
@@ -123,6 +123,123 @@ static void check_packed_edges(void) {
     if (!ink2_pack_fits(&w)) { printf("packed edge cases: the matrix does not fit FAIL\n"); failures++; return; }
     size_t raw = check_packed("edge cases", &w, wb, 0, x);
     if (!raw || raw == ink2_pack_head_bytes(&w)) { printf("packed edge cases: only one kind of block FAIL\n"); failures++; }
+}
+
+/* The grouped experts of `pairs` (token, slot) pairs, k per token, as the engine runs them: grouping,
+ * the gathered inputs (through `out`), gate+up and down with every tile size (tile 0) or one. */
+typedef struct { id<MTLBuffer> gw, gf, dw, df; NSUInteger g, gfo, d, dfo; uint64_t gbytes, dbytes; } ExpertWeights;
+static void grouped(const Ink2Config *c, const Ink2Layer *y, const ExpertWeights *w, uint32_t pairs, uint32_t k, uint32_t tile,
+                    id<MTLBuffer> ids, id<MTLBuffer> x, id<MTLBuffer> where, id<MTLBuffer> out) {
+    uint32_t H = c->hidden, F = c->ffn, E = c->experts;
+    id<MTLBuffer> grp = [dev newBufferWithLength:(size_t)5 * (E + 1) * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ord = [dev newBufferWithLength:pairs * 4 options:MTLResourceStorageModeShared], act = floats(NULL, (size_t)pairs * F);
+    ExpertWeights e = *w;
+    GroupArgs gra = {pairs, E, tile};
+    run(kernel_pipe("ink2_group"), ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setBuffer:ids offset:0 atIndex:0]; [enc setBuffer:grp offset:0 atIndex:1];
+        [enc setBuffer:ord offset:0 atIndex:2]; [enc setBuffer:where offset:0 atIndex:3]; [enc setBytes:&gra length:sizeof gra atIndex:4];
+    }, MTLSizeMake(1, 1, 1), 128);
+    CombineArgs ga = {pairs / k, H, k};
+    run(kernel_pipe("ink2_gather"), ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:ord offset:0 atIndex:1];
+        [enc setBuffer:out offset:0 atIndex:2]; [enc setBytes:&ga length:sizeof ga atIndex:3];
+    }, MTLSizeMake(H / 4, pairs, 1), 1);
+    ExpertGemmArgs ua = {y->gate_up.type, 2 * F, H, E, tile, e.gbytes, c->gate_softcap, c->up_softcap};
+    ExpertGemmArgs da = {y->down.type, H, F, E, tile, e.dbytes, c->gate_softcap, c->up_softcap};
+    for (int down = 0; down < 2; down++) {
+        if (down) for (size_t i = 0; i < (size_t)pairs * H; i++) ((float *)out.contents)[i] = NAN;   /* a row no tile writes */
+        for (uint32_t m = 64; m >= 8; m /= 2) {
+            uint32_t tiles = ((uint32_t *)grp.contents)[(m == 64 ? 2 : m == 32 ? 3 : m == 16 ? 4 : 5) * (E + 1) - 1];
+            char name[40];
+            snprintf(name, sizeof name, "ink2_%s_direct%u", down ? "down" : "gate_up", m);
+            if (tiles) run(kernel_pipe(name), ^(id<MTLComputeCommandEncoder> enc) {
+                [enc setBuffer:down ? e.dw : e.gw offset:down ? e.d : e.g atIndex:0];
+                [enc setBuffer:down ? (e.df ? e.df : e.dw) : e.gf ? e.gf : e.gw offset:down ? e.dfo : e.gfo atIndex:1];
+                [enc setBuffer:grp offset:0 atIndex:2]; [enc setBuffer:down ? act : out offset:0 atIndex:3];
+                [enc setBuffer:down ? out : act offset:0 atIndex:4]; [enc setBytes:down ? &da : &ua length:sizeof ua atIndex:5];
+            }, MTLSizeMake(((down ? H : F) + 63) / 64, tiles + 1, 1), 128);       /* one past the last must do nothing */
+        }
+    }
+}
+
+/* Experts with every kind of row count for the mixed tiles: the same bits as with one tile size. */
+static void check_tiles(const Ink2Config *c, const Ink2Layer *y, const ExpertWeights *w) {
+    static const uint32_t counts[] = {1, 8, 9, 16, 17, 32, 33, 40, 41, 48, 49, 63, 64, 65, 97, 113};
+    enum { N = sizeof counts / sizeof *counts };
+    for (uint32_t from = 0; from < N; from += 8) {
+        uint32_t pairs = 0, left[8];
+        for (uint32_t i = 0; i < 8; i++) pairs += left[i] = counts[from + i];
+        id<MTLBuffer> ids = [dev newBufferWithLength:pairs * sizeof(int) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> where = [dev newBufferWithLength:pairs * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> x = floats(NULL, (size_t)pairs * c->hidden), out[5];
+        for (uint32_t p = 0; p < pairs; p++) {                       /* one expert per token, interleaved */
+            uint32_t e = (uint32_t)rand() % 8;
+            while (!left[e]) e = (e + 1) % 8;
+            left[e]--;
+            ((int *)ids.contents)[p] = (int)e;
+        }
+        for (size_t i = 0; i < (size_t)pairs * c->hidden; i++) ((float *)x.contents)[i] = (float)(rand() % 2001 - 1000) / 1000.0f;
+        size_t bytes = (size_t)pairs * c->hidden * sizeof(float);
+        int same = 1;
+        for (int v = 0; v < 5; v++) {
+            out[v] = floats(NULL, (size_t)pairs * c->hidden);
+            grouped(c, y, w, pairs, 1, v ? 4u << v : 0, ids, x, where, out[v]);        /* mixed, then 8, 16, 32, 64 */
+            if (v) same = same && !memcmp(out[0].contents, out[v].contents, bytes);
+        }
+        const float *o = out[0].contents;
+        for (size_t i = 0; i < (size_t)pairs * c->hidden; i++) same = same && isfinite(o[i]);
+        printf("expert tiles, %u to %u rows (%s): %s\n", counts[from], counts[from + 7], y->gate_up.type == INK2_NVFP4 ? "NVFP4" : "MXFP8",
+               same ? "the same bits ok" : "other bits FAIL");
+        failures += !same;
+    }
+}
+
+/* The prefill attention (wide heads, whole key chunks read in place: the fixture's 16-wide heads take
+ * neither path) against the simple kernel, with the ring wrapping and bias extents that end inside a
+ * group of 4 keys. Keeping the scores, in one dispatch or in batches, must not change a bit. */
+static void check_attention(void) {
+    enum { HEADS = 6, KV = 2, HD = 64, T = 70, REL = 5, AQ_ = 32 };
+    struct { uint32_t pos0, window, full, cap, extent; } cases[] = {
+        {0, 200, 0, 300, 200}, {250, 200, 0, 300, 200}, {517, 201, 0, 300, 201}, {190, 0, 1, 300, 99}, {0, 0, 1, 70, 33}};
+    for (size_t n = 0; n < sizeof cases / sizeof *cases; n++) {
+        uint32_t pos0 = cases[n].pos0, cap = cases[n].cap, full = cases[n].full, ext = cases[n].extent;
+        size_t nq = (size_t)T * HEADS * HD, nk = (size_t)cap * KV * HD, nb = (size_t)REL * ext;
+        id<MTLBuffer> b[7] = {floats(NULL, nq), floats(NULL, nk), floats(NULL, nk), floats(NULL, (size_t)T * HEADS * REL),
+                              [dev newBufferWithLength:nb * 2 options:MTLResourceStorageModeShared], floats(NULL, T * HEADS), nil};
+        size_t lens[4] = {nq, nk, nk, (size_t)T * HEADS * REL};
+        for (int j = 0; j < 4; j++)
+            for (size_t i = 0; i < lens[j]; i++) ((float *)b[j].contents)[i] = (float)(rand() % 2001 - 1000) / 1000.0f;
+        for (size_t i = 0; i < nb; i++) ((uint16_t *)b[4].contents)[i] = (uint16_t)((rand() & 1) << 15 | (124 + rand() % 4) << 7 | (rand() & 127));
+        for (int i = 0; i < T * HEADS; i++) ((float *)b[5].contents)[i] = (float)(rand() % 100) / 100.0f;
+        uint32_t keys = pos0 + T;
+        if (!full && keys > cases[n].window + AQ_ - 1) keys = cases[n].window + AQ_ - 1;
+        uint32_t room = (keys + 63) / 64 * 64;
+        id<MTLBuffer> kept = floats(NULL, (size_t)(T + AQ_) * HEADS * room);
+        id<MTLBuffer> outs[4];
+        for (int v = 0; v < 4; v++) {             /* 0: simple; 1: scores twice; 2: kept; 3: kept, 32 tokens at a time */
+            outs[v] = floats(NULL, nq);
+            struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t, t_first, stride; } a = {
+                HEADS, KV, HD, pos0, cases[n].window, full, cap, ext, REL, T, 0, v > 1 ? room : 0};
+            uint32_t step = v == 3 ? AQ_ : T;
+            id<MTLBuffer> __strong *in = b, out = outs[v];     /* blocks cannot capture arrays */
+            for (; a.t_first < T; a.t_first += step) {
+                uint32_t left = T - a.t_first, tiles = ((left < step ? left : step) + AQ_ - 1) / AQ_;
+                run(kernel_pipe(v ? "ink2_attend_mm" : "ink2_attend_t"), ^(id<MTLComputeCommandEncoder> enc) {
+                    for (NSUInteger j = 0; j < 6; j++) [enc setBuffer:in[j] offset:0 atIndex:j];
+                    [enc setBuffer:out offset:0 atIndex:6];
+                    if (v) [enc setBuffer:kept offset:0 atIndex:7];
+                    [enc setBytes:&a length:v ? sizeof a : sizeof a - 3 * sizeof(uint32_t) atIndex:v ? 8 : 7];
+                }, MTLSizeMake(HEADS, v ? tiles : T, 1), v ? 128 : HD);
+                if (!v) break;
+            }
+        }
+        char what[80];
+        snprintf(what, sizeof what, "attention %s pos %u extent %u", full ? "full" : "sliding", pos0, ext);
+        report(what, outs[1].contents, outs[0].contents, nq);
+        int same = !memcmp(outs[1].contents, outs[2].contents, nq * sizeof(float)) && !memcmp(outs[1].contents, outs[3].contents, nq * sizeof(float));
+        printf("%-44s kept scores: %s\n", what, same ? "the same bits ok" : "other bits FAIL");
+        failures += !same;
+    }
 }
 
 int main(int argc, char **argv) {
@@ -279,34 +396,18 @@ int main(int argc, char **argv) {
                 id<MTLBuffer> bias = weight(bname, &boff);
                 id<MTLBuffer> lb = floats(logit, (size_t)T2 * E), xb2 = floats(xt, (size_t)T2 * H);
                 id<MTLBuffer> idb2 = [dev newBufferWithLength:T2 * K * sizeof(int) options:MTLResourceStorageModeShared];
-                id<MTLBuffer> wb2 = floats(NULL, (size_t)T2 * K), grp = [dev newBufferWithLength:(2 * E + 2) * 4 options:MTLResourceStorageModeShared];
-                id<MTLBuffer> ord = [dev newBufferWithLength:T2 * K * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> wb2 = floats(NULL, (size_t)T2 * K);
                 id<MTLBuffer> whr = [dev newBufferWithLength:T2 * K * 4 options:MTLResourceStorageModeShared];
-                id<MTLBuffer> actb2 = floats(NULL, (size_t)T2 * K * F), yb2 = floats(NULL, (size_t)T2 * K * H), outb2 = floats(NULL, (size_t)T2 * H);
+                id<MTLBuffer> yb2 = floats(NULL, (size_t)T2 * K * H), outb2 = floats(NULL, (size_t)T2 * H);
                 RouterBatchArgs ra = {T2, E, K, c->route_scale};
                 run(kernel_pipe("ink2_router_batch"), ^(id<MTLComputeCommandEncoder> enc) {
                     [enc setBuffer:lb offset:0 atIndex:0]; [enc setBuffer:bias offset:boff atIndex:1];
                     [enc setBuffer:idb2 offset:0 atIndex:2]; [enc setBuffer:wb2 offset:0 atIndex:3]; [enc setBytes:&ra length:sizeof ra atIndex:4];
                 }, MTLSizeMake((T2 + 63) / 64, 1, 1), 64);
-                for (uint32_t tile = 8; tile <= 64; tile *= 2) {
-                    GroupArgs gra = {T2 * K, E, tile};
-                    run(kernel_pipe("ink2_group"), ^(id<MTLComputeCommandEncoder> enc) {
-                        [enc setBuffer:idb2 offset:0 atIndex:0]; [enc setBuffer:grp offset:0 atIndex:1];
-                        [enc setBuffer:ord offset:0 atIndex:2]; [enc setBuffer:whr offset:0 atIndex:3]; [enc setBytes:&gra length:sizeof gra atIndex:4];
-                    }, MTLSizeMake(1, 1, 1), 128);
-                    uint32_t tiles = ((uint32_t *)grp.contents)[2 * E + 1];
-                    ExpertGemmArgs gga = {y->gate_up.type, 2 * F, H, E, K, gbytes, c->gate_softcap, c->up_softcap};
-                    run(kernel_pipe(tile == 8 ? "ink2_expert_gate_up_batch8" : tile == 16 ? "ink2_expert_gate_up_batch16" : tile == 64 ? "ink2_expert_gate_up_batch64" : "ink2_expert_gate_up_batch"), ^(id<MTLComputeCommandEncoder> enc) {
-                        [enc setBuffer:gw offset:goff atIndex:0]; [enc setBuffer:(gf ? gf : gw) offset:(gf ? foff : 0) atIndex:1];
-                        [enc setBuffer:grp offset:0 atIndex:2]; [enc setBuffer:ord offset:0 atIndex:3]; [enc setBuffer:xb2 offset:0 atIndex:4];
-                        [enc setBuffer:actb2 offset:0 atIndex:5]; [enc setBytes:&gga length:sizeof gga atIndex:6];
-                    }, MTLSizeMake((F + 63) / 64, tiles, 1), 128);
-                    ExpertGemmArgs dga = {y->down.type, H, F, E, K, dbytes, c->gate_softcap, c->up_softcap};
-                    run(kernel_pipe(tile == 8 ? "ink2_expert_down_batch8" : tile == 16 ? "ink2_expert_down_batch16" : tile == 64 ? "ink2_expert_down_batch64" : "ink2_expert_down_batch"), ^(id<MTLComputeCommandEncoder> enc) {
-                        [enc setBuffer:dw offset:doff atIndex:0]; [enc setBuffer:(df ? df : dw) offset:(df ? fdoff : 0) atIndex:1];
-                        [enc setBuffer:grp offset:0 atIndex:2]; [enc setBuffer:actb2 offset:0 atIndex:3]; [enc setBuffer:yb2 offset:0 atIndex:4];
-                        [enc setBytes:&dga length:sizeof dga atIndex:5];
-                    }, MTLSizeMake((H + 63) / 64, tiles, 1), 128);
+                ExpertWeights ew = {gw, gf, dw, df, goff, gf ? foff : goff, doff, df ? fdoff : doff, gbytes, dbytes};
+                for (uint32_t size = 4; size <= 64; size *= 2) {
+                    uint32_t tile = size == 4 ? 0 : size;                  /* 0: the engine's mixed sizes */
+                    grouped(c, y, &ew, T2 * K, K, tile, idb2, xb2, whr, yb2);
                     CombineArgs cba = {T2, H, K};
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -318,10 +419,12 @@ int main(int argc, char **argv) {
                     snprintf(what, sizeof what, "blocked MoE tile %u T=%u layer %u (%s)", tile, T2, i, y->gate_up.type == INK2_NVFP4 ? "NVFP4" : "MXFP8");
                     report(what, outb2.contents, want, (size_t)T2 * H);
                 }
+                check_tiles(c, y, &ew);
                 free(xt); free(logit); free(want); free(g2); free(a2); free(e2);
             }
         }
         check_packed_edges();
+        check_attention();
         gpu_weights_close(store);
         ink2_model_close(&m);
         free(x); free(cpu);

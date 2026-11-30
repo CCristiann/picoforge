@@ -2,6 +2,27 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: new prompts prefill 1.4x faster, with the same bits (2026-11-30)
+
+The wait left in opencode is a new prompt's first read. `PICOFORGE_INK2_PROFILE=1` now gives the GPU
+time of each stage, from one command buffer per stage (skipping a kernel, as before, changes the
+routing). Attention was the furthest from its products' time: it formed Q K^T twice. Now the first
+pass keeps the scores in the experts' regions, free at that point; the relative bias reads 4 keys at
+a time and whole key chunks are read in place: 1163 -> 448 ms of a 2048-token block. The dense and
+expert GEMMs read x and write y in place. A tile of expert rows costs 10.5 us for its weights plus
+1.5 us per row, empty or not, so the rows are split in tiles of 64, 32, 16 and 8: that predicted
+-12% for gate + up, and -12% is what it gave. The convs had 2304 threads, each walking 2048 tokens;
+runs of 64 tokens took the post convs from 163 to 25 ms. Alternating pairs: 365 -> 509 tok/s on 3668
+tokens (6 of 6), chat messages 1.05x (14 tokens) to 1.33x (538), 24K tokens 1.36x. Every step kept the
+bits on the real weights. The tiny fixture could not see some of the new code: 16-wide heads, and
+40 tokens where the convs work in runs of 64. A kernel test and a 150-token test now cover it; the
+first version of that test missed one of three planted bugs (nothing read the history after the
+short last block), so it also runs blocks of 2. Negative: one weight tile filled twice, +4%
+(`bench/ink2/prefill_20261130`).
+
+**Next:** the GEMMs are at about 75-80% of the FP32 peak. What is left: full-layer attention in long
+contexts (45% of a block at 24K tokens), and half operands (other bits: the human decides).
+
 ## pf-server: opencode no longer rereads everything; a log that says why (2026-11-30)
 
 With Inkling, opencode waited ~14 s at every step: the server read the whole conversation again. A

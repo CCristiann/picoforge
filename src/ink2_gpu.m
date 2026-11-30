@@ -23,7 +23,7 @@
 
 typedef struct { id<MTLBuffer> b; NSUInteger off; } Buf;
 typedef struct { uint32_t type, rows, cols, k; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertArgs;
-typedef struct { uint32_t type, n, k, experts, kslots; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
+typedef struct { uint32_t type, n, k, experts, tile_rows; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
 
 /* activation regions, in floats from the start of `act`; each holds T_max rows */
 typedef struct {
@@ -67,6 +67,10 @@ struct Ink2Gpu {
     const char *pnames[64];
     void *pstates[64];
     size_t npipes;
+    /* PICOFORGE_INK2_PROFILE: GPU time per stage (kernel, and the weight of a dense product) */
+    bool profile;
+    const char *weight;                          /* the last W() name, for the stage's label */
+    NSMutableDictionary<NSString *, NSMutableArray<id<MTLCommandBuffer>> *> *stages;
 };
 
 static size_t pad16(size_t n) { return (n + 15) / 16 * 16; }
@@ -129,6 +133,7 @@ static int fail(char *err, size_t cap, const char *fmt, ...) {
 }
 
 static uint32_t max_u(uint32_t a, uint32_t b) { return a > b ? a : b; }
+static uint32_t min_u(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
 #define DSPLIT 256u              /* ink2.metal: keys per threadgroup of the decode attention */
 
@@ -157,9 +162,30 @@ static void carve(const Ink2Config *c, uint32_t t, uint32_t blocks, size_t steps
 /* A concurrent compute encoder: dispatches only wait on each other at barriers. fence() follows
  * every dispatch (the serial semantics) except inside a parallel group, which the code opens around
  * dispatches that read the same inputs and write disjoint outputs, and closes with one barrier. */
-typedef struct { Ink2Gpu *g; id<MTLComputeCommandEncoder> enc; uint32_t t; int parallel; } Enc;
+typedef struct { Ink2Gpu *g; id<MTLComputeCommandEncoder> enc; uint32_t t; int parallel; id<MTLCommandBuffer> cb; NSString *label; } Enc;
 
-static void fence(Enc *e) { if (!e->parallel) [e->enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+static Enc enc_open(Ink2Gpu *g, uint32_t t) {
+    id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+    return (Enc){g, [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent], t, 0, cb, nil};
+}
+/* Profile: a stage (what runs between two barriers) is a command buffer of its own, so its GPU time
+ * can be read. A whole run is slower this way; the stages' sum is close to a normal block's time. */
+static void stage_end(Enc *e) {
+    Ink2Gpu *g = e->g;
+    [e->enc endEncoding];
+    [e->cb commit];
+    if (e->label) {
+        if (!g->stages[e->label]) g->stages[e->label] = [NSMutableArray array];
+        [g->stages[e->label] addObject:e->cb];
+    }
+    Enc next = enc_open(g, e->t);
+    e->enc = next.enc; e->cb = next.cb; e->label = nil;
+}
+static void fence(Enc *e) {
+    if (e->parallel) return;
+    if (e->g->profile) stage_end(e);
+    else [e->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
 static void parallel_begin(Enc *e) { e->parallel = 1; }
 static void parallel_end(Enc *e) { e->parallel = 0; fence(e); }
 
@@ -175,6 +201,7 @@ static uint64_t fnv(const char *s) {
 
 static Buf W(Ink2Gpu *g, const char *fmt, ...) {
     char name[128];
+    g->weight = fmt;
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(name, sizeof name, fmt, ap);
@@ -195,6 +222,10 @@ static id<MTLComputePipelineState> pipeline(Ink2Gpu *g, const char *kernel) {
 }
 
 static void bind(Enc *e, const char *kernel, int nbuf, const Buf *bufs, const void *args, size_t len) {
+    if (e->g->profile) {
+        if (!e->label) e->label = [NSString stringWithFormat:@"%s %s", kernel, e->g->weight ? e->g->weight : ""];
+        e->g->weight = NULL;
+    }
     [e->enc setComputePipelineState:pipeline(e->g, kernel)];
     for (int i = 0; i < nbuf; i++) [e->enc setBuffer:bufs[i].b offset:bufs[i].off atIndex:(NSUInteger)i];
     if (args) [e->enc setBytes:args length:len atIndex:(NSUInteger)nbuf];
@@ -212,9 +243,9 @@ static void elems(Enc *e, const char *kernel, size_t n, int nbuf, const Buf *buf
 }
 static void copy(Enc *e, Buf src, Buf dst, size_t n) { elems(e, "ink2_copy", n, 2, (Buf[]){src, dst}, 0); }
 
-/* The rows of a prefill tile. The GPU computes the empty rows of a tile too, so a short block takes
- * smaller tiles (14 tokens: GPU 284 ms with 64 dense and 32 expert rows, 156 ms with 16 and 8;
- * bench/ink2/l6_prefill_20261130). The result is the same bits. `env` overrides it (A/B). */
+/* The rows of a dense prefill tile. The GPU computes the empty rows of a tile too, so a short block
+ * takes smaller tiles, with the same bits (bench/ink2/l6_prefill_20261130); the experts' tiles mix
+ * sizes (ink2.metal tile_split). `env` overrides the default (A/B; also used for other numbers). */
 static uint32_t tile_rows(const char *env, uint32_t rows) {
     const char *v = getenv(env);
     return v ? (uint32_t)atoi(v) : rows;
@@ -242,7 +273,10 @@ static void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
         else
 {
             uint32_t m = tile_rows("PICOFORGE_INK2_DENSE_TILE", e->t <= 512 ? 16 : 64);
-            go(e, m == 16 ? "ink2_gemm16" : "ink2_gemm64", MTLSizeMake((shape->rows + 63) / 64, (e->t + m - 1) / m, 1), 128, 3,
+            /* K a multiple of 32: x and y in place; PICOFORGE_INK2_STAGED: always staged (A/B) */
+            int direct = shape->cols % 32 == 0 && !getenv("PICOFORGE_INK2_STAGED");
+            const char *kernel = direct ? (m == 16 ? "ink2_gemm16d" : "ink2_gemm64d") : m == 16 ? "ink2_gemm16" : "ink2_gemm64";
+            go(e, kernel, MTLSizeMake((shape->rows + 63) / 64, (e->t + m - 1) / m, 1), 128, 3,
                (Buf[]){w, x, y}, &a, sizeof a);
         }
     }
@@ -291,7 +325,7 @@ static void conv(Enc *e, Buf w, Buf dyn, Buf hist, Buf x, Buf out, Buf base, uin
     struct { uint32_t C, taps, head_dim, t, x_stride, out_stride, ring, pos0, cap, dynamic, dyn_stride, add; } a = {
         C, c->conv_taps, head_dim ? head_dim : 1, e->t, x_stride, C, (uint32_t)ring, e->g->pos, cap ? cap : 1, (uint32_t)dynamic,
         max_u(c->kv_heads, c->kv_heads_swa) * c->conv_taps, base.b != nil};
-    go(e, "ink2_conv_t", MTLSizeMake((C + 255) / 256, 1, 1), 256, 6,
+    go(e, "ink2_conv_t", MTLSizeMake((C + 255) / 256, (e->t + 63) / 64, 1), 256, 6,
        (Buf[]){w, dynamic ? dyn : w, hist, x, out, base.b ? base : x}, &a, sizeof a);
 }
 
@@ -384,11 +418,26 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
     int gated = 0;
     if (e->t > 1 && hd <= 128 && c->rel_dim <= 16 && !getenv("PICOFORGE_INK2_SIMPLE_ATTN")) {
         /* a block: Q K^T and P V on the Neural Accelerators, 32 tokens of one head per threadgroup */
-        struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t; } aa = {
-            heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim, e->t};
-        bind(e, "ink2_attend_mm", 7, ab, &aa, sizeof aa);
-        [e->enc dispatchThreadgroups:MTLSizeMake(heads, (e->t + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        fence(e);
+        struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t, t_first, stride; } aa = {
+            heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim, e->t, 0, 0};
+        /* pass 1 keeps the scores for pass 2 in the experts' regions (act and ypair, free here): as
+         * many tokens at a time as fit; under 256 they are formed twice instead
+         * (PICOFORGE_INK2_SCORES_MIN sets that number: huge = always twice) */
+        uint32_t keys = g->pos + e->t, step = e->t;
+        if (!full && keys > c->window + 31) keys = c->window + 31;      /* a 32-token tile's keys */
+        uint32_t stride = (keys + 63) / 64 * 64;
+        size_t fit = (r->logits - r->act) / ((size_t)heads * stride) / 32 * 32;
+        if (fit && fit >= tile_rows("PICOFORGE_INK2_SCORES_MIN", min_u(e->t, 256))) {
+            aa.stride = stride;
+            if (fit < step) step = (uint32_t)fit;
+        }
+        Buf mb[8] = {ab[0], ab[1], ab[2], ab[3], ab[4], ab[5], ab[6], A(g, r->act)};
+        for (; aa.t_first < e->t; aa.t_first += step) {
+            bind(e, "ink2_attend_mm", 8, mb, &aa, sizeof aa);
+            [e->enc dispatchThreadgroups:MTLSizeMake(heads, (min_u(step, e->t - aa.t_first) + 31) / 32, 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            fence(e);
+        }
     } else if (e->t == 1 && hd <= 128 && hd % 4 == 0 && c->rel_dim <= 16 && !getenv("PICOFORGE_INK2_SIMPLE_ATTN")) {
         /* decode: the keys split across threadgroups of 256, then merged with the sink */
         uint32_t lo = full ? 0 : (g->pos + 1 > c->window ? g->pos + 1 - c->window : 0);
@@ -445,26 +494,35 @@ static void moe(Enc *e, uint32_t i) {
             go(e, "ink2_expert_down4", MTLSizeMake((H + 3) / 4, 1, 1), 128, 6, (Buf[]){dw, df, ids, A(g, r->act), A(g, r->weights), A(g, r->moe_out)}, &da, sizeof da);
         return;
     }
-    /* prefill: pairs grouped by expert, grouped GEMMs, then each token's k experts in slot order */
-    /* long blocks: tiles of 32 rows, 64 measured slower (3668-token prompt, 2048 blocks, AC: 354 vs
-     * 340 tok/s; rows per expert vary a lot, so bigger tiles carry more empty rows) */
-    uint32_t rows = tile_rows("PICOFORGE_INK2_EXPERT_TILE", e->t <= 64 ? 8 : e->t <= 512 ? 16 : 32);
-    if (rows != 8 && rows != 16 && rows != 64) rows = 32;
-    const char *gate_kernel = rows == 8 ? "ink2_expert_gate_up_batch8" : rows == 16 ? "ink2_expert_gate_up_batch16"
-                            : rows == 64 ? "ink2_expert_gate_up_batch64" : "ink2_expert_gate_up_batch";
-    const char *down_kernel = rows == 8 ? "ink2_expert_down_batch8" : rows == 16 ? "ink2_expert_down_batch16"
-                            : rows == 64 ? "ink2_expert_down_batch64" : "ink2_expert_down_batch";
-    struct { uint32_t pairs, experts, tile_rows; } gra = {e->t * K, E, rows};
-    Buf grp = {g->group, 0}, ord = {g->order, 0}, whr = {g->where, 0};
+    /* prefill: pairs grouped by expert, their inputs gathered in group order (through ypair), grouped
+     * GEMMs, then each token's k experts in slot order */
+    uint32_t pairs = e->t * K, fixed = tile_rows("PICOFORGE_INK2_EXPERT_TILE", 0);   /* 64, 32, 16 or 8: one tile size (A/B) */
+    struct { uint32_t pairs, experts, tile_rows; } gra = {pairs, E, fixed};
+    Buf grp = {g->group, 0}, ord = {g->order, 0}, whr = {g->where, 0}, ypair = A(g, r->ypair);
     go(e, "ink2_group", MTLSizeMake(1, 1, 1), 128, 4, (Buf[]){ids, grp, ord, whr}, &gra, sizeof gra);
-    uint32_t tiles = (e->t * K + rows - 1) / rows + E;           /* an upper bound; the kernels read the real count */
-    ExpertGemmArgs gga = {y->gate_up.type, 2 * F, H, E, K, gbytes, c->gate_softcap, c->up_softcap};
-    go(e, gate_kernel, MTLSizeMake((F + 63) / 64, tiles, 1), 128, 6,
-       (Buf[]){gw, gf, grp, ord, A(g, r->x), A(g, r->act)}, &gga, sizeof gga);
-    ExpertGemmArgs dga = {y->down.type, H, F, E, K, dbytes, c->gate_softcap, c->up_softcap};
-    go(e, down_kernel, MTLSizeMake((H + 63) / 64, tiles, 1), 128, 5,
-       (Buf[]){dw, df, grp, A(g, r->act), A(g, r->ypair)}, &dga, sizeof dga);
     struct { uint32_t t, n, k; } ca = {e->t, H, K};
+    bind(e, "ink2_gather", 3, (Buf[]){A(g, r->x), ord, ypair}, &ca, sizeof ca);
+    [e->enc dispatchThreads:MTLSizeMake(H / 4, pairs, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    fence(e);
+    /* one dispatch per tile size, for as many tiles as it can have (the kernels read the real count):
+     * an expert has up to t rows, so `least` tokens are needed, and one tile of each size below 64 */
+    static const struct { uint32_t rows, least; const char *gate_up, *down; } size[4] = {
+        {64, 49, "ink2_gate_up_direct64", "ink2_down_direct64"}, {32, 17, "ink2_gate_up_direct32", "ink2_down_direct32"},
+        {16, 9, "ink2_gate_up_direct16", "ink2_down_direct16"}, {8, 1, "ink2_gate_up_direct8", "ink2_down_direct8"}};
+    ExpertGemmArgs gga = {y->gate_up.type, 2 * F, H, E, fixed, gbytes, c->gate_softcap, c->up_softcap};
+    ExpertGemmArgs dga = {y->down.type, H, F, E, fixed, dbytes, c->gate_softcap, c->up_softcap};
+    for (int down = 0; down < 2; down++) {
+        parallel_begin(e);
+        for (int s = 0; s < 4; s++) {
+            uint32_t m = size[s].rows, tiles = fixed ? pairs / m + E : s ? min_u(E, pairs) : pairs / m + min_u(E, pairs / 49);
+            if (fixed ? m != fixed : e->t < size[s].least) continue;
+            if (down) go(e, size[s].down, MTLSizeMake((H + 63) / 64, tiles, 1), 128, 5,
+                         (Buf[]){dw, df, grp, A(g, r->act), ypair}, &dga, sizeof dga);
+            else go(e, size[s].gate_up, MTLSizeMake((F + 63) / 64, tiles, 1), 128, 5,
+                    (Buf[]){gw, gf, grp, ypair, A(g, r->act)}, &gga, sizeof gga);
+        }
+        parallel_end(e);
+    }
     bind(e, "ink2_expert_combine", 4, (Buf[]){A(g, r->ypair), whr, A(g, r->weights), A(g, r->moe_out)}, &ca, sizeof ca);
     [e->enc dispatchThreads:MTLSizeMake(H, e->t, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     fence(e);
@@ -537,8 +595,7 @@ static id<MTLCommandBuffer> encode_block(Ink2Gpu *g, uint32_t T, bool trace) {
     const Regions *r = &g->r;
     uint32_t H = c->hidden, nb = 0, pre_nb = 0, prev_nb = 0;
     size_t n = (size_t)T * H, last = (size_t)(T - 1) * H, st[MAX_STATES];
-    id<MTLCommandBuffer> cb = [g->queue commandBuffer];
-    Enc e = {g, [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent], T, 0};
+    Enc e = enc_open(g, T);
     struct { uint32_t n; float value; } ea = {H, 0};
     bind(&e, "ink2_embed_t", 3, (Buf[]){W(g, "token_embd.weight"), (Buf){g->tokens, 0}, A(g, r->tmp)}, &ea, sizeof ea);
     [e.enc dispatchThreads:MTLSizeMake(H, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -578,7 +635,24 @@ static id<MTLCommandBuffer> encode_block(Ink2Gpu *g, uint32_t T, bool trace) {
     lin(&e, W(g, "output.weight"), &m->output, A(g, r->x), A(g, r->logits));
     elems(&e, "ink2_softcap", c->vocab_unpadded, 1, (Buf[]){A(g, r->logits)}, c->logit_softcap);
     [e.enc endEncoding];
-    return cb;
+    return e.cb;
+}
+
+/* the GPU time of each stage of the block that just finished, largest first, then forget them */
+static void print_profile(Ink2Gpu *g, uint32_t T) {
+    NSMutableDictionary<NSString *, NSNumber *> *ms = [NSMutableDictionary dictionary];
+    double total = 0;
+    for (NSString *k in g->stages) {
+        double sum = 0;
+        for (id<MTLCommandBuffer> cb in g->stages[k]) sum += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        ms[k] = @(sum);
+        total += sum;
+    }
+    fprintf(stderr, "ink2 profile: T %u, %.1f ms\n", T, total);
+    for (NSString *k in [ms keysSortedByValueUsingComparator:^(NSNumber *a, NSNumber *b) { return [b compare:a]; }])
+        fprintf(stderr, "  %8.1f ms %5.1f%% %5lu x  %s\n", ms[k].doubleValue, 100 * ms[k].doubleValue / total,
+                (unsigned long)g->stages[k].count, k.UTF8String);
+    [g->stages removeAllObjects];
 }
 
 static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *logits, float *trace) {
@@ -589,19 +663,20 @@ static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *l
         id<MTLCommandBuffer> cb = g->next;
         bool reused = cb && T == 1 && !trace && g->next_pos == g->pos;
         g->next = nil;                              /* an unused pre-encoded buffer is dropped, never committed */
+        memcpy(g->tokens.contents, tokens, T * sizeof *tokens);   /* the previous block has finished reading them */
         if (!reused) cb = encode_block(g, T, trace != NULL);
         CFAbsoluteTime encoded = CFAbsoluteTimeGetCurrent();
-        memcpy(g->tokens.contents, tokens, T * sizeof *tokens);   /* the previous block has finished reading them */
         [cb commit];
         uint32_t pos0 = g->pos;
         g->pos += T;
         /* a caller that wanted logits samples a token and decodes it next: encode that token's
          * buffer now, hidden behind this one's GPU time (~0.9 ms of CPU per token) */
-        if (logits && !trace && g->pos < g->n_ctx && !getenv("PICOFORGE_INK2_NO_PREENCODE")) {
+        if (logits && !trace && g->pos < g->n_ctx && !g->profile && !getenv("PICOFORGE_INK2_NO_PREENCODE")) {
             g->next = encode_block(g, 1, false);
             g->next_pos = g->pos;
         }
         [cb waitUntilCompleted];
+        if (g->profile) print_profile(g, T);
         if (getenv("PICOFORGE_INK2_TIMING"))      /* where a block's time goes: CPU encoding, GPU work */
             fprintf(stderr, "ink2 timing: T %u, encode %.2f ms%s, GPU %.2f ms, wall %.2f ms\n", T, (encoded - began) * 1e3,
                     reused ? " (pre-encoded)" : "", (cb.GPUEndTime - cb.GPUStartTime) * 1e3, (CFAbsoluteTimeGetCurrent() - began) * 1e3);
@@ -640,12 +715,12 @@ int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace) {
 
 static const char *const KERNELS[] = {
     "ink2_matvec", "ink2_expert_gate_up", "ink2_expert_down", "ink2_copy", "ink2_add", "ink2_mul_sigmoid", "ink2_softcap",
-    "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_gate_up_batch", "ink2_expert_down_batch",
-    "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t",
-    "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_expert_gate_up_batch64", "ink2_expert_down_batch64", "ink2_attend_split",
-    "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16",
-    "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_matvec12",
-    "ink2_expert_gate_up_batch16", "ink2_expert_gate_up_batch8", "ink2_expert_down_batch16", "ink2_expert_down_batch8"};
+    "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t",
+    "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_attend_t", "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64",
+    "ink2_attend_split", "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16",
+    "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_gemm64d", "ink2_gemm16d", "ink2_gather",
+    "ink2_gate_up_direct64", "ink2_gate_up_direct32", "ink2_gate_up_direct16", "ink2_gate_up_direct8",
+    "ink2_down_direct64", "ink2_down_direct32", "ink2_down_direct16", "ink2_down_direct8", "ink2_matvec12"};
 
 /* About 2 s after the last command buffer the system no longer keeps the buffers ready for the GPU,
  * and the next one waits ~200 ms for them: most chat turns did. A residency set on the queue, or one
@@ -696,6 +771,8 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
         *out = NULL;
         Ink2Gpu *g = calloc(1, sizeof *g);
         if (!g) return fail(err, cap, "ink2 gpu: out of memory");
+        g->profile = getenv("PICOFORGE_INK2_PROFILE") != NULL;
+        g->stages = [NSMutableDictionary dictionary];
         const Ink2Config *c = &m->c;
         g->m = m;
         g->n_ctx = n_ctx;
@@ -768,7 +845,7 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
         memset(g->conv.contents, 0, conv_total * sizeof(float));      /* conv histories start at zero */
         g->ids = [g->dev newBufferWithLength:pairs * sizeof(int) options:MTLResourceStorageModeShared];
         g->tokens = [g->dev newBufferWithLength:g->t_max * sizeof(int) options:MTLResourceStorageModeShared];
-        g->group = [g->dev newBufferWithLength:(2 * c->experts + 2) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        g->group = [g->dev newBufferWithLength:(size_t)5 * (c->experts + 1) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         g->order = [g->dev newBufferWithLength:pairs * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         g->where = [g->dev newBufferWithLength:pairs * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         if (!g->act || !g->kv || !g->conv || !g->ids || !g->tokens || !g->group || !g->order || !g->where || !g->store) {
@@ -873,6 +950,6 @@ void ink2_gpu_close(Ink2Gpu *g) {
     for (int j = 0; j < 4; j++) free(g->conv_off[j]);
     g->act = nil; g->kv = nil; g->conv = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
     g->packed = nil;
-    g->pipes = nil; g->queue = nil; g->dev = nil; g->next = nil;
+    g->stages = nil; g->pipes = nil; g->queue = nil; g->dev = nil; g->next = nil;
     free(g);
 }
