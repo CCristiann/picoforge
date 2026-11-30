@@ -141,6 +141,15 @@ and a guess for the drafter, DSpark would run at 1.6-1.9x plain decode on edits 
 slow chat down. Single-token decode is 0.07 ms (0.3%) slower. One of three deliberate mistakes, a
 wrong norm width, shows only on the real weights: the fixture's rows are too short to tell.
 
+DSpark, step 2, a negative result (2026-11-30): reading each distinct expert once for a group of
+tokens was expected to take 4 tokens from 48.9 to 35.5 ms. Built, with the same bits as single-token
+decode (0 of 52800 expert choices differ from FP64), it gives 0 to 4%. The first kernels were slower
+than one read per token. Versions for each number of tokens and each format fixed that, but the
+experts' time now follows the products, and the down kernel also pays for moving results
+between lanes and for a third turn that is nearly empty. Assigning lanes by expert id would avoid
+both, but it changes the single-token kernel, and a busy Mac hid the 0.2-0.4 ms that decide it. The
+code is a patch in `bench/ink2/share_20261130`. The projection in the step 1 notes is marked wrong.
+
 ## pf-server on main, a coherence pass (2026-11-25)
 
 pf-server had stayed on its branch since 11-21, and its old binary broke when the Code5 file

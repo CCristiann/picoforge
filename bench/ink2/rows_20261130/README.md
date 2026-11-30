@@ -62,20 +62,21 @@ rest comes from was not found.
 ## What it makes of DSpark (`speedup.py`)
 
 The measured costs replace the verify part of the estimate. The drafter is still a guess (4.7 ms +
-0.5 per draft, or 6.5 + 1.0). "Shared" is a projection: each distinct expert is read once, and its
-cost follows the distinct experts measured in `../dspark_20261130` (T = 4: 48.9 -> 35.5 ms wall).
-Speedup over plain decode with a confidence threshold of 0.7; each range covers K = 3 and 5 and both
-drafter guesses:
+0.5 per draft, or 6.5 + 1.0). Speedup over plain decode with a confidence threshold of 0.7; each
+range covers K = 3 and 5 and both drafter guesses:
 
-| | as built | shared experts (projection) |
-|---|---:|---:|
-| code edit and text correction, answers | 1.59-1.93 | 2.06-2.93 |
-| new code, answers | 1.34-1.45 | 1.71-2.00 |
-| maths problem, reasoning | 1.21-1.34 | 1.55-1.78 |
-| chat, reasoning and answers | 0.71-0.95 | 0.86-1.09 |
+| | as built |
+|---|---:|
+| code edit and text correction, answers | 1.59-1.93 |
+| new code, answers | 1.34-1.45 |
+| maths problem, reasoning | 1.21-1.34 |
+| chat, reasoning and answers | 0.71-0.95 |
 
 Each is a geometric mean over the generations of its kind; the script prints more (K = 3 without a
 threshold, K = 7, the reasoning before code). **Still an estimate: nothing drafts or verifies yet.**
+The script also prints a projection that reads each distinct expert once (4 tokens 48.9 -> 35.5 ms
+of wall time). **That projection was wrong**: built and measured, sharing the experts gives 0 to 4%
+(`../share_20261130`). Do not use its column.
 
 The rule set before building this was to stop if verifying cost more than the cautious model. That
 model shares the experts, so only its other parts compare: for 4 tokens, its dense weights and the
@@ -84,7 +85,5 @@ ms without the 32.2 ms of four tokens' experts. Verification is cheap enough to 
 
 ## Next
 
-1. Expert kernels that read each distinct expert once. The single-token down kernel has to place its
-   sums by expert and not by slot, so its bits change: G3 and the FP64 routing check again.
-2. Rollback of the caches after a rejected draft, then the drafter in Metal and the rule that turns
-   it off.
+Reading each distinct expert once was tried and dropped (`../share_20261130`). Next: rollback of
+the caches after a rejected draft, then the drafter in Metal and the rule that turns it off.

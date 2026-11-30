@@ -79,12 +79,11 @@ figures lean optimistic, and **nothing here measures a real speedup**. DSpark lo
 for code, corrections and reasoning. In chat it may be slower, so it has to turn itself off when
 plain decode is faster.
 
-## Next
+## Since then
 
-1. A decode path for a few tokens at once with exactly the single-token results (multi-token dense
-   kernel, the other kernels row by row), measured on the real weights. If verifying a block costs
-   more than the cautious model says, stop there.
-2. Expert kernels that read each distinct expert once. The single-token down kernel places its sums
-   by slot, so it has to change too for the bits to match: G3 and the FP64 routing check again.
-3. Rollback of the caches after a rejected draft (the short convolutions keep only their last
-   inputs), the drafter in Metal, and the rule that turns it off.
+The estimates above assumed that the experts' time follows the distinct experts. Step 1, a decode
+path for a few tokens, is in `../rows_20261130`: 4 tokens cost 2.07 single ones, and its README has
+the estimate updated with those costs. Step 2, reading each distinct expert once, was built and
+gives 0 to 4%, not the expected 27% for 4 tokens, so it was dropped (`../share_20261130`). Of the
+original plan there remain the rollback of the caches after a rejected draft, the drafter in Metal
+and the rule that turns it off.

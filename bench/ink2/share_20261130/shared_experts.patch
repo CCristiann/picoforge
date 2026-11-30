@@ -1,0 +1,420 @@
+diff --git a/src/ink2.metal b/src/ink2.metal
+index 881a0441..3373e1e8 100644
+--- a/src/ink2.metal
++++ b/src/ink2.metal
+@@ -1308,10 +1308,12 @@ MATVEC12_KERNEL(ink2_matvec12_8, 8)
+ /* One threadgroup per token, a thread per expert (experts <= 4 * 32 * 8 handled by striding):
+  * sigmoid scores in parallel, then k rounds of an argmax of score + bias (the lower index wins a
+  * tie, as in the serial router) by simdgroup reductions and one combine. Weights = chosen scores
+- * normalized and scaled, summed in slot order as before. */
++ * normalized and scaled, summed in the order of the picks as before. by_id (decode): the slots then
++ * go in increasing expert id, an order that tokens decoded together share (ink2_expert_down_share). */
++struct RouterParArgs { uint t, experts, k; float scale; uint by_id; };
+ kernel void ink2_router_par(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
+                             device int *ids [[buffer(2)]], device float *weights [[buffer(3)]],
+-                            constant RouterBatchArgs &a [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
++                            constant RouterParArgs &a [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+     threadgroup float score[1024], key[1024], best_v[32];
+     threadgroup uint best_i[32];
+@@ -1346,6 +1348,12 @@ kernel void ink2_router_par(device const float *logits [[buffer(0)]], device con
+     if (tid == 0) {
+         float total = 0;
+         for (uint k = 0; k < a.k; k++) total += score[chosen[k]];
++        for (uint k = 1; a.by_id && k < a.k; k++) {     /* insertion sort */
++            int id = chosen[k];
++            uint at = k;
++            for (; at > 0 && chosen[at - 1] > id; at--) chosen[at] = chosen[at - 1];
++            chosen[at] = id;
++        }
+         for (uint k = 0; k < a.k; k++) {
+             ids[ulong(t) * a.k + k] = chosen[k];
+             weights[ulong(t) * a.k + k] = score[chosen[k]] / (total + 1e-20f) * a.scale;
+@@ -1502,3 +1510,215 @@ kernel void ink2_expert_down4(device const uchar *w [[buffer(0)]], device const
+     total = simd_sum(total);
+     if (lane == 0) out[r] = total;
+ }
++
++/* ------------------------------------------------------------------ decode: experts shared by a few tokens */
++
++/* Tokens decoded together choose many of the same experts: these kernels read each distinct expert
++ * once and give each token the bits of the single-token kernels.
++ * A pair p = token * k + slot is one choice. share holds, in uints: the number U of distinct
++ * experts; from SHARE_EXPERT their ids, increasing; from SHARE_FIRST where the pairs of each start
++ * (and, at U, the number of pairs); from SHARE_PAIR the pairs by expert, then by token. */
++#define SHARE_MAX 64u                                    /* pairs: 8 tokens of 8 experts (ink2_gpu.m) */
++#define SHARE_EXPERT 1u
++#define SHARE_FIRST (SHARE_EXPERT + SHARE_MAX)
++#define SHARE_PAIR (SHARE_FIRST + SHARE_MAX + 1)
++kernel void ink2_share(device const int *ids [[buffer(0)]], device uint *share [[buffer(1)]],
++                       constant uint &pairs [[buffer(2)]], uint p [[thread_position_in_threadgroup]]) {
++    threadgroup int id[SHARE_MAX];
++    threadgroup uint first[SHARE_MAX];                   /* 1: the first pair of its expert */
++    if (p < pairs) id[p] = ids[p];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    uint at = 0, leads = 1;
++    if (p < pairs) {
++        for (uint q = 0; q < pairs; q++) {
++            if (id[q] < id[p] || (id[q] == id[p] && q < p)) at++;
++            if (id[q] == id[p] && q < p) leads = 0;
++        }
++        first[p] = leads;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (p < pairs) {
++        share[SHARE_PAIR + at] = p;
++        if (leads) {
++            uint u = 0;
++            for (uint q = 0; q < pairs; q++) u += first[q] && id[q] < id[p];
++            share[SHARE_EXPERT + u] = uint(id[p]);
++            share[SHARE_FIRST + u] = at;
++        }
++    }
++    if (p == 0) {
++        uint n = 0;
++        for (uint q = 0; q < pairs; q++) n += first[q];
++        share[0] = n;
++        share[SHARE_FIRST + n] = pairs;
++    }
++}
++
++/* 16 NVFP4 weights of sub-block j without their scale, and the scale; their products with x summed
++ * in nvfp4_sub's order */
++static inline float nvfp4_unpack(device const uchar *row, uint j, thread float4 *w) {
++    device const uchar *blk = row + ulong(j / 4) * 36;
++    uint s = j % 4;
++    uint2 q = *(device const uint2 *)(blk + 4 + 8 * s);
++    w[0] = e2m1_bytes(q.x, 0);
++    w[1] = e2m1_bytes(q.y, 0);
++    w[2] = e2m1_bytes(q.x, 4);
++    w[3] = e2m1_bytes(q.y, 4);
++    return e4m3(blk[s]);
++}
++static inline float dot16(thread const float4 *w, device const float *xs) {
++    float4 a = *(device const float4 *)(xs), b = *(device const float4 *)(xs + 4);
++    float4 c = *(device const float4 *)(xs + 8), d = *(device const float4 *)(xs + 12);
++    return w[0].x * a.x + w[0].y * a.y + w[0].z * a.z + w[0].w * a.w
++         + w[1].x * b.x + w[1].y * b.y + w[1].z * b.z + w[1].w * b.w
++         + w[2].x * c.x + w[2].y * c.y + w[2].z * c.z + w[2].w * c.w
++         + w[3].x * d.x + w[3].y * d.y + w[3].z * d.z + w[3].w * d.w;
++}
++/* 8 MXFP8 weights of group j without their scale, and the scale */
++static inline float mxfp8_unpack(device const uchar *row, uint j, thread float *w) {
++    device const uchar *blk = row + ulong(j / 4) * 33, *v = blk + 1 + 8 * (j % 4);
++    for (uint i = 0; i < 8; i++) w[i] = e4m3(v[i]);
++    return exp2(float(blk[0]) - 127.0f);
++}
++static inline float dot8(thread const float *w, device const float *xs) {
++    float part = 0;
++    for (uint i = 0; i < 8; i++) part += w[i] * xs[i];
++    return part;
++}
++
++/* The kernels below are instantiated for each number N of tokens that chose an expert and for each
++ * format, so the N sums stay in registers. With N and the format as run-time values they computed
++ * slower than they read: gate/up took as long as reading every token's experts, down 1.7x longer
++ * (4 tokens, 2026-11-30). */
++template <bool NV> struct Unpacked;
++template <> struct Unpacked<true> {
++    float4 w[4];
++    float scale;
++    void load(device const uchar *row, uint j) { scale = nvfp4_unpack(row, j, w); }
++    float times(device const float *xs) const { return dot16(w, xs) * scale; }
++};
++template <> struct Unpacked<false> {
++    float w[8], scale;
++    void load(device const uchar *row, uint j) { scale = mxfp8_unpack(row, j, w); }
++    float times(device const float *xs) const { return dot8(w, xs) * scale; }
++};
++#define BY_FORMAT(call, N) if (nv) call<N, true> ARGS; else call<N, false> ARGS; break
++#define BY_TOKENS(call)                                                                                             \
++    switch (n) {                                                                                                    \
++    case 1: BY_FORMAT(call, 1);                                                                                     \
++    case 2: BY_FORMAT(call, 2);                                                                                     \
++    case 3: BY_FORMAT(call, 3);                                                                                     \
++    case 4: BY_FORMAT(call, 4);                                                                                     \
++    case 5: BY_FORMAT(call, 5);                                                                                     \
++    case 6: BY_FORMAT(call, 6);                                                                                     \
++    case 7: BY_FORMAT(call, 7);                                                                                     \
++    default: BY_FORMAT(call, 8);                                                                                    \
++    }
++
++template <uint N, bool NV>
++static inline void gate_up_share(device const uchar *gr, device const uchar *ur, device const uint *pairs,
++                                 device const float *x, device float *act, float factor, constant ExpertArgs &a,
++                                 uint j, uint lane) {
++    const uint width = NV ? 16 : 8, half_rows = a.rows / 2;
++    device const float *xs[N];
++    float g[N], u[N];
++    for (uint q = 0; q < N; q++) { xs[q] = x + ulong(pairs[q] / a.k) * a.cols; g[q] = 0; u[q] = 0; }
++    for (uint s = lane; s < a.cols / width; s += 32) {
++        Unpacked<NV> gw, uw;
++        gw.load(gr, s);
++        uw.load(ur, s);
++        for (uint q = 0; q < N; q++) {
++            g[q] += gw.times(xs[q] + width * s);
++            u[q] += uw.times(xs[q] + width * s);
++        }
++    }
++    for (uint q = 0; q < N; q++) {
++        float gv = simd_sum(g[q]), uv = simd_sum(u[q]);
++        if (NV) { gv *= factor; uv *= factor; }
++        if (lane == 0) {
++            float sg = 1.0f / (1.0f + exp(-gv));
++            act[ulong(pairs[q]) * half_rows + j] = tanh(gv / a.gate_softcap) * a.gate_softcap * sg * (tanh(uv / a.up_softcap) * a.up_softcap);
++        }
++    }
++}
++
++/* ink2_expert_gate_up_pair for every pair of a distinct expert: grid (ffn / 4, pairs), x [tokens,
++ * hidden], act [pairs, ffn]. */
++kernel void ink2_expert_gate_up_share(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
++                                      device const uint *share [[buffer(2)]], device const float *x [[buffer(3)]],
++                                      device float *act [[buffer(4)]], constant ExpertArgs &a [[buffer(5)]],
++                                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
++    uint lane = tid % 32, half_rows = a.rows / 2, j = tg.x * 4 + tid / 32, d = tg.y;
++    if (j >= half_rows || d >= share[0]) return;
++    uint e = share[SHARE_EXPERT + d], p0 = share[SHARE_FIRST + d], n = share[SHARE_FIRST + d + 1] - p0;
++    bool nv = a.type == INK2_NVFP4;
++    device const uchar *base = w + ulong(e) * a.expert_bytes;
++    ulong rb = row_bytes(a.type, a.cols);
++    device const uchar *gr = base + ulong(j) * rb, *ur = base + ulong(j + half_rows) * rb;
++    float f = nv ? factor[e] : 1.0f;
++#define ARGS (gr, ur, share + SHARE_PAIR + p0, x, act, f, a, j, lane)
++    BY_TOKENS(gate_up_share)
++#undef ARGS
++}
++
++/* One distinct expert's share of an output row, for the N tokens that chose it. */
++template <uint N, bool NV>
++static inline void down_share(device const uchar *row, device const uint *pairs, device const float *act,
++                              device const float *weights, float factor, constant ExpertArgs &a, uint lane,
++                              thread float *total) {
++    const uint width = NV ? 16 : 8, units = a.cols / width, turns = (units + 31) / 32;
++    device const float *xs[N];
++    ushort from[N];
++    float coef[N], sum[N];
++    uint token[N];
++    for (uint q = 0; q < N; q++) {
++        uint pair = pairs[q], slot = pair % a.k;
++        token[q] = pair / a.k;
++        xs[q] = act + ulong(pair) * a.cols;
++        coef[q] = NV ? weights[pair] * factor : weights[pair];
++        from[q] = ushort((lane + 32 - slot * units % 32) % 32);
++        sum[q] = total[token[q]];
++    }
++    for (uint i = 0, j = lane; i < turns; i++, j += 32) {
++        bool has = j < units;
++        Unpacked<NV> w;
++        if (has) w.load(row, j);
++        for (uint q = 0; q < N; q++) {
++            float v = has ? w.times(xs[q] + width * j) * coef[q] : 0.0f;
++            sum[q] += simd_shuffle(v, from[q]);
++        }
++    }
++    for (uint q = 0; q < N; q++) total[token[q]] = sum[q];
++}
++
++/* ink2_expert_down4 for several tokens: out [tokens, rows]. There, lane L of a token's slot k takes
++ * the sub-blocks j with (k * units + j) % 32 = L, in order of slot and then of j. Here lane l
++ * unpacks the same sub-blocks of each distinct expert for every token that chose it, whatever its
++ * slot, and a shuffle hands each product to the lane L = (l + k * units) % 32 that adds it in the
++ * single-token kernel. The experts come in increasing id, and so do every token's slots (by_id), so
++ * each lane adds its terms in the same order: the same bits. A lane that gets nothing adds zero. */
++kernel void ink2_expert_down_share(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
++                                   device const uint *share [[buffer(2)]], device const float *act [[buffer(3)]],
++                                   device const float *weights [[buffer(4)]], device float *out [[buffer(5)]],
++                                   constant ExpertArgs &a [[buffer(6)]],
++                                   uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
++    uint lane = tid % 32, r = tg * 4 + tid / 32;
++    if (r >= a.rows) return;
++    ulong rb = row_bytes(a.type, a.cols);
++    bool nv = a.type == INK2_NVFP4;
++    uint distinct = share[0], tokens = share[SHARE_FIRST + distinct] / a.k;
++    float total[8];
++    for (uint t = 0; t < 8; t++) total[t] = 0;
++    for (uint d = 0; d < distinct; d++) {
++        uint e = share[SHARE_EXPERT + d], p0 = share[SHARE_FIRST + d], n = share[SHARE_FIRST + d + 1] - p0;
++        device const uchar *row = w + ulong(e) * a.expert_bytes + ulong(r) * rb;
++        float f = nv ? factor[e] : 1.0f;
++#define ARGS (row, share + SHARE_PAIR + p0, act, weights, f, a, lane, total)
++        BY_TOKENS(down_share)
++#undef ARGS
++    }
++    for (uint t = 0; t < tokens; t++) {
++        float v = simd_sum(total[t]);
++        if (lane == 0) out[ulong(t) * a.rows + r] = v;
++    }
++}
+diff --git a/src/ink2_gpu.m b/src/ink2_gpu.m
+index f353b584..6c9a0b89 100644
+--- a/src/ink2_gpu.m
++++ b/src/ink2_gpu.m
+@@ -41,7 +41,7 @@ struct Ink2Gpu {
+     id<MTLCommandQueue> queue;
+     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipes;
+     GpuWeightStore *store;
+-    id<MTLBuffer> act, kv, conv, ids, tokens, group, order, where;
++    id<MTLBuffer> act, kv, conv, ids, tokens, group, order, where, share;
+     Regions r;
+     size_t *k_off, *v_off, *conv_off[4];         /* per slot, in floats */
+     uint32_t n_ctx, pos, t_max, max_blocks;
+@@ -131,6 +131,7 @@ static int fail(char *err, size_t cap, const char *fmt, ...) {
+ static uint32_t max_u(uint32_t a, uint32_t b) { return a > b ? a : b; }
+ 
+ #define DSPLIT 256u              /* ink2.metal: keys per threadgroup of the decode attention */
++#define SHARE_MAX 64u            /* ink2.metal: expert choices of the tokens that share their experts */
+ 
+ /* floats of the decode attention's split results, for one token */
+ static size_t part_floats(const Ink2Config *c, uint32_t n_ctx) {
+@@ -459,8 +460,11 @@ static void moe(Enc *e, uint32_t i) {
+     Buf dw = W(g, "blk.%u.ffn_down_exps.weight", i), df = nv ? W(g, "blk.%u.ffn_down_exps.scale", i) : dw;
+     Buf bias = W(g, "blk.%u.exp_probs_b.bias", i), ids = {g->ids, 0};
+     lin(e, W(g, "blk.%u.ffn_gate_inp.weight", i), &y->router, A(g, r->x), A(g, r->router));
+-    struct { uint32_t t, experts, k; float scale; } ra = {e->t, E, K, c->route_scale};
+-    if (getenv("PICOFORGE_INK2_SERIAL_ROUTER"))  /* one thread per token (A/B): 13.4 ms of a 45 ms decode token */
++    /* decode: each token's slots by expert id. With the serial router (A/B) they stay in the order of
++     * the picks, so nothing is shared there. */
++    int serial = getenv("PICOFORGE_INK2_SERIAL_ROUTER") != NULL;
++    struct { uint32_t t, experts, k; float scale; uint32_t by_id; } ra = {e->t, E, K, c->route_scale, (uint32_t)decoding(e)};
++    if (serial)  /* one thread per token (A/B): 13.4 ms of a 45 ms decode token */
+         go(e, "ink2_router_batch", MTLSizeMake((e->t + 63) / 64, 1, 1), 64, 4, (Buf[]){A(g, r->router), bias, ids, A(g, r->weights)}, &ra, sizeof ra);
+     else
+         go(e, "ink2_router_par", MTLSizeMake(e->t, 1, 1), 128, 4, (Buf[]){A(g, r->router), bias, ids, A(g, r->weights)}, &ra, sizeof ra);
+@@ -470,6 +474,17 @@ static void moe(Enc *e, uint32_t i) {
+         int single = getenv("PICOFORGE_INK2_EXPERT_ROW") != NULL;   /* one row per threadgroup (A/B) */
+         ExpertArgs ga = {y->gate_up.type, 2 * F, H, K, gbytes, c->gate_softcap, c->up_softcap};
+         ExpertArgs da = {y->down.type, H, F, K, dbytes, c->gate_softcap, c->up_softcap};
++        if (e->t > 1 && e->t * K <= SHARE_MAX && !serial && !whole && !single && !getenv("PICOFORGE_INK2_NO_SHARE")) {
++            /* each distinct expert read once for the tokens that chose it, with the bits of the loops below */
++            uint32_t pairs = e->t * K;
++            Buf share = {g->share, 0};
++            go(e, "ink2_share", MTLSizeMake(1, 1, 1), SHARE_MAX, 2, (Buf[]){ids, share}, &pairs, sizeof pairs);
++            go(e, "ink2_expert_gate_up_share", MTLSizeMake((F + 3) / 4, pairs, 1), 128, 5,
++               (Buf[]){gw, gf, share, A(g, r->x), A(g, r->act)}, &ga, sizeof ga);
++            go(e, "ink2_expert_down_share", MTLSizeMake((H + 3) / 4, 1, 1), 128, 6,
++               (Buf[]){dw, df, share, A(g, r->act), A(g, r->weights), A(g, r->moe_out)}, &da, sizeof da);
++            return;
++        }
+         parallel_begin(e);
+         for (size_t t = 0; t < e->t; t++) {
+             Buf bufs[5] = {gw, gf, at(ids, t * K), Aplus(g, r->x, t * H), Aplus(g, r->act, t * K * F)};
+@@ -697,6 +712,7 @@ static const char *const KERNELS[] = {
+     "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16",
+     "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_matvec12",
+     "ink2_matvec12_2", "ink2_matvec12_3", "ink2_matvec12_4", "ink2_matvec12_5", "ink2_matvec12_6", "ink2_matvec12_7", "ink2_matvec12_8",
++    "ink2_share", "ink2_expert_gate_up_share", "ink2_expert_down_share",
+     "ink2_expert_gate_up_batch16", "ink2_expert_gate_up_batch8", "ink2_expert_down_batch16", "ink2_expert_down_batch8"};
+ 
+ /* About 2 s after the last command buffer the system no longer keeps the buffers ready for the GPU,
+@@ -825,7 +841,8 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
+         g->group = [g->dev newBufferWithLength:(2 * c->experts + 2) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+         g->order = [g->dev newBufferWithLength:pairs * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+         g->where = [g->dev newBufferWithLength:pairs * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+-        if (!g->act || !g->kv || !g->conv || !g->ids || !g->tokens || !g->group || !g->order || !g->where || !g->store) {
++        g->share = [g->dev newBufferWithLength:(2 + 3 * SHARE_MAX) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
++        if (!g->act || !g->kv || !g->conv || !g->ids || !g->tokens || !g->group || !g->order || !g->where || !g->share || !g->store) {
+             ink2_gpu_close(g);
+             return fail(err, cap, "ink2 gpu: buffers");
+         }
+@@ -861,7 +878,7 @@ void ink2_gpu_close(Ink2Gpu *g) {
+     free(g->pack); free(g->pack_at);
+     free(g->k_off); free(g->v_off);
+     for (int j = 0; j < 4; j++) free(g->conv_off[j]);
+-    g->act = nil; g->kv = nil; g->conv = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
++    g->act = nil; g->kv = nil; g->conv = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil; g->share = nil;
+     g->packed = nil;
+     g->pipes = nil; g->queue = nil; g->dev = nil; g->next = nil;
+     free(g);
+diff --git a/tests/test_ink2_gpu_ops.m b/tests/test_ink2_gpu_ops.m
+index 754249e3..6a2c3f40 100644
+--- a/tests/test_ink2_gpu_ops.m
++++ b/tests/test_ink2_gpu_ops.m
+@@ -120,6 +120,78 @@ static size_t check_packed(const char *name, const Ink2Mat *w, id<MTLBuffer> wb,
+     return raw;
+ }
+ 
++static id<MTLBuffer> bytes(size_t n) { return [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; }
++
++/* Random experts with the real row widths (the fixture's rows are too short for a lane to take more
++ * than one sub-block): tokens decoded together, with experts in common, against one at a time. */
++static void check_shared_experts(uint32_t type, const char *name) {
++    enum { E = 20, K = 8, GATE_ROWS = 2 * 42, GATE_COLS = 2304, DOWN_ROWS = 42, DOWN_COLS = 1152 };
++    int nv = type == INK2_NVFP4;
++    size_t block = nv ? 36 : 33, values = nv ? 64 : 32;
++    size_t gate_bytes = (size_t)GATE_ROWS * (GATE_COLS / values) * block, down_bytes = (size_t)DOWN_ROWS * (DOWN_COLS / values) * block;
++    id<MTLBuffer> gw = bytes(E * gate_bytes), dw = bytes(E * down_bytes), factor = floats(NULL, E);
++    id<MTLBuffer> all[2] = {gw, dw};
++    for (int m = 0; m < 2; m++) {
++        uint8_t *b = all[m].contents;
++        for (size_t i = 0; i < all[m].length; i++) {
++            size_t at = i % block;
++            b[i] = (uint8_t)rand();
++            if (nv && at < 4) b[i] = (uint8_t)(0x28 + rand() % 24);              /* a scale */
++            if (!nv && at == 0) b[i] = (uint8_t)(112 + rand() % 8);              /* the block's exponent */
++            if (!nv && at > 0 && (b[i] & 0x7F) == 0x7F) b[i] = 0x38;             /* no NaN */
++        }
++    }
++    for (int e = 0; e < E; e++) ((float *)factor.contents)[e] = 0.5f + (float)(rand() % 1000) / 1000.0f;
++    size_t diff = 0, shared = 0;
++    for (uint32_t tokens = 2; tokens <= INK2_ROWS; tokens++) {
++        uint32_t pairs = tokens * K;
++        id<MTLBuffer> ids = bytes(pairs * sizeof(int)), share = bytes(194 * sizeof(uint32_t));
++        id<MTLBuffer> x = floats(NULL, (size_t)tokens * GATE_COLS), weights = floats(NULL, pairs);
++        size_t na = (size_t)pairs * (GATE_ROWS / 2), no = (size_t)tokens * DOWN_ROWS;
++        id<MTLBuffer> act_one = floats(NULL, na), act_grouped = floats(NULL, na), out_one = floats(NULL, no), out_grouped = floats(NULL, no);
++        id<MTLBuffer> in = floats(NULL, (size_t)pairs * DOWN_COLS);
++        for (uint32_t t = 0; t < tokens; t++)                                    /* K increasing ids out of E */
++            for (uint32_t e = 0, k = 0; e < E && k < K; e++)
++                if ((uint32_t)rand() % (E - e) < K - k) ((int *)ids.contents)[t * K + k++] = (int)e;
++        for (size_t i = 0; i < (size_t)tokens * GATE_COLS; i++) ((float *)x.contents)[i] = (float)(rand() % 2001 - 1000) / 1000.0f;
++        for (size_t i = 0; i < (size_t)pairs * DOWN_COLS; i++) ((float *)in.contents)[i] = (float)(rand() % 2001 - 1000) / 1000.0f;
++        for (uint32_t i = 0; i < pairs; i++) ((float *)weights.contents)[i] = (float)(1 + rand() % 1000) / 1000.0f;
++        ExpertArgs ga = {type, GATE_ROWS, GATE_COLS, K, gate_bytes, 4.0f, 25.0f}, da = {type, DOWN_ROWS, DOWN_COLS, K, down_bytes, 4.0f, 25.0f};
++        MTLSize gate_grid = MTLSizeMake((GATE_ROWS / 2 + 3) / 4, K, 1), down_grid = MTLSizeMake((DOWN_ROWS + 3) / 4, 1, 1);
++        for (NSUInteger t = 0; t < tokens; t++) {
++            run(kernel_pipe("ink2_expert_gate_up_pair"), ^(id<MTLComputeCommandEncoder> enc) {
++                [enc setBuffer:gw offset:0 atIndex:0]; [enc setBuffer:factor offset:0 atIndex:1]; [enc setBuffer:ids offset:t * K * 4 atIndex:2];
++                [enc setBuffer:x offset:t * GATE_COLS * 4 atIndex:3]; [enc setBuffer:act_one offset:t * K * (GATE_ROWS / 2) * 4 atIndex:4];
++                [enc setBytes:&ga length:sizeof ga atIndex:5];
++            }, gate_grid, 128);
++            run(kernel_pipe("ink2_expert_down4"), ^(id<MTLComputeCommandEncoder> enc) {
++                [enc setBuffer:dw offset:0 atIndex:0]; [enc setBuffer:factor offset:0 atIndex:1]; [enc setBuffer:ids offset:t * K * 4 atIndex:2];
++                [enc setBuffer:in offset:t * K * DOWN_COLS * 4 atIndex:3]; [enc setBuffer:weights offset:t * K * 4 atIndex:4];
++                [enc setBuffer:out_one offset:t * DOWN_ROWS * 4 atIndex:5]; [enc setBytes:&da length:sizeof da atIndex:6];
++            }, down_grid, 128);
++        }
++        run(kernel_pipe("ink2_share"), ^(id<MTLComputeCommandEncoder> enc) {
++            [enc setBuffer:ids offset:0 atIndex:0]; [enc setBuffer:share offset:0 atIndex:1]; [enc setBytes:&pairs length:sizeof pairs atIndex:2];
++        }, MTLSizeMake(1, 1, 1), 64);
++        run(kernel_pipe("ink2_expert_gate_up_share"), ^(id<MTLComputeCommandEncoder> enc) {
++            [enc setBuffer:gw offset:0 atIndex:0]; [enc setBuffer:factor offset:0 atIndex:1]; [enc setBuffer:share offset:0 atIndex:2];
++            [enc setBuffer:x offset:0 atIndex:3]; [enc setBuffer:act_grouped offset:0 atIndex:4]; [enc setBytes:&ga length:sizeof ga atIndex:5];
++        }, MTLSizeMake((GATE_ROWS / 2 + 3) / 4, pairs, 1), 128);
++        run(kernel_pipe("ink2_expert_down_share"), ^(id<MTLComputeCommandEncoder> enc) {
++            [enc setBuffer:dw offset:0 atIndex:0]; [enc setBuffer:factor offset:0 atIndex:1]; [enc setBuffer:share offset:0 atIndex:2];
++            [enc setBuffer:in offset:0 atIndex:3]; [enc setBuffer:weights offset:0 atIndex:4]; [enc setBuffer:out_grouped offset:0 atIndex:5];
++            [enc setBytes:&da length:sizeof da atIndex:6];
++        }, down_grid, 128);
++        shared += pairs - ((uint32_t *)share.contents)[0];
++        for (size_t i = 0; i < na; i++) diff += memcmp((float *)act_one.contents + i, (float *)act_grouped.contents + i, 4) != 0;
++        for (size_t i = 0; i < no; i++) diff += memcmp((float *)out_one.contents + i, (float *)out_grouped.contents + i, 4) != 0;
++        for (size_t i = 0; i < no; i++) if (!isfinite(((float *)out_one.contents)[i]) || ((float *)out_one.contents)[i] == 0.0f) diff++;   /* a test of nothing */
++    }
++    printf("shared experts (%s): 2 to %d tokens, %zu choices read once for several tokens, %zu results differ %s\n", name, INK2_ROWS, shared, diff,
++           diff || !shared ? "FAIL" : "ok");
++    failures += diff || !shared;
++}
++
+ /* Rows of every kind a block can meet; the fixture's matrices are too narrow to be packed. */
+ static void check_packed_edges(void) {
+     enum { ROWS = 130, COLS = 768 };             /* a partial last threadgroup, three steps per lane */
+@@ -345,6 +417,8 @@ int main(int argc, char **argv) {
+             }
+         }
+         check_packed_edges();
++        check_shared_experts(INK2_NVFP4, "NVFP4");
++        check_shared_experts(INK2_MXFP8, "MXFP8");
+         gpu_weights_close(store);
+         ink2_model_close(&m);
+         free(x); free(cpu);

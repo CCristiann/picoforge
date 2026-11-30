@@ -1,7 +1,7 @@
 """What DSpark would give with the measured cost of ink2_gpu_rows (cost.csv) and the acceptance of ../dspark_20261130.
 
-Two cases: "built" verifies with the path as it is; "shared" is a projection, where each distinct expert is read once (the
-experts then cost in proportion to the distinct ones; everything else as measured). The drafter is still a guess, the same
+Two cases: "built" verifies with the path as it is. "shared" was a projection, where each distinct expert is read once and the
+experts cost in proportion to the distinct ones. It was WRONG: measured, sharing gives 0 to 4% (../share_20261130). The drafter is still a guess, the same
 two as in ../dspark_20261130: 4.7 ms + 0.5 per draft, or 6.5 + 1.0. Wall times; a plain token is the measured group of 1."""
 import csv, json, statistics as st
 from pathlib import Path
@@ -30,7 +30,7 @@ def part_of(r):
 KIND = lambda name: name.split("/")[0]  # noqa: E731
 CONFIGS = [(3, 0.0), (3, 0.7), (5, 0.7), (7, 0.7)]
 for shared in (False, True):
-    print(f"\n{'shared experts (projection)' if shared else 'as built'}: speedup over plain decode, optimistic / cautious drafter")
+    print(f"\n{'shared experts (projection, measured wrong: see ../share_20261130)' if shared else 'as built'}: speedup over plain decode, optimistic / cautious drafter")
     print(f"{'':34s}" + "".join(f"{f'K{k}' + (f'>{t}' if t else ''):>13s}" for k, t in CONFIGS))
     groups = {}
     for r in R:
