@@ -1,57 +1,85 @@
 # picoforge
 
-picoforge runs large language models on your Mac, with no cloud and no internet connection needed
-to chat.
+picoforge is a local LLM inference engine for Apple Silicon, written in C11 and Metal. It runs large
+mixture-of-experts models on a single Mac and includes a terminal chat, a coding agent and an HTTP
+server compatible with the OpenAI and Anthropic APIs.
 
-It is an inference engine: the program that takes a trained model and your text, and produces the
-answer. It is written from scratch in C and Metal, Apple's language for programming the GPU. It uses
-no machine learning framework, and the code is small enough to read from start to finish.
+The engine runs inference on the GPU and has no machine learning framework or other external
+dependencies. Each supported architecture has its own implementation and Metal kernels, tested
+against an independent reference. Python is used only for model conversion, tests and development
+tools.
 
-It is a learning project with three rules:
+## Contents
 
-1. **Correct first, then fast.** A faster version is accepted only if its results still pass the
-   checks against the reference.
-2. **Every number is measured.** The data behind each result is in this repository.
-3. **Few models, done well.** Each supported model gets code written for it.
+* [Features](#features)
+* [Supported models](#supported-models)
+* [Requirements](#requirements)
+* [Installation](#installation)
+* [Model setup](#model-setup)
+* [Usage](#usage)
+* [Configuration](#configuration)
+* [Performance](#performance)
+* [How it works](#how-it-works)
+* [Correctness and testing](#correctness-and-testing)
+* [Project structure](#project-structure)
+* [Limitations](#limitations)
+* [Troubleshooting](#troubleshooting)
+* [Documentation](#documentation)
+* [Contributing](#contributing)
+* [License](#license)
+* [Credits](#credits)
 
-## What you can do with it
+## Features
 
-| Program | What it does |
-|:-|:-|
-| `pf` | Chat with the model in the terminal |
-| `pf-agent` | A coding agent: it works on the files of a project, and asks you before it changes a file or runs a command |
-| `pf-server` | Lets other apps use the model, such as opencode, Claude Code or your own scripts |
-| `pf-bench` | Measures the speed of the Qwen model |
+* **Prompt processing on the Neural Accelerators.** Large matrix products run on the M5 GPU Neural
+  Accelerators through Metal 4 TensorOps.
+* **Models larger than memory.** Qwen's n-gram tables are read from the SSD. Its Q4 version also
+  streams expert weights from the SSD.
+* **Speculative decoding.** Qwen uses its built-in multi-token prediction layer. Inkling can use its
+  DSpark draft model. With greedy decoding, the output is identical with and without drafts.
+* **Terminal chat.** Conversations with several turns, reasoning controls, and a display of speed
+  and context use.
+* **Coding agent.** File, shell and web tools, with approval before it changes a file, runs a
+  command or starts Chrome.
+* **API server.** Streaming, tool calls and reasoning for clients such as opencode, Claude Code and
+  the OpenAI SDKs.
+* **Prompt caching.** The server reuses the current conversation and saves checkpoints to disk, so
+  clients that resend the whole conversation usually need only the new text processed.
+* **Code-tuned weights.** An optional version of Qwen Q2 stores the experts used most for code at
+  4 bits.
 
 ## Supported models
 
-**Qwen3.8 Flash Next** is the main model. It is a mixture of experts: the model holds many small
-networks, called experts, and each token uses only a few of them. Its weights are compressed, so the
-part that must stay in memory fits on a 64 GB Mac. The rest is read from the SSD.
+| Model | Architecture | Model file | Memory use | Status |
+|:-|:-|:-|:-|:-|
+| Qwen3.8 Flash Next Q2 | Mixture of experts, 48 layers | 137 GiB | About 42 GiB of weights | Main model |
+| Qwen3.8 Flash Next Q2 Code5 | Q2 with 5% of its experts at 4 bits | 139 GiB | Slightly more than Q2 | Optional, tuned for code |
+| Qwen3.8 Flash Next Q4 | Same architecture, 4-bit experts | 165 GiB | Experts streamed from the SSD | Supported, slower |
+| Inkling 2 Mini | Looped transformer, 24 stored layers | 18 GiB | About 23 GiB with a 32K context | Experimental |
 
-**Inkling 2 Mini** is a smaller, experimental model. It is a looped model: some of its layers run
-more than once for each token, so it does more work with fewer weights. picoforge uses the official
-weights and does not compress them further.
+**Qwen3.8 Flash Next** (`qwen4exp` in GGUF) combines Gated DeltaNet, sparse attention with an
+indexer, a mixture of 512 experts, hyper-connections and n-gram embeddings. The loader also accepts
+variants without n-gram tables, with a SiLU gate in Gated DeltaNet, or with a different order of
+attention layers. These variants have been checked only on synthetic checkpoints.
 
-Both models work with text only.
+**Inkling 2 Mini** runs layers 6 to 17 three times for each token. picoforge uses the official
+weights without quantizing them again: NVFP4 and MXFP8 for the experts, mostly BF16 for the rest.
 
-## What you need
+## Requirements
 
-* A Mac with an M5 family chip and 64 GB of memory
+* A Mac with an M5 family chip and 64 GB of unified memory
 * macOS 26.2 or later
-* Xcode with its Metal toolchain
-* Free disk space: about 140 GB for Qwen, or about 40 GB to prepare Inkling
-* Python 3.12 or later, only to prepare Inkling or to run the tests
+* Xcode with the Metal toolchain
+* Free disk space: at least 150 GB for Qwen Q2, 180 GB for Q4, or 40 GB while converting Inkling.
+  Building Code5 takes another 160 GB, in addition to Q2
+* Python 3.12 or later, to convert Inkling, build code-tuned weights or run the tests
 
-If the Metal toolchain is missing, install it with:
+All development and measurements use a MacBook Pro with an M5 Pro and 64 GB of memory. Other
+configurations have not been tested.
 
-```sh
-xcodebuild -downloadComponent MetalToolchain
-```
+## Installation
 
-## Getting started
-
-### Step 1: Get the code and build it
+Clone the repository and build it:
 
 ```sh
 git clone https://github.com/CCristiann/picoforge.git
@@ -59,188 +87,375 @@ cd picoforge
 make
 ```
 
-This creates the four programs listed above.
+The build creates four programs in the repository folder:
 
-### Step 2: Add a model
+| Program | Purpose |
+|:-|:-|
+| `pf` | Terminal chat and single prompts |
+| `pf-agent` | Coding agent |
+| `pf-server` | HTTP server |
+| `pf-bench` | Repeated speed measurements for Qwen |
 
-You need only one model. Choose one of these two.
+To convert Inkling, build code-tuned weights or run the tests, also install the Python packages:
 
-**Option A: Qwen3.8 Flash Next**
+```sh
+python3 -m venv tools/venv
+tools/venv/bin/pip install -r tools/requirements.txt
+```
 
-1. Open [the model page](https://huggingface.co/antirez/qwen3.8-flash-next-gguf) and download the Q2
-   file, the smaller version.
-2. Save it as `models/Qwen3.8-Flash-Next-Q2/Qwen3.8-Flash-Next-Q2.gguf`.
+## Model setup
 
-**Option B: Inkling 2 Mini**
+Model weights are not included in this repository. Set up at least one of the models below. By
+default, picoforge looks for GGUF files in `models/` and its direct subfolders.
 
-1. Open [the model page](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and download all
-   its files into `models/Inkling-2-Mini`. Use the revision written in
-   [weights.lock](docs/weights.lock).
-2. Install the Python packages:
+### Qwen3.8 Flash Next
+
+1. Download `Qwen3.8-Flash-Next-Q2.gguf` from
+   [Hugging Face](https://huggingface.co/antirez/qwen3.8-flash-next-gguf).
+2. Place it at `models/Qwen3.8-Flash-Next-Q2/Qwen3.8-Flash-Next-Q2.gguf`.
+3. Compute its SHA-256 hash and compare it with the value in [weights.lock](docs/weights.lock):
 
    ```sh
-   python3 -m venv tools/venv
-   tools/venv/bin/pip install -r tools/requirements.txt
+   shasum -a 256 models/Qwen3.8-Flash-Next-Q2/Qwen3.8-Flash-Next-Q2.gguf
    ```
 
-3. Put the model into a single file that picoforge can read. This changes the container, not the
-   values of the weights:
+Q4 is available on the same page. Place it at
+`models/Qwen3.8-Flash-Next-Q4/Qwen3.8-Flash-Next-Q4.gguf`.
+
+### Code-tuned Qwen weights
+
+Code5 stores the 5% of experts used most for code at 4 bits and keeps the others at 2 bits. In our
+tests, its predictions are closer to Q4 than those of Q2, on both code and English prose. Decoding
+is about 4% slower.
+
+The [published patch](https://huggingface.co/ccristiann/Qwen3.8-Flash-Next-picoforge-gguf) is about
+6.6 GB and needs the Q2 file. Follow the [build instructions](docs/USAGE.md#code-tuned-weights),
+which also cover Code10. Only picoforge is known to support this file layout.
+
+### Inkling 2 Mini
+
+1. Download all the files from
+   [Hugging Face](https://huggingface.co/thinkingmachines/Inkling-2-Mini) into
+   `models/Inkling-2-Mini`, using the revision listed in [weights.lock](docs/weights.lock).
+2. Convert the checkpoint to GGUF. The converter preserves the weight values and checks a sample of
+   the output against the original files:
 
    ```sh
    tools/venv/bin/python -I tools/ink2/convert.py models/Inkling-2-Mini
    ```
 
-To check that a model file is intact, run `shasum -a 256` on it and compare the result with
-[weights.lock](docs/weights.lock).
-
-### Step 3: See which models are ready
-
-```sh
-./pf models
-```
-
-This shows every model it finds, with the name to use after `-m`. You can also use a short name,
-such as `q2` or `inkling`.
-
-### Step 4: Start chatting
-
-```sh
-./pf -m q2
-```
-
-For Inkling, use `./pf -m inkling`. Type a message and press Enter. Type `/help` to see the chat
-commands, or `/quit` to leave.
-
-To ask one question without opening the chat:
-
-```sh
-./pf -m q2 -p "Explain what a compiler does." -n 300
-```
-
-Here `-p` is your question and `-n` is the maximum length of the answer, in tokens. A token is a
-short piece of text, often a word or part of a word.
-
-**Run only one of these programs at a time.** Each one loads its own model, and two together can use
-up the Mac's memory.
-
-## Using the coding agent
-
-1. Go to the folder of the project you want to work on.
-2. Start the agent with the full path to picoforge, for example:
-
-   ```sh
-   ~/picoforge/pf-agent -m q2
-   ```
-
-3. Write what you want it to do. It reads files and looks things up on the web on its own. It asks
-   you before it opens Chrome, changes a file or runs a command.
-
-With Inkling, the agent cannot save sessions or shorten long conversations yet.
-
-## Using the server
-
-1. Start the server:
-
-   ```sh
-   ./pf-server -m q2
-   ```
-
-2. Wait for the line that begins with `serving`: the model is ready.
-3. In your app, set the server address to `http://127.0.0.1:8080/v1`. Some apps need a slightly
-   different address. The [server guide](docs/SERVER.md) has the settings for opencode, Claude Code,
-   Pi and the OpenAI libraries.
-
-The server accepts the OpenAI and Anthropic formats. It remembers the conversation, so it usually
-does not have to read everything again at each message. By default, only your own Mac can reach it.
-
-## Optional extras
-
-### Faster answers with Inkling
-
-DSpark is a small helper model that comes with Inkling. It guesses the next few tokens, and Inkling
-checks them all at once. Only tokens that Inkling confirms are kept, so the quality of the answers
-does not change. It usually helps with code and reasoning. In normal chat the speed is about the
-same. It uses some more memory, so it is off by default.
-
-1. Prepare it once:
+3. Optionally, convert the DSpark draft model, which adds 0.64 GB on disk:
 
    ```sh
    tools/venv/bin/python -I tools/ink2/convert_dspark.py models/Inkling-2-Mini
    ```
 
-2. Turn it on when you start the program:
+### Check the available models
 
-   ```sh
-   PICOFORGE_INK2_DRAFT=auto ./pf -m inkling
-   ```
+```sh
+./pf models
+```
 
-The same setting works with `pf-agent` and `pf-server`.
+The output shows the names accepted by `-m`. Short names such as `q2`, `code5` and `inkling` also
+work when they identify a single model. `-m` also accepts the path to a GGUF file.
 
-### A Qwen version tuned for code
+## Usage
 
-In this version, the experts that code uses most are stored with more precision, and the rest stay
-as they are. On code it is closer to the larger Q4 version of the model, and it is a little slower.
-The [usage guide](docs/USAGE.md#code-tuned-weights) explains how to build it.
+Run one model process at a time. Each process loads its own model, and running several can exhaust
+the Mac's memory.
+
+### Chat
+
+Start a conversation:
+
+```sh
+./pf -m q2
+```
+
+Useful commands during a chat:
+
+| Command | Description |
+|:-|:-|
+| `/help` | List the available commands |
+| `/info` | Show the model, memory use and settings |
+| `/read FILE` | Send a text file as a message |
+| `/think`, `/nothink` | Turn reasoning on or off for the next replies |
+| `/effort` | Set the reasoning effort (Inkling only) |
+| `/ctx N` | Change the context size and clear the conversation |
+| `/power N` | Set the GPU duty cycle, from 1 to 100 percent |
+| `/reset` | Start a new conversation |
+| `/quit` | Exit |
+
+Press `Ctrl+C` to stop a reply. To run a single prompt and exit:
+
+```sh
+./pf -m q2 -p "Explain how a hash table works." -n 300
+```
+
+### Coding agent
+
+Run the agent from the project you want to work on, using the path to your picoforge folder:
+
+```sh
+/path/to/picoforge/pf-agent -m code5
+```
+
+You can also choose the project folder with `-w`:
+
+```sh
+./pf-agent -m code5 -w /path/to/project
+```
+
+The agent can list, read and search files, edit them, run shell commands and look things up on the
+web. It can read files and access the web without asking. By default, it asks for approval before it
+starts Chrome, changes a file or runs a command. `/auto` approves all of these actions for the rest
+of the session, so use it only where you can undo mistakes.
+
+With Qwen, sessions can be saved, resumed and compacted. Type `/help` for all the commands.
+
+### API server
+
+Start the server:
+
+```sh
+./pf-server -m code5
+```
+
+When the `serving` line appears, the API is available at `http://127.0.0.1:8080/v1`. You can test it
+from another terminal:
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "pf", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+| Endpoint | Purpose |
+|:-|:-|
+| `POST /v1/chat/completions` | OpenAI Chat Completions |
+| `POST /v1/messages` | Anthropic Messages |
+| `POST /v1/messages/count_tokens` | Anthropic token counting |
+| `GET /v1/models` | Information about the loaded model |
+| `GET /health` | Server status |
+
+The server handles one request at a time and always uses the model selected at startup, whatever
+name the client sends. By default, it accepts connections only from the same Mac. The
+[server guide](docs/SERVER.md) covers opencode, Claude Code, Pi and OpenAI SDK setup, along with
+authentication, network access and caching.
+
+### DSpark for Inkling
+
+DSpark is off by default. After converting it, enable it when you start a program:
+
+```sh
+PICOFORGE_INK2_DRAFT=auto ./pf -m inkling
+```
+
+The same variable works with `pf-agent` and `pf-server`. In our tests, DSpark sped up decoding for
+code and reasoning and made little difference in chat. It uses about 1.5 GiB more memory.
+
+### Benchmarks
+
+Measure Qwen's prompt processing speed, decoding speed and time to first token:
+
+```sh
+./pf-bench -m q2
+```
+
+It runs 3 warm-ups and 20 measured runs, then reports the median, p10 and p90. See the
+[benchmark protocol](docs/BENCHMARKS.md) for how to make results comparable.
+
+## Configuration
+
+### Common options
+
+| Option | Programs | Description |
+|:-|:-|:-|
+| `-m MODEL` | All | Model name or path to a GGUF file |
+| `-c N` | All | Context size in tokens |
+| `-n N` | All | Maximum number of tokens to generate per reply |
+| `-p TEXT` | `pf`, `pf-bench`, `pf-agent` | A single prompt in `pf`, the test prompt in `pf-bench`, or the first message in `pf-agent` |
+| `-w DIR` | `pf-agent` | Project folder |
+| `-h` | All | Show the available options |
+
+The default context is 8K tokens for Qwen and 32K for Inkling in `pf`. It is 100,000 tokens in
+`pf-agent` and `pf-server`. Larger contexts use more memory. In the Qwen chat, reasoning is off by
+default. In `pf-agent` and `pf-server`, it is on.
+
+The [usage guide](docs/USAGE.md) covers the main options, including sampling, reasoning, speculative
+decoding and prompt processing precision.
+
+### Environment variables
+
+| Variable | Description |
+|:-|:-|
+| `PICOFORGE_MODEL` | Default model name or path |
+| `PICOFORGE_MODELS` | Folder to search for models |
+| `PICOFORGE_SYSTEM` | System prompt for `pf` |
+| `PICOFORGE_SESSIONS` | Folder for saved agent sessions |
+| `PICOFORGE_KV_CACHE` | Folder for server checkpoints |
+| `PICOFORGE_INK2_DRAFT` | DSpark mode for Inkling: `auto`, or from 0 (off) to 7 draft tokens |
+
+Saved sessions and server checkpoints contain conversation data. Treat their folders as private.
+
+## Performance
+
+These results were measured on a 14-inch MacBook Pro with an M5 Pro, 64 GB of memory and 307 GB/s of
+memory bandwidth, connected to power. Speed varies with the prompt, context size and system load.
+
+| Model | Test | Result |
+|:-|:-|:-|
+| Qwen Q2 | Decoding after a short prompt | 32.2 tokens/s |
+| Qwen Q2 | Decoding with an 8K context | 29.0 tokens/s |
+| Qwen Q2 | Processing an 8K prompt | 26.9 s |
+| Inkling 2 Mini | Decoding after a short prompt | 42.2 tokens/s |
+| Inkling 2 Mini | Decoding after a 3,668-token prompt | 38.3 tokens/s |
+| Inkling 2 Mini | Processing a 3,668-token prompt | 553 tokens/s |
+
+These figures do not include speculative decoding. The Qwen results use 20 measured runs. The
+Inkling results come from alternating pairs of runs and have not yet been confirmed with the 20-run
+protocol. The two models were tested under different conditions, so this table does not compare
+them. Output quality has not been compared either.
+
+[Benchmarks](docs/BENCHMARKS.md#results) has the complete results, and [`bench/`](bench/README.md)
+has the measurement data.
 
 ## How it works
 
-This is what happens when you send a message:
+1. **Loading.** picoforge reads the model configuration and tokenizer from the GGUF file. It maps
+   the weights into memory without first copying the whole file. Inkling's dense BF16 weights are
+   also packed without loss for decoding.
+2. **Prompt formatting.** The conversation, including any tool definitions, is formatted with the
+   model's chat template and split into tokens.
+3. **Prefill.** The GPU processes the prompt in blocks, with the largest matrix products on the
+   Neural Accelerators. The default path uses FP32 operands.
+4. **Decoding.** The model computes a score for each possible next token, and picoforge selects one.
+   Specialized Metal kernels handle the packed weights, attention and expert layers.
+5. **Speculation.** A draft layer or model can propose several tokens, which the main model checks
+   together. Any token that does not match the main model's choice is rejected.
+6. **State reuse.** Attention caches and recurrent states stay in memory between turns. The agent
+   can save Qwen sessions, and the server saves checkpoints for both models.
 
-1. **Load.** When it starts, picoforge opens the model file, reads the model's settings from it and
-   makes the weights available to the GPU.
-2. **Split the text.** Your message becomes a list of tokens, the units the model works with.
-3. **Read the message.** The GPU processes many tokens together. This step is called prefill. It
-   uses the Neural Accelerators, the parts of the M5 GPU made for matrix calculations.
-4. **Write the answer.** The model gives a score to every possible next token. picoforge picks one,
-   adds it to the text and repeats. This step is called decode.
-5. **Guess ahead, when it helps.** A small draft model can suggest several tokens, which the main
-   model then checks. Qwen has one built in, and Inkling can use DSpark.
-6. **Remember.** picoforge keeps the state of the conversation, so your next message usually starts
-   from there. The server also saves it to disk.
+For Qwen, n-gram data is read from the SSD as needed. With Q4, a pool in memory holds recently used
+experts, and the others are loaded from the SSD.
 
-## How we check that it is correct
+See [Design](docs/DESIGN.md) for the components and the main technical decisions.
 
-Each step is compared with the one before it:
+## Correctness and testing
 
-1. A simple reference version, written in Python, gives the expected results.
-2. The C version on the CPU is compared with the reference.
-3. The fast version on the GPU is compared with those results.
+Correctness is checked in three stages. A Python reference, independent of the engine, provides the
+expected results. The C implementation on the CPU is compared with that reference, and the Metal
+implementation is then checked against validated results. Optimizations that change rounding must
+stay within fixed, measured limits.
 
-Small rounding differences are allowed only within fixed limits. Guessing ahead must give exactly
-the same tokens as normal decoding when the most likely token is always chosen.
+For end-to-end tests, logits must be within 0.001 of the reference. The reference uses FP32, or FP64
+for a long Inkling test where FP32 is not accurate enough. The Qwen suite also compares greedy
+output on a fixed set of prompts. Speculative decoding must produce exactly the same tokens as
+normal greedy decoding.
 
-To run the tests that need no model, first install the Python packages from step 2, option B. Then:
+After installing the Python packages, run the offline tests, which do not need model weights:
 
 ```sh
 make test-all
 ```
 
-## Find your way around the code
+Tests that need optional files may be skipped. Two more suites need additional files:
 
-| Folder | What is inside |
+| Command | What it tests | What it needs |
+|:-|:-|:-|
+| `make test-qwen4` | The full Qwen test suite | The Qwen reference files |
+| `make test-ink2-model` | Inkling with its real weights | The converted model and its reference files |
+
+Tests with real weights use a lot of memory. Close other programs that use the GPU and run only one
+test suite at a time.
+
+## Project structure
+
+| Path | Contents |
 |:-|:-|
-| `src/` | The engine and the four programs |
-| `tests/` | The tests |
-| `tools/` | Python references, model converters and measurement tools |
-| `bench/` | The measurements and how each one was made |
-| `docs/` | The guides and the project's history |
+| `src/qwen4_*` | Qwen engine and Metal kernels |
+| `src/ink2_*` | Inkling and DSpark engine and Metal kernels |
+| `src/gguf*` | GGUF loader |
+| `src/chat*` | Shared terminal chat |
+| `src/pf*` | Command-line programs, agent, server and shared modules |
+| `tools/` | Model converters, reference implementations and development tools |
+| `tests/` | Tests and fixtures |
+| `bench/` | Benchmark results and raw data |
+| `docs/` | Guides, design notes and model file hashes |
 
-## Learn more
+## Limitations
 
-* [Usage guide](docs/USAGE.md): options, model details and code tuned weights
-* [Server guide](docs/SERVER.md): how to connect your apps
-* [Design](docs/DESIGN.md): how the project is organised and what comes next
-* [Benchmarks](docs/BENCHMARKS.md): how we measure, and the results
-* [Development log](docs/devlog.md): what was tried, including what did not work
-* [History](docs/history.md): how the project started
+* Only the architectures listed above are supported. picoforge cannot run arbitrary GGUF models.
+* Only text input is supported.
+* The server handles one request at a time, without batching.
+* Inkling support is experimental. With Inkling, `pf-agent` cannot save sessions or compact
+  conversations yet.
+* Inkling prefill has been benchmarked on prompts of up to 24,576 tokens. Longer contexts have not
+  been benchmarked on the full engine.
+* The dense 27B Qwen4 model is not supported yet.
+
+## Troubleshooting
+
+**The Metal compiler is missing.** Install the Metal toolchain, then run `make` again:
+
+```sh
+xcodebuild -downloadComponent MetalToolchain
+```
+
+**The build asks you to accept the Xcode license.** This can happen after an Xcode update. Review and
+accept the license, then run `make` again:
+
+```sh
+sudo xcodebuild -license
+```
+
+**A model does not appear.** Run `./pf models` and check that its GGUF file is in `models/` or a
+direct subfolder. If you use `PICOFORGE_MODELS`, check that folder instead.
+
+**There is not enough memory.** Close other memory-intensive programs, make sure no other picoforge
+process is running, and choose a smaller context with `-c`.
+
+**A server client processes the whole conversation again.** Check the cache messages in the server
+log. The [server guide](docs/SERVER.md#the-log) explains them.
+
+## Documentation
+
+* [Usage guide](docs/USAGE.md): options, model details and code-tuned weights
+* [Server guide](docs/SERVER.md): API, caching and client setup
+* [Design](docs/DESIGN.md): architecture, principles and development stages
+* [Benchmarks](docs/BENCHMARKS.md): measurement protocol and results
+* [Development log](docs/devlog.md): changes, experiments and findings
+* [Project history](docs/history.md): earlier models and milestones
+
+## Contributing
+
+Bug reports and pull requests are welcome.
+
+When reporting a bug, include your Mac model, macOS version, picoforge commit, model, exact command
+and error message. Remove API keys and private conversation content from any logs you share.
+
+Before opening a pull request:
+
+1. Keep the change focused and explain why it is needed.
+2. Add or update tests when behavior changes.
+3. Run `make test-all` and report any failed or skipped tests.
+4. For numerical changes, compare the results with the reference and report the differences.
+5. For performance changes, include before and after measurements made with the
+   [benchmark protocol](docs/BENCHMARKS.md).
+
+Please open an issue before starting a large change or adding a model. Do not commit model weights.
 
 ## License
 
-The code uses the [MIT license](LICENSE). The models have their own licenses: the Qwen Community
-License for Qwen3.8, and Apache 2.0 for Inkling 2 Mini.
+picoforge is released under the [MIT License](LICENSE). Model weights are distributed separately
+under their own licenses: the Qwen Community License for Qwen3.8 and Apache 2.0 for Inkling 2 Mini.
+Review the relevant license before using or redistributing a model.
 
 ## Credits
 
 picoforge follows the approach of [DwarfStar](https://github.com/antirez/ds4) by antirez, who also
-publishes the Qwen model files used here. When an idea is adapted from its code, the source is cited
-in picoforge.
+publishes the Qwen GGUF files used by this project. Ideas adapted from DwarfStar are credited in the
+source code.
+
+Qwen3.8 Flash Next is developed by the Qwen team. Inkling 2 Mini and its DSpark draft model are
+published by Thinking Machines Lab.
