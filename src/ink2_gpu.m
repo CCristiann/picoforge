@@ -105,10 +105,7 @@ static void depth(Enc *e, Buf queries, uint32_t nq, const size_t *states, uint32
     struct { uint32_t n, ns, q_stride; uint32_t off[MAX_STATES]; } a = {e->g->m->c.hidden, ns, (uint32_t)TH(e->g), {0}};
     if (ns > MAX_STATES) { fprintf(stderr, "ink2 gpu: %u depth states\n", ns); abort(); }
     for (uint32_t s = 0; s < ns; s++) a.off[s] = (uint32_t)states[s];
-    const char *wd = getenv("PICOFORGE_INK2_SMALL_TG");             /* decode 512, as ink2_rms_t */
-    NSUInteger tg = decoding(e) ? (wd ? (NSUInteger)atoi(wd) : 512) : 256;
-    int fast = decoding(e) && !getenv("PICOFORGE_INK2_DEPTH_SERIAL");   /* A/B */
-    go(e, fast ? "ink2_depth1" : "ink2_depth_t", MTLSizeMake(nq, rows, 1), tg, 3, (Buf[]){queries, (Buf){e->g->act, 0}, out}, &a, sizeof a);
+    go(e, decoding(e) ? "ink2_depth1" : "ink2_depth_t", MTLSizeMake(nq, rows, 1), decoding(e) ? DECODE_THREADS : 256, 3, (Buf[]){queries, (Buf){e->g->act, 0}, out}, &a, sizeof a);
 }
 
 /* block regions blocks[0..nb) followed by the extra regions */
@@ -219,7 +216,7 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
     Buf ab[7] = {A(g, r->q), kc, vc, A(g, r->rel), W(g, "blk.%u.attn_rel_bias.weight", i), A(g, r->sink), A(g, r->att)};
     uint32_t extent = full ? c->rel_extent : c->window;
     int gated = 0;
-    if (!decoding(e) && hd <= 128 && c->rel_dim <= 16 && !getenv("PICOFORGE_INK2_SIMPLE_ATTN")) {
+    if (!decoding(e) && hd <= 128 && c->rel_dim <= 16) {
         /* a block: Q K^T and P V on the Neural Accelerators, 32 tokens of one head per threadgroup */
         struct { uint32_t heads, kv_heads, head_dim, pos0, window, full, cap, extent, rel_dim, t, t_first, stride; } aa = {
             heads, kvh, hd, g->pos, c->window, (uint32_t)full, cap, extent, c->rel_dim, e->t, 0, 0};
@@ -233,7 +230,7 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
         aa.stride = (keys + 63) / 64 * 64;
         size_t room = r->logits - r->act, fit = room / ((size_t)heads * aa.stride) / 32 * 32;
         if (fit < step) {
-            uint32_t few = max_u((uint32_t)fit, min_u(step, tile_rows("PICOFORGE_INK2_SCORES_MIN", 128)));
+            uint32_t few = max_u((uint32_t)fit, min_u(step, g->scores_min ? g->scores_min : 128));
             if (5 * (room / ((size_t)heads * few)) >= 2 * (size_t)keys) step = few;
             aa.stride = min_u(aa.stride, (uint32_t)(room / ((size_t)heads * step) / 64 * 64));
         }
@@ -244,7 +241,7 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             fence(e);
         }
-    } else if (decoding(e) && hd <= 128 && hd % 4 == 0 && c->rel_dim <= 16 && !getenv("PICOFORGE_INK2_SIMPLE_ATTN")) {
+    } else if (decoding(e) && hd <= 128 && hd % 4 == 0 && c->rel_dim <= 16) {
         /* decode: the keys split across threadgroups of 256, then merged with the sink and gated. Token t
          * reads the keys up to its own position only, and has its own rows and `part`. */
         size_t part = part_floats(c, g->n_ctx);
@@ -291,39 +288,27 @@ static void moe(Enc *e, uint32_t i) {
     Buf bias = W(g, "blk.%u.exp_probs_b.bias", i), ids = {g->ids, 0};
     lin(e, W(g, "blk.%u.ffn_gate_inp.weight", i), &y->router, A(g, r->x), A(g, r->router));
     struct { uint32_t t, experts, k; float scale; } ra = {e->t, E, K, c->route_scale};
-    if (getenv("PICOFORGE_INK2_SERIAL_ROUTER"))  /* one thread per token (A/B): 13.4 ms of a 45 ms decode token */
-        go(e, "ink2_router_batch", MTLSizeMake((e->t + 63) / 64, 1, 1), 64, 4, (Buf[]){A(g, r->router), bias, ids, A(g, r->weights)}, &ra, sizeof ra);
-    else
-        go(e, "ink2_router_par", MTLSizeMake(e->t, 1, 1), 128, 4, (Buf[]){A(g, r->router), bias, ids, A(g, r->weights)}, &ra, sizeof ra);
+    go(e, "ink2_router_par", MTLSizeMake(e->t, 1, 1), 128, 4, (Buf[]){A(g, r->router), bias, ids, A(g, r->weights)}, &ra, sizeof ra);
     if (decoding(e)) {                                         /* each token's k experts */
-        /* lanes on 16-value sub-blocks (NVFP4) / 8-value groups (MXFP8); PICOFORGE_INK2_EXPERT_BLOCKS: whole blocks (A/B) */
-        int whole = getenv("PICOFORGE_INK2_EXPERT_BLOCKS") != NULL;
-        int single = getenv("PICOFORGE_INK2_EXPERT_ROW") != NULL;   /* one row per threadgroup (A/B) */
         ExpertArgs ga = {y->gate_up.type, 2 * F, H, K, gbytes, c->gate_softcap, c->up_softcap};
         ExpertArgs da = {y->down.type, H, F, K, dbytes, c->gate_softcap, c->up_softcap};
         parallel_begin(e);
         for (size_t t = 0; t < e->t; t++) {
             Buf bufs[5] = {gw, gf, at(ids, t * K), Aplus(g, r->x, t * H), Aplus(g, r->act, t * K * F)};
-            if (whole || single)
-                go(e, whole ? "ink2_expert_gate_up" : "ink2_expert_gate_up16", MTLSizeMake(F, K, 1), 32, 5, bufs, &ga, sizeof ga);
-            else    /* gate and up rows in one pass, 4 rows per threadgroup */
-                go(e, "ink2_expert_gate_up_pair", MTLSizeMake((F + 3) / 4, K, 1), 128, 5, bufs, &ga, sizeof ga);
+            go(e, "ink2_expert_gate_up_pair", MTLSizeMake((F + 3) / 4, K, 1), 128, 5, bufs, &ga, sizeof ga);
         }
         parallel_end(e);
         parallel_begin(e);
         for (size_t t = 0; t < e->t; t++) {
             Buf bufs[6] = {dw, df, at(ids, t * K), Aplus(g, r->act, t * K * F), Aplus(g, r->weights, t * K), Aplus(g, r->moe_out, t * H)};
-            if (whole || single)
-                go(e, whole ? "ink2_expert_down" : "ink2_expert_down16", MTLSizeMake(H, 1, 1), 32, 6, bufs, &da, sizeof da);
-            else
-                go(e, "ink2_expert_down4", MTLSizeMake((H + 3) / 4, 1, 1), 128, 6, bufs, &da, sizeof da);
+            go(e, "ink2_expert_down4", MTLSizeMake((H + 3) / 4, 1, 1), 128, 6, bufs, &da, sizeof da);
         }
         parallel_end(e);
         return;
     }
     /* prefill: pairs grouped by expert, their inputs gathered in group order (through ypair), grouped
      * GEMMs, then each token's k experts in slot order */
-    uint32_t pairs = e->t * K, fixed = tile_rows("PICOFORGE_INK2_EXPERT_TILE", 0);   /* 64, 32, 16 or 8: one tile size (A/B) */
+    uint32_t pairs = e->t * K, fixed = g->expert_tile;         /* 64, 32, 16 or 8: one tile size (tests) */
     struct { uint32_t pairs, experts, tile_rows; } gra = {pairs, E, fixed};
     Buf grp = {g->group, 0}, ord = {g->order, 0}, whr = {g->where, 0}, ypair = A(g, r->ypair);
     go(e, "ink2_group", MTLSizeMake(1, 1, 1), 128, 4, (Buf[]){ids, grp, ord, whr}, &gra, sizeof gra);
@@ -509,13 +494,13 @@ static int forward_block(Ink2Gpu *g, const int32_t *tokens, uint32_t T, float *l
         g->pos += T;
         /* a caller that wanted logits samples a token and decodes it next: encode that token's
          * buffer now, hidden behind this one's GPU time (~0.9 ms of CPU per token) */
-        if (logits && !trace && !exact && g->pos < g->n_ctx && !g->profile && !getenv("PICOFORGE_INK2_NO_PREENCODE")) {
+        if (logits && !trace && !exact && g->pos < g->n_ctx && !g->profile && !g->no_preencode) {
             g->next = encode_block(g, 1, false, false);
             g->next_pos = g->pos;
         }
         [cb waitUntilCompleted];
         if (g->profile) ink2_gpu_print_profile(g, T);
-        if (getenv("PICOFORGE_INK2_TIMING"))      /* where a block's time goes: CPU encoding, GPU work */
+        if (g->timing)                            /* where a block's time goes: CPU encoding, GPU work */
             fprintf(stderr, "ink2 timing: T %u, encode %.2f ms%s, GPU %.2f ms, wall %.2f ms\n", T, (encoded - began) * 1e3,
                     reused ? " (pre-encoded)" : "", (cb.GPUEndTime - cb.GPUStartTime) * 1e3, (CFAbsoluteTimeGetCurrent() - began) * 1e3);
         if (cb.error) {
@@ -605,16 +590,16 @@ int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace) {
 /* ------------------------------------------------------------------ setup */
 
 static const char *const KERNELS[] = {
-    "ink2_matvec", "ink2_expert_gate_up", "ink2_expert_down", "ink2_copy", "ink2_add", "ink2_mul_sigmoid", "ink2_softcap",
-    "ink2_gate_mix", "ink2_gemm", "ink2_router_batch", "ink2_group", "ink2_expert_combine", "ink2_rms_t", "ink2_head_clip_t",
-    "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_conv_log", "ink2_attend_t", "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64",
-    "ink2_attend_split", "ink2_attend_merge", "ink2_matvec8", "ink2_router_par", "ink2_expert_gate_up16", "ink2_expert_down16",
-    "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_gemm64d", "ink2_gemm16d", "ink2_gather",
-    "ink2_gate_up_direct64", "ink2_gate_up_direct32", "ink2_gate_up_direct16", "ink2_gate_up_direct8",
-    "ink2_down_direct64", "ink2_down_direct32", "ink2_down_direct16", "ink2_down_direct8", "ink2_matvec12",
-    "ink2_matvec12_2", "ink2_matvec12_3", "ink2_matvec12_4", "ink2_matvec12_5", "ink2_matvec12_6", "ink2_matvec12_7", "ink2_matvec12_8",
-    "ink2_spark_mix", "ink2_spark_heads", "ink2_spark_rows", "ink2_spark_fill", "ink2_spark_attend", "ink2_spark_merge",
-    "ink2_spark_gated", "ink2_spark_concat", "ink2_spark_state", "ink2_spark_transpose", "ink2_spark_pick", "ink2_spark_choose"};
+    "ink2_copy", "ink2_add", "ink2_mul_sigmoid", "ink2_softcap", "ink2_gate_mix", "ink2_group", "ink2_expert_combine",
+    "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_conv_log", "ink2_attend_t",
+    "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_attend_split", "ink2_attend_merge", "ink2_matvec8",
+    "ink2_router_par", "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_gemm64d",
+    "ink2_gemm16d", "ink2_gather", "ink2_gate_up_direct64", "ink2_gate_up_direct32", "ink2_gate_up_direct16",
+    "ink2_gate_up_direct8", "ink2_down_direct64", "ink2_down_direct32", "ink2_down_direct16", "ink2_down_direct8",
+    "ink2_matvec12", "ink2_matvec12_2", "ink2_matvec12_3", "ink2_matvec12_4", "ink2_matvec12_5", "ink2_matvec12_6",
+    "ink2_matvec12_7", "ink2_matvec12_8", "ink2_spark_mix", "ink2_spark_heads", "ink2_spark_rows", "ink2_spark_fill",
+    "ink2_spark_attend", "ink2_spark_merge", "ink2_spark_gated", "ink2_spark_concat", "ink2_spark_state",
+    "ink2_spark_transpose", "ink2_spark_pick", "ink2_spark_choose"};
 
 /* About 2 s after the last command buffer the system no longer keeps the buffers ready for the GPU,
  * and the next one waits ~200 ms for them: most chat turns did. A residency set on the queue, or one
@@ -662,12 +647,22 @@ static void stop_keepalive(Ink2Gpu *g) {
 
 _Static_assert(sizeof KERNELS / sizeof *KERNELS <= sizeof ((Ink2Gpu *)0)->pnames / sizeof (char *), "pnames is too small");
 
+static uint32_t env_number(const char *name) {
+    const char *v = getenv(name);
+    return v ? (uint32_t)strtoul(v, NULL, 10) : 0;
+}
+
 int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint32_t n_ctx, char *err, size_t cap) {
     @autoreleasepool {
         *out = NULL;
         Ink2Gpu *g = calloc(1, sizeof *g);
         if (!g) return fail(err, cap, "ink2 gpu: out of memory");
         g->profile = getenv("PICOFORGE_INK2_PROFILE") != NULL;
+        g->timing = getenv("PICOFORGE_INK2_TIMING") != NULL;
+        g->no_preencode = getenv("PICOFORGE_INK2_NO_PREENCODE") != NULL;
+        g->dense_tile = env_number("PICOFORGE_INK2_DENSE_TILE");
+        g->expert_tile = env_number("PICOFORGE_INK2_EXPERT_TILE");
+        g->scores_min = env_number("PICOFORGE_INK2_SCORES_MIN");
         g->stages = [NSMutableDictionary dictionary];
         const Ink2Config *c = &m->c;
         g->m = m;

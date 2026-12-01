@@ -1,7 +1,8 @@
-/* Metal kernels of the Inkling 2 decode against the C CPU ops (which passed G3).
+/* The Metal kernels the Inkling 2 engine uses, against the C CPU ops (which passed G3).
  *   test_ink2_gpu_ops MODEL.gguf ink2.metallib
- * Dense matvecs (BF16) and routed experts (NVFP4 and MXFP8 layers) on the model's own weights,
- * random inputs; only the summation order differs, so the bound is a relative 1e-5. */
+ * Decode: matvecs (BF16, packed or not), the router and the routed experts (NVFP4 and MXFP8
+ * layers). Prefill: GEMMs, grouped experts, attention. On the model's own weights with random
+ * inputs; only the summation order differs, so the bound is a relative 1e-5. */
 #import <Metal/Metal.h>
 #include "ink2_model.h"
 #include "ink2_gpu.h"     /* INK2_ROWS */
@@ -13,7 +14,7 @@
 typedef struct { uint32_t rows, cols, type; } MatArgs;
 typedef struct { uint32_t type, rows, cols, k; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertArgs;
 typedef struct { uint32_t t, n, k, wtype, x_stride, y_stride; } GemmArgs;
-typedef struct { uint32_t t, experts, k; float scale; } RouterBatchArgs;
+typedef struct { uint32_t t, experts, k; float scale; } RouterArgs;
 typedef struct { uint32_t pairs, experts, tile_rows; } GroupArgs;
 typedef struct { uint32_t type, n, k, experts, tile_rows; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
 typedef struct { uint32_t t, n, k; } CombineArgs;
@@ -278,11 +279,6 @@ int main(int argc, char **argv) {
         NSError *e = nil;
         lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[2])] error:&e];
         if (!lib) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
-        id<MTLComputePipelineState> pm = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ink2_matvec"] error:&e];
-        id<MTLComputePipelineState> pg = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ink2_expert_gate_up"] error:&e];
-        id<MTLComputePipelineState> pd = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ink2_expert_down"] error:&e];
-        id<MTLComputePipelineState> pgemm = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ink2_gemm"] error:&e];
-        if (!pm || !pg || !pd || !pgemm) { fprintf(stderr, "pipelines: %s\n", e.localizedDescription.UTF8String); return 1; }
         store = gpu_weights_open((__bridge void *)dev, &m.g, 0);
         const Ink2Config *c = &m.c;
         uint32_t H = c->hidden, F = c->ffn, K = c->top_k;
@@ -313,14 +309,16 @@ int main(int argc, char **argv) {
                 for (uint32_t t = 0; t < T; t++) ink2_matvec(gm[k].w, xt + (size_t)t * Kd, want + (size_t)t * N);
                 id<MTLBuffer> xb = floats(xt, (size_t)T * Kd), yb = floats(NULL, (size_t)T * N);
                 GemmArgs ga = {T, N, Kd, gm[k].w->type, Kd, N};
-                for (uint32_t tile = 16; tile <= 64; tile *= 2) {          /* the tile sizes the host picks */
+                for (int v = 0; v < 4; v++) {              /* the host's tiles, staged; and in place when K allows it */
+                    static const char *const kernels[4] = {"ink2_gemm16", "ink2_gemm64", "ink2_gemm16d", "ink2_gemm64d"};
+                    uint32_t tile = v % 2 ? 64 : 16;
+                    if (v >= 2 && Kd % 32) continue;
                     memset(yb.contents, 0x7f, yb.length);
-                    run(tile == 16 ? kernel_pipe("ink2_gemm16") : tile == 64 ? kernel_pipe("ink2_gemm64") : pgemm,
-                        ^(id<MTLComputeCommandEncoder> enc) {
+                    run(kernel_pipe(kernels[v]), ^(id<MTLComputeCommandEncoder> enc) {
                         [enc setBuffer:wb offset:off atIndex:0]; [enc setBuffer:xb offset:0 atIndex:1];
                         [enc setBuffer:yb offset:0 atIndex:2]; [enc setBytes:&ga length:sizeof ga atIndex:3];
                     }, MTLSizeMake((N + 63) / 64, (T + tile - 1) / tile, 1), 128);
-                    snprintf(what, sizeof what, "gemm%u T=%u %s", tile, T, name);
+                    snprintf(what, sizeof what, "%s T=%u %s", kernels[v] + 5, T, name);
                     report(what, yb.contents, want, (size_t)T * N);
                 }
                 free(xt); free(want);
@@ -332,10 +330,10 @@ int main(int argc, char **argv) {
                 id<MTLBuffer> wb = weight(name, &off);
                 id<MTLBuffer> xb = floats(mats[k].in, mats[k].w->cols), yb = floats(NULL, mats[k].w->rows);
                 MatArgs a = {mats[k].w->rows, mats[k].w->cols, mats[k].w->type};
-                run(pm, ^(id<MTLComputeCommandEncoder> enc) {
+                run(kernel_pipe("ink2_matvec8"), ^(id<MTLComputeCommandEncoder> enc) {
                     [enc setBuffer:wb offset:off atIndex:0]; [enc setBuffer:xb offset:0 atIndex:1];
                     [enc setBuffer:yb offset:0 atIndex:2]; [enc setBytes:&a length:sizeof a atIndex:3];
-                }, MTLSizeMake(a.rows, 1, 1), 32);
+                }, MTLSizeMake((a.rows + 3) / 4, 1, 1), 128);
                 ink2_matvec(mats[k].w, mats[k].in, cpu);
                 snprintf(what, sizeof what, "matvec %s", name);
                 report(what, yb.contents, cpu, a.rows);
@@ -361,17 +359,17 @@ int main(int argc, char **argv) {
             uint64_t dbytes = (uint64_t)H * (y->down.type == INK2_NVFP4 ? F / 64 * 36 : F / 32 * 33);
             ExpertArgs ga = {y->gate_up.type, 2 * F, H, K, gbytes, c->gate_softcap, c->up_softcap};
             ExpertArgs da = {y->down.type, H, F, K, dbytes, c->gate_softcap, c->up_softcap};
-            run(pg, ^(id<MTLComputeCommandEncoder> enc) {
+            run(kernel_pipe("ink2_expert_gate_up_pair"), ^(id<MTLComputeCommandEncoder> enc) {
                 [enc setBuffer:gw offset:goff atIndex:0]; [enc setBuffer:(gf ? gf : gw) offset:(gf ? foff : 0) atIndex:1];
                 [enc setBuffer:idb offset:0 atIndex:2]; [enc setBuffer:xb offset:0 atIndex:3];
                 [enc setBuffer:actb offset:0 atIndex:4]; [enc setBytes:&ga length:sizeof ga atIndex:5];
-            }, MTLSizeMake(F, K, 1), 32);
-            run(pd, ^(id<MTLComputeCommandEncoder> enc) {
+            }, MTLSizeMake((F + 3) / 4, K, 1), 128);
+            run(kernel_pipe("ink2_expert_down4"), ^(id<MTLComputeCommandEncoder> enc) {
                 [enc setBuffer:dw offset:doff atIndex:0]; [enc setBuffer:(df ? df : dw) offset:(df ? fdoff : 0) atIndex:1];
                 [enc setBuffer:idb offset:0 atIndex:2]; [enc setBuffer:actb offset:0 atIndex:3];
                 [enc setBuffer:wtb offset:0 atIndex:4]; [enc setBuffer:outb offset:0 atIndex:5];
                 [enc setBytes:&da length:sizeof da atIndex:6];
-            }, MTLSizeMake(H, 1, 1), 32);
+            }, MTLSizeMake((H + 3) / 4, 1, 1), 128);
             float *gu = malloc(2 * F * sizeof *gu), *act = malloc((size_t)K * F * sizeof *act), *ey = malloc(H * sizeof *ey);
             memset(cpu, 0, H * sizeof *cpu);
             for (uint32_t k = 0; k < K; k++) {
@@ -424,11 +422,11 @@ int main(int argc, char **argv) {
                 id<MTLBuffer> wb2 = floats(NULL, (size_t)T2 * K);
                 id<MTLBuffer> whr = [dev newBufferWithLength:T2 * K * 4 options:MTLResourceStorageModeShared];
                 id<MTLBuffer> yb2 = floats(NULL, (size_t)T2 * K * H), outb2 = floats(NULL, (size_t)T2 * H);
-                RouterBatchArgs ra = {T2, E, K, c->route_scale};
-                run(kernel_pipe("ink2_router_batch"), ^(id<MTLComputeCommandEncoder> enc) {
+                RouterArgs ra = {T2, E, K, c->route_scale};
+                run(kernel_pipe("ink2_router_par"), ^(id<MTLComputeCommandEncoder> enc) {
                     [enc setBuffer:lb offset:0 atIndex:0]; [enc setBuffer:bias offset:boff atIndex:1];
                     [enc setBuffer:idb2 offset:0 atIndex:2]; [enc setBuffer:wb2 offset:0 atIndex:3]; [enc setBytes:&ra length:sizeof ra atIndex:4];
-                }, MTLSizeMake((T2 + 63) / 64, 1, 1), 64);
+                }, MTLSizeMake(T2, 1, 1), 128);
                 ExpertWeights ew = {gw, gf, dw, df, goff, gf ? foff : goff, doff, df ? fdoff : doff, gbytes, dbytes};
                 for (uint32_t size = 4; size <= 64; size *= 2) {
                     uint32_t tile = size == 4 ? 0 : size;                  /* 0: the engine's mixed sizes */

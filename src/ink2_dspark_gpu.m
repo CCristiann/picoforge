@@ -62,9 +62,8 @@ static Buf region(const Ink2DsparkGpu *s, size_t floats) { return (Buf){s->work,
 static void mul(Enc *e, Buf w, uint32_t rows, uint32_t cols, uint32_t t, Buf x, Buf y) {
     e->g->weight = cols > rows ? "narrowing" : rows > cols ? "widening" : "square";    /* the profile's label */
     struct { uint32_t t, n, k, wtype, x_stride, y_stride; } a = {t, rows, cols, 30, cols, rows};
-    uint32_t m = t <= 512 ? 16 : 64;
-    const char *kernel = cols % 32 == 0 ? (m == 16 ? "ink2_gemm16d" : "ink2_gemm64d") : m == 16 ? "ink2_gemm16" : "ink2_gemm64";
-    go(e, kernel, MTLSizeMake((rows + 63) / 64, (t + m - 1) / m, 1), 128, 3, (Buf[]){w, x, y}, &a, sizeof a);
+    uint32_t m = dense_tile(e->g, t);
+    go(e, gemm_kernel(m, cols), MTLSizeMake((rows + 63) / 64, (t + m - 1) / m, 1), 128, 3, (Buf[]){w, x, y}, &a, sizeof a);
 }
 
 /* as mul, for the block's few rows */

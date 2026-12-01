@@ -59,7 +59,11 @@ struct Ink2Gpu {
     const char *pnames[96];
     void *pstates[96];
     size_t npipes;
-    /* PICOFORGE_INK2_PROFILE: GPU time per stage (kernel, and the weight of a dense product) */
+    /* environment, read once at open (a lookup per dispatch cost CPU time for every token): tests and
+     * diagnostics. 0: the engine's own choice. PROFILE: GPU time per stage (kernel, and the weight
+     * of a dense product) */
+    uint32_t dense_tile, expert_tile, scores_min;    /* PICOFORGE_INK2_DENSE_TILE, _EXPERT_TILE, _SCORES_MIN */
+    bool timing, no_preencode;                       /* _TIMING, _NO_PREENCODE */
     bool profile;
     const char *weight;                          /* the last W() name, for the stage's label */
     NSMutableDictionary<NSString *, NSMutableArray<id<MTLCommandBuffer>> *> *stages;
@@ -183,11 +187,17 @@ static inline void copy(Enc *e, Buf src, Buf dst, size_t n) { elems(e, "ink2_cop
 
 /* The rows of a dense prefill tile. The GPU computes the empty rows of a tile too, so a short block
  * takes smaller tiles, with the same bits (bench/ink2/l6_prefill_20261130); the experts' tiles mix
- * sizes (ink2.metal tile_split). `env` overrides the default (A/B; also used for other numbers). */
-static inline uint32_t tile_rows(const char *env, uint32_t rows) {
-    const char *v = getenv(env);
-    return v ? (uint32_t)atoi(v) : rows;
+ * sizes (ink2.metal tile_split). */
+static inline uint32_t dense_tile(const Ink2Gpu *g, uint32_t t) { return g->dense_tile ? g->dense_tile : t <= 512 ? 16 : 64; }
+
+/* tiles of m (16 or 64) tokens; with cols a multiple of 32 the kernel reads x and writes y in place */
+static inline const char *gemm_kernel(uint32_t m, uint32_t cols) {
+    return cols % 32 == 0 ? (m == 16 ? "ink2_gemm16d" : "ink2_gemm64d") : m == 16 ? "ink2_gemm16" : "ink2_gemm64";
 }
+
+/* threads per row of the norms and the attention over depth in decode (short prompt, alternating:
+ * 32 -> 22.0 tok/s, 256 -> 32.9, 512 -> 33.7, 1024 -> 32.4) */
+enum { DECODE_THREADS = 512 };
 
 /* Y[t] = W X[t] for the block's T rows: matvec when decoding, a Neural Accelerator GEMM for a prefill
  * block. Packed weights are read once for all the tokens; the other matrices (small) once for each. */
@@ -206,24 +216,14 @@ static inline void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
         int own = tokens_begin(e);
         for (size_t t = 0; t < e->t; t++) {
             Buf bufs[3] = {w, at(x, t * shape->cols), at(y, t * shape->rows)};
-            if (getenv("PICOFORGE_INK2_MATVEC1"))     /* one row per threadgroup, scalar loads (A/B) */
-                go(e, "ink2_matvec", MTLSizeMake(shape->rows, 1, 1), 32, 3, bufs, &a, sizeof a);
-            else
-                go(e, "ink2_matvec8", MTLSizeMake((shape->rows + 3) / 4, 1, 1), 128, 3, bufs, &a, sizeof a);
+            go(e, "ink2_matvec8", MTLSizeMake((shape->rows + 3) / 4, 1, 1), 128, 3, bufs, &a, sizeof a);
         }
         tokens_end(e, own);
     } else {
         struct { uint32_t t, n, k, wtype, x_stride, y_stride; } a = {e->t, shape->rows, shape->cols, shape->type, shape->cols, shape->rows};
-        if (getenv("PICOFORGE_INK2_GEMM32"))      /* the 32-token tile (A/B) */
-            go(e, "ink2_gemm", MTLSizeMake((shape->rows + 63) / 64, (e->t + 31) / 32, 1), 128, 3, (Buf[]){w, x, y}, &a, sizeof a);
-        else {
-            uint32_t m = tile_rows("PICOFORGE_INK2_DENSE_TILE", e->t <= 512 ? 16 : 64);
-            /* K a multiple of 32: x and y in place; PICOFORGE_INK2_STAGED: always staged (A/B) */
-            int direct = shape->cols % 32 == 0 && !getenv("PICOFORGE_INK2_STAGED");
-            const char *kernel = direct ? (m == 16 ? "ink2_gemm16d" : "ink2_gemm64d") : m == 16 ? "ink2_gemm16" : "ink2_gemm64";
-            go(e, kernel, MTLSizeMake((shape->rows + 63) / 64, (e->t + m - 1) / m, 1), 128, 3,
-               (Buf[]){w, x, y}, &a, sizeof a);
-        }
+        uint32_t m = dense_tile(e->g, e->t);
+        go(e, gemm_kernel(m, shape->cols), MTLSizeMake((shape->rows + 63) / 64, (e->t + m - 1) / m, 1), 128, 3,
+           (Buf[]){w, x, y}, &a, sizeof a);
     }
 }
 
@@ -231,10 +231,7 @@ static inline void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
 static inline void rms(Enc *e, Buf x, Buf w, Buf y, uint32_t rows, uint32_t n, uint32_t x_stride, uint32_t y_stride, float eps) {
     struct { uint32_t n, wtype, rows, x_stride, y_stride; float eps; } a = {n, w.b ? 30u : 0u, rows, x_stride, y_stride, eps};
     NSUInteger tg = n < 256 ? (n + 31) / 32 * 32 : 256;
-    /* decode: 512 threads (short-prompt decode, alternating: 32 -> 22.0, 256 -> 32.9, 512 -> 33.7,
-     * 1024 -> 32.4 tok/s); PICOFORGE_INK2_SMALL_TG overrides it for A/B */
-    const char *wd = getenv("PICOFORGE_INK2_SMALL_TG");
-    if (decoding(e)) tg = wd ? (NSUInteger)atoi(wd) : 512;
+    if (decoding(e)) tg = DECODE_THREADS;
     go(e, "ink2_rms_t", MTLSizeMake(rows, 1, 1), tg, 3, (Buf[]){x, w.b ? w : x, y}, &a, sizeof a);
 }
 
