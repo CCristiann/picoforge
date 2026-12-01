@@ -96,7 +96,7 @@ saw. Against the Q4 as the reference (KL: lower is closer to the Q4):
 
 [ccristiann/Qwen3.8-Flash-Next-picoforge-gguf](https://huggingface.co/ccristiann/Qwen3.8-Flash-Next-picoforge-gguf)
 holds the 4-bit experts and the ranking (6.6 GB). `tools/quant/build_mixed.py` rebuilds either file
-from the Q2 in about two minutes, byte for byte. Each result is a new file of about 140 GB, next to
+from the Q2 in about two minutes, byte for byte. Each result is a new file of about 150 GB, next to
 the Q2. With the Q2 in `models/` and the Python packages installed
 (`python3 -m venv tools/venv`, then `tools/venv/bin/pip install -r tools/requirements.txt`):
 
