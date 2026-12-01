@@ -162,6 +162,7 @@ Alternating pairs, not the 20-run protocol, which is still to do.
 | Prefill, 24576 tokens | 487 tok/s | GPU time, 3 pairs, was 408 (the same evidence) |
 | Decode, after 3668 tokens | 38.3 tok/s | the same 6 pairs |
 | Decode, short prompt | 42.2 tok/s | 6 pairs ([`l6_stages_20261130`](../bench/ink2/l6_stages_20261130/README.md)) |
+| Decode, after 15K / 31K / 61K tokens | 33.3 / 29.0 / 21.5 tok/s | one run each ([`long_decode_20261202`](../bench/ink2/long_decode_20261202/README.md)); they were 31.7 / 24.1 / 16.9 |
 | Prefill of a 14-token message, 3 s after the last | 171 ms | 5 pairs ([`prefill_20261130`](../bench/ink2/prefill_20261130/README.md)); it was 499 ms before [`l6_prefill_20261130`](../bench/ink2/l6_prefill_20261130/README.md) |
 
 With DSpark at `auto`, greedy decode is 1.1–1.6x faster on code, corrections, reasoning and a long

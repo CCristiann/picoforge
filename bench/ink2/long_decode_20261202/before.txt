@@ -1,0 +1,5 @@
+short0     prompt     24 tok, prefill    5.9 tok/s (GPU    0.2 s), decode  42.0 tok/s, GPU per token median  23.38 ms (p10 22.95, p90 23.94, n 63)
+c4000_a    prompt   3987 tok, prefill  544.2 tok/s (GPU    7.1 s), decode  36.1 tok/s, GPU per token median  26.94 ms (p10 26.42, p90 28.58, n 63)
+c16000_a   prompt  15342 tok, prefill  510.9 tok/s (GPU   29.8 s), decode  30.4 tok/s, GPU per token median  32.56 ms (p10 31.13, p90 33.65, n 63)
+c32000_a   prompt  30726 tok, prefill  446.1 tok/s (GPU   68.5 s), decode  23.4 tok/s, GPU per token median  41.93 ms (p10 40.41, p90 45.24, n 63)
+c64000_a   prompt  61378 tok, prefill  367.2 tok/s (GPU  166.5 s), decode  16.9 tok/s, GPU per token median  58.27 ms (p10 56.44, p90 61.00, n 63)
