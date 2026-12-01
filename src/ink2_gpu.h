@@ -15,6 +15,7 @@ void ink2_gpu_close(Ink2Gpu *g);
  * attention only reads positions written since). */
 void ink2_gpu_reset(Ink2Gpu *g);
 uint32_t ink2_gpu_position(const Ink2Gpu *g);
+uint32_t ink2_gpu_capacity(const Ink2Gpu *g);             /* the context it was opened with */
 /* The state after the tokens so far (the keys and values later tokens can read, the conv
  * histories), to continue from it later with the same model. The file does not depend on the
  * context or block size; read fails (and leaves an empty cache) if it is damaged or the context too
@@ -27,6 +28,23 @@ void ink2_gpu_memory(const Ink2Gpu *g, uint64_t *in_use, uint64_t *budget);   /*
  * token. logits and trace (when not NULL) are those of the last token. progress after each block. */
 int ink2_gpu_forward(Ink2Gpu *g, const int32_t *tokens, size_t count, float *logits, float *trace,
                      void (*progress)(void *, size_t done, size_t total), void *ctx);
+/* `count` tokens (1 to INK2_ROWS, at most the prefill block) from the next position with the decode
+ * kernels: the logits of every token [count, vocab_unpadded], the same bits as ink2_gpu_token would
+ * give one at a time, and the same caches. trace (when not NULL) is that of the last token. */
+enum { INK2_ROWS = 8 };
+int ink2_gpu_rows(Ink2Gpu *g, const int32_t *tokens, uint32_t count, float *logits, float *trace);
+/* Right after ink2_gpu_rows: keep its first `keep` tokens (0 to count) and take back the others. The
+ * state is then, bit for bit, the one after those tokens alone. -1 if the last call was not
+ * ink2_gpu_rows, or keep is over its count. */
+int ink2_gpu_keep(Ink2Gpu *g, uint32_t keep);
+/* From now on every block also keeps, for each of its tokens, the states a drafter reads: for each v
+ * of `visits`, the output of layer application v - 1, or, for v = all the applications, the final
+ * normed state. ink2_gpu_visits copies them [count, 4, hidden]: of the first `count` tokens of the
+ * last block. The logits do not change. -1: no memory, or a v out of range; or, for
+ * ink2_gpu_visits, states not kept or a count over the block. */
+enum { INK2_GPU_VISITS = 4 };
+int ink2_gpu_keep_visits(Ink2Gpu *g, const uint32_t visits[INK2_GPU_VISITS]);
+int ink2_gpu_visits(const Ink2Gpu *g, uint32_t count, float *out);
 /* Decode one token at the next position: logits [vocab_unpadded]; trace as in ink2_cpu_token. */
 int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace);
 

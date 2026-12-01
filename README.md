@@ -111,8 +111,18 @@ python3 -I tools/ink2/convert.py models/Inkling-2-Mini models/Inkling-2-Mini/Ink
 ```
 
 With the 32K context of `pf` it uses ~23 GiB of GPU memory. Text only. `pf-server` keeps its
-checkpoints on disk as for Qwen; `pf-agent` has no saved sessions or compaction with it yet. The
-checkpoint's draft model is not used.
+checkpoints on disk as for Qwen; `pf-agent` has no saved sessions or compaction with it yet.
+
+The checkpoint's draft model, DSpark, is optional and off by default. With `auto`, decode is 1.1-1.6x
+faster on code, corrections, reasoning and a long prompt, and about the same in chat (0.97-1.02x);
+it takes 1.5 GiB more. The text is the same with it and without
+([measurements](bench/ink2/dspark_metal_20261130/README.md), 2 alternating pairs):
+
+```sh
+python3 -I tools/ink2/convert_dspark.py models/Inkling-2-Mini      # once: 0.64 GB more
+./pf -m inkling --draft auto                                      # or 1..7 drafts, always
+PICOFORGE_INK2_DRAFT=auto ./pf-server -m inkling                  # also pf-agent
+```
 
 On the same Mac, on AC power:
 

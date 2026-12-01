@@ -1,0 +1,13 @@
+prompt,mode,pair,draft,tokens,decode_tok_s,same,gpu_before,gpu_after,busy,slow_passes,passes
+code_new,sampled,0,0,300,40.9,True,0.0,0.0,False,False,1:299x24.1
+code_new,sampled,0,auto,300,54.4,True,0.0,0.0,False,False,1:19x23.5 2:9x31.5 3:60x39.2 4:31x48.0
+code_new,sampled,1,auto,300,54.0,True,0.0,0.0,False,False,1:18x23.5 2:9x31.5 3:69x39.2 4:25x48.1
+code_new,sampled,1,0,300,41.1,True,0.0,0.0,False,False,1:299x24.1
+code_edit,sampled,0,0,1000,39.5,True,0.0,0.0,False,False,1:999x24.9
+code_edit,sampled,0,auto,1000,50.1,True,0.0,0.0,False,False,1:296x25.0 2:30x32.9 3:44x41.8 4:141x51.7
+code_edit,sampled,1,auto,1000,50.4,True,0.0,0.0,False,False,1:250x25.1 2:38x32.9 3:80x41.9 4:121x51.9
+code_edit,sampled,1,0,1000,39.4,True,0.0,0.0,False,False,1:999x25.0
+rewrite,sampled,0,0,407,40.2,True,0.0,0.0,False,False,1:406x24.6
+rewrite,sampled,0,auto,407,55.2,True,0.0,0.0,False,False,1:18x24.3 2:20x31.7 3:68x39.9 4:48x48.7
+rewrite,sampled,1,auto,407,54.2,True,0.0,0.0,False,False,1:3x23.9 2:22x31.6 3:121x40.0 4:11x48.9
+rewrite,sampled,1,0,407,40.3,True,0.0,0.0,False,False,1:406x24.6

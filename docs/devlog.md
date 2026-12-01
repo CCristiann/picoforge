@@ -2,6 +2,35 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: DSpark on Metal, inside the decode step (2026-11-30 and 12-01)
+
+The paused branch is merged into a new one from main. The engine can now keep the four states the
+drafter reads, and the drafter runs on Metal. At all 4510 positions of the saved generations it gets
+as many accepted drafts as its FP32 reference. Reading the unembedding for each draft would cost
+almost 3 ms every time. It is read once instead: a draft's effect on the next one's logits goes
+through 256 values, and a [vocab, 256] matrix is made at load. 3 drafts first cost 9.6 ms; packing
+the block's matrices as the model's made it 7.2. Speculation is hidden in the decode step, so
+sampling did not change. An oracle with wrong drafts checks every logit against plain decoding, at
+every depth. Two lessons. The drafter test first missed a planted bug, for contexts that start in
+the middle of a conversation. The new case for it found a real one: the context's start was lost.
+And a file called MODEL-DSpark.gguf would have made `-m ink` find two models and stop: it is
+MODEL.dspark.
+The first speed runs were disturbed by other programs (passes of 4 tokens looked up to 25% slower)
+and say nothing. Repeated on a quiet Mac, in alternating pairs (128 runs, 80 with drafts; in each block of
+runs, the same tokens for the same prompt): `auto` is 1.10-1.56x plain decoding on code, corrections, reasoning and an 11008-token
+prompt, and 0.97-1.03x in chat and a story. At temperature 1 it is 1.21-1.36x on reasoning, code and
+corrections. The drafter's context now takes up to 64 tokens at once, so a token that drafts nothing
+no longer pays for its own update. Its new rules for `auto` came from a simulation on the saved
+texts. Over 10 real prompts they are no faster overall than the old ones (geometric mean 1.002). They
+help the chats and the story a little and cost a little on some other prompts, so they are kept
+but not called a speedup. Checking only that the GPU is idle missed two slow runs. The passes' own
+times show them, and the script now checks those too. `make test-all`, the Inkling suite and the
+server and agent tests pass, and so do the tests of Qwen's chat, command line and speculative
+decoding (`bench/ink2/dspark_metal_20261130`).
+
+**Next:** the default is the user's decision; the 20-run protocol; a real opencode session with drafts;
+the drafter's context in the checkpoints.
+
 ## Inkling: attention in long contexts, half the time with the same bits (2026-11-30)
 
 At 24K tokens the prefill attention was 45% of a block. The first guess, memory bandwidth, came from
@@ -168,6 +197,54 @@ expert gate/up 4.8 at ~255, expert down 3.2 at ~190, the rest ~5. A synthetic ma
 so the large kernels are near the limit of plain decoding. What is left is reading fewer bytes
 (8-bit dense weights would be a model change) or speculating: the checkpoint has a 0.64 GB drafter
 (DSpark) that others report faster on code and repeated text and slower in chat.
+
+DSpark, before any Metal code (2026-11-30, on battery): the checkpoint's drafter now has an FP32
+reference (`tools/ink2/dspark.py`), and its acceptance is measured on 12 real generations
+(`bench/ink2/dspark_20261130`). No official module exists to compare with, but the first draft is
+accepted 46-90% of the time, so its equations are close to right. Of 7 drafts the model accepts 6-7
+where it copies its input (code edits, corrections), 3-4 in new code and on a maths problem, and
+about 1 in chat. The model reasons first even at effort 0: the first edit and correction generations
+ended inside the reasoning, so they measured something else. They are longer now, and reasoning and
+answers are counted apart.
+
+Verifying a block is the problem. Blocks of T > 1 use the prefill kernels: 4 tokens cost 5.0 plain
+tokens, so today DSpark would gain only on copied text, with 7 drafts. A kernel that reads the packed
+dense weights once for several tokens takes 2% longer for 4 tokens than for 1, and 7% for 6, with the
+same bits as one token at a time (synthetic weights). Four consecutive tokens need about 19 distinct
+experts per layer application, not 32. With those and a guess for the rest, a cost model gives 1.8-2.8x
+on edits and corrections, 1.5-2.0x on new code and about 0.8-1.1x in chat, where DSpark would have to
+turn itself off. No real speedup has been measured. Next: a decode path for a few tokens at once, with
+the bits of the single-token path, measured on the real weights before the rest is written.
+
+DSpark, step 1 (2026-11-30, on battery): `ink2_gpu_rows` decodes 1 to 8 tokens in one pass with the
+decode kernels, and gives the bits of one token at a time: logits of every token, hidden states and
+caches, on the fixture and on the real weights (1100 tokens, past the window). The packed dense
+weights are read once for all the tokens. 4 tokens cost 47.1 ms of GPU, 2.07 single tokens, against
+113.6 ms with the prefill kernels (`bench/ink2/rows_20261130`). Each token more adds about 8 ms, close
+to its experts' share, so the next step is to read each distinct expert once. With these costs
+and a guess for the drafter, DSpark would run at 1.6-1.9x plain decode on edits and corrections and
+slow chat down. Single-token decode is 0.07 ms (0.3%) slower. One of three deliberate mistakes, a
+wrong norm width, shows only on the real weights: the fixture's rows are too short to tell.
+
+DSpark, step 2, a negative result (2026-11-30): reading each distinct expert once for a group of
+tokens was expected to take 4 tokens from 48.9 to 35.5 ms. Built, with the same bits as single-token
+decode (0 of 52800 expert choices differ from FP64), it gives 0 to 4%. The first kernels were slower
+than one read per token. Versions for each number of tokens and each format fixed that, but the
+experts' time now follows the products, and the down kernel also pays for moving results
+between lanes and for a third turn that is nearly empty. Assigning lanes by expert id would avoid
+both, but it changes the single-token kernel, and a busy Mac hid the 0.2-0.4 ms that decide it. The
+code is a patch in `bench/ink2/share_20261130`. The projection in the step 1 notes is marked wrong.
+
+DSpark, step 3 (2026-11-30): `ink2_gpu_keep` takes back the last tokens of a group, for the drafts a
+model rejects. Keys and values need only the position to move back, because a sliding ring holds the
+window plus a whole block. The short convolutions keep just their last 3 inputs, so in groups their
+kernel also logs the old history and the group's inputs, and the CPU copies the right rows back (0.14
+ms; the log adds 0.1-0.3 ms to a group of 2-6 tokens). Plain decode keeps a kernel without the log.
+Every later logit and hidden state has the bits of a decode that never saw the wrong tokens, on the
+fixture (five deliberate mistakes are caught) and on the real weights. Writing these tests showed that
+the 1100-token real-weight tests no longer wrap the sliding ring, although some texts said they did:
+since L5 the ring also holds a block, and fits the whole prompt. `test_ring` wraps it now, and the
+results are the same bits (`bench/ink2/rollback_20261130`).
 
 ## pf-server on main, a coherence pass (2026-11-25)
 

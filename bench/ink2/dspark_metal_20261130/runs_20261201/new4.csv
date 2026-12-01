@@ -1,0 +1,7 @@
+prompt,mode,pair,draft,tokens,decode_tok_s,same,gpu_before,gpu_after,busy,passes
+code_edit,greedy,0,0,934,39.5,True,0.0,0.0,False,1:933x24.7
+code_edit,greedy,0,auto@old,934,51.6,True,0.0,0.0,False,1:195x24.9 2:14x32.8 3:70x41.9 4:52x49.8 5:15x60.9 6:48x70.0
+code_edit,greedy,0,auto,934,50.5,True,6.0,0.0,False,1:146x25.1 2:41x33.6 3:106x42.2 4:67x52.1 5:26x62.3 6:12x72.8
+code_edit,greedy,1,auto,934,52.6,True,0.0,0.0,False,1:100x25.0 2:46x33.3 3:104x42.0 4:65x51.9 5:46x61.4 6:2x70.6
+code_edit,greedy,1,auto@old,934,51.5,True,0.0,0.0,False,1:195x24.8 2:13x33.1 3:70x41.9 4:51x49.7 5:12x61.0 6:51x70.8 7:1x82.0
+code_edit,greedy,1,0,934,29.9,True,0.0,0.0,False,1:933x32.3

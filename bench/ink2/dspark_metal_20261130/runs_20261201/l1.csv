@@ -1,0 +1,5 @@
+prompt,mode,pair,draft,tokens,decode_tok_s,same,gpu_before,gpu_after,busy,slow_passes,passes
+n_long,greedy,0,0,700,34.2,True,0.0,0.0,False,False,1:699x28.7
+n_long,greedy,0,auto,700,53.4,True,0.0,0.0,False,False,1:1x28.7 2:2x40.9 3:18x52.8 4:16x64.9 5:19x77.7 6:34x90.7 7:35x104.8 8:6x119.3
+n_long,greedy,1,auto,700,52.5,True,6.0,0.0,False,False,1:1x28.7 2:2x40.9 3:17x53.0 4:15x65.2 5:23x77.8 6:76x90.2 7:5x104.6
+n_long,greedy,1,0,700,31.6,True,0.0,4.0,False,False,1:699x31.0

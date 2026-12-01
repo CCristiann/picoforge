@@ -19,6 +19,8 @@ a2df6e8dccbca75edc28e6176106e07ac0cf212514ef9164cec6850adc2bebc3  Qwen3.8-Flash-
 # deleted 2026-11-25 after the GGUF below was verified (re-download at the revision above):
 # 65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1  Inkling-2-Mini/model-00001-of-00001.safetensors
 7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2  Inkling-2-Mini/mtp.safetensors
+# mtp.safetensors as a GGUF (tools/ink2/convert_dspark.py, byte-exact, 635800384 bytes; 2026-11-30)
+b07e7a1f0f2127ff18e6a9d4b856f47830d05fc8122c8f12dbf5508f2f9eff3e  Inkling-2-Mini/Inkling-2-Mini.dspark
 # The same weights as a picoforge GGUF (tools/ink2/convert.py, byte-exact; NVFP4 experts in ggml
 # blocks, MXFP8 experts in picoforge blocks). Only picoforge loads it. 18896885824 bytes.
 733becebd444f70fda2a21da7a3c1b6eb68a4d691758eee652c3d4edc60d2767  Inkling-2-Mini/Inkling-2-Mini.gguf

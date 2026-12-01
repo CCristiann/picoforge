@@ -140,6 +140,7 @@ conversations: the file is readable only by you, keep it private.
 | `--cors` | off | browser cross-origin headers (no access control) |
 | `--cache-dir`, `--cache-mb`, `--cache-free-mb`, `--cache-min`, `--no-cache` | see above | checkpoints |
 | `--trace FILE` | none | the tokens behind each cache miss ([the log](#the-log)) |
+| `$PICOFORGE_INK2_DRAFT` | off | Inkling: DSpark drafts, `auto` or 1 to 7, if `MODEL.dspark` exists |
 
 Memory: the Q2 model keeps ~42 GiB resident and the graph grows with `-c`. On a 64 GB Mac, close
 other large processes, and run one picoforge (or other GPU-heavy) process at a time.

@@ -31,7 +31,7 @@ void chat_loop(const ChatEngine *);
 typedef struct {                                        /* the numbers of one reply */
     size_t prefilled, generated, used, capacity;        /* tokens; used and capacity: the context */
     double prefill_s, decode_s;                         /* decode_s: the generated - 1 steps after the first token */
-    double accepted;                                    /* the share of MTP drafts accepted; < 0: no drafts */
+    double accepted;                                    /* the share of drafts accepted; < 0: no drafts */
     bool cancelled;
 } ChatStats;
 /* On stderr: numbers and the context bar on a terminal, one plain line otherwise. */

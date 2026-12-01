@@ -14,6 +14,7 @@
  * Text pieces are encoded without special-token parsing; the special tokens go in by id. */
 #include "pf_ink.h"
 #include "ink2_gpu.h"
+#include "ink2_spec.h"
 #include "ink2_tokenizer.h"
 #include "pf_json.h"
 #include "qwen4_sample.h"
@@ -37,6 +38,7 @@ struct PfInk {
     Ink2Model m;
     Ink2Tokenizer *tok;
     Ink2Gpu *gpu;
+    Ink2Spec *spec;                    /* PICOFORGE_INK2_DRAFT: drafts with DSpark; NULL: plain */
     QW4Sampler sampler;
     float *logits;
     int32_t id[S_COUNT];
@@ -79,6 +81,11 @@ PfInk *pf_ink_open(const char *model_path, const char *qwen4_metallib, uint32_t 
     if (ink2_tokenizer_load(&k->m.g, &k->tok, err, sizeof err)) die("%s", err);
     char lib[4096];
     if (ink2_gpu_open(&k->gpu, &k->m, metallib_path(qwen4_metallib, lib, sizeof lib), context, err, sizeof err)) die("%s", err);
+    int draft = ink2_spec_depth(getenv("PICOFORGE_INK2_DRAFT"));
+    if (draft < -1) die("PICOFORGE_INK2_DRAFT must be auto or 0..%d", INK2_SPEC_MAX);
+    snprintf(err, sizeof err, "there is no .dspark file beside the model");
+    if (draft && (ink2_spec_open(&k->spec, &k->m, k->gpu, model_path, draft, err, sizeof err) || !k->spec))
+        fprintf(stderr, "inkling: no drafts: %s\n", err);
     /* Thinking Machines' recommendation is T 1, top-p 1, no top-k (the sampler caps it at 256);
      * temperature 0 keeps greedy for tests. */
     qw4_sampler_init(&k->sampler, temperature > 0 ? 1.0f : 0.0f, QW4_SAMPLE_MAX_K, 1.0f, 0.0f, (uint64_t)time(NULL));
@@ -97,6 +104,7 @@ static void clear_pending(PfInk *k) {
 void pf_ink_close(PfInk *k) {
     if (!k) return;
     clear_pending(k);
+    ink2_spec_close(k->spec);
     ink2_gpu_close(k->gpu);
     ink2_tokenizer_free(k->tok);
     ink2_model_close(&k->m);
@@ -106,6 +114,7 @@ void pf_ink_close(PfInk *k) {
 
 void pf_ink_reset(PfInk *k) {
     ink2_gpu_reset(k->gpu);
+    ink2_spec_reset(k->spec);
     k->effort_sent = false;
     clear_pending(k);
 }
@@ -372,7 +381,8 @@ static bool prefill(PfInk *k, const int32_t *ids, size_t held, size_t total, flo
                     size_t *done) {
     for (*done = 0; held + *done < total && !qw4_stopped;) {
         size_t left = total - held - *done, n = left < BLOCK ? left : BLOCK;
-        if (ink2_gpu_forward(k->gpu, ids + held + *done, n, n == left ? logits : NULL, NULL, NULL, NULL)) {
+        if (ink2_gpu_forward(k->gpu, ids + held + *done, n, n == left ? logits : NULL, NULL,
+                             k->spec ? ink2_spec_progress : NULL, k->spec)) {
             fprintf(stderr, "inkling: the prefill failed\n");
             pf_ink_reset(k);
             return false;
@@ -404,8 +414,12 @@ static size_t generate(PfInk *k, int32_t *ids, size_t held, size_t total, size_t
         ids[total + made++] = id;
         convert(&c, id);
         if (progress) progress(ctx, total - held, total - held, made);
-        if (made == limit || ink2_gpu_token(k->gpu, id, k->logits, NULL)) { stats->length = true; break; }
+        if (made == limit || ink2_spec_step(k->spec, k->gpu, id, k->logits)) { stats->length = true; break; }
         if (id == k->id[S_STOP] || id == ink2_eos_id(k->tok)) break;
+    }
+    if (ink2_spec_settle(k->spec)) {
+        fprintf(stderr, "inkling: the decode failed\n");
+        pf_ink_reset(k);                               /* the next turn reads the conversation again */
     }
     if (c.mode == THINK) emits(&c, "\n</think>\n\n");   /* cut inside the reasoning: close it */
     stats->generated = made;
@@ -533,7 +547,10 @@ size_t pf_ink_render(PfInk *k, const Qwen4Json *messages, const Qwen4Json *tools
 size_t pf_ink_position(const PfInk *k) { return ink2_gpu_position(k->gpu); }
 
 int pf_ink_state_write(PfInk *k, FILE *f) { return ink2_gpu_state_write(k->gpu, f); }
-int pf_ink_state_read(PfInk *k, FILE *f) { return ink2_gpu_state_read(k->gpu, f); }
+int pf_ink_state_read(PfInk *k, FILE *f) {
+    ink2_spec_reset(k->spec);                          /* the file has no drafter context: it starts from the next block */
+    return ink2_gpu_state_read(k->gpu, f);
+}
 const Gguf *pf_ink_gguf(const PfInk *k) { return &k->m.g; }
 
 void pf_ink_sampler(PfInk *k, float temperature, float top_p, int top_k, float min_p) {

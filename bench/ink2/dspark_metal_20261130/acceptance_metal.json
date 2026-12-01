@@ -1,0 +1,122 @@
+[
+ {
+  "name": "chat_en/greedy",
+  "positions": 223,
+  "same_accepted": 223,
+  "mean_metal": 0.9372197309417041,
+  "mean_fp32": 0.9372197309417041,
+  "prob_abs_median": 3.612041473388672e-05,
+  "prob_abs_p99": 0.0001553994370624423,
+  "timing": "seq: 223 positions from 28, 7 drafts: GPU 9.17 ms per draft call, 0.46 ms per context token"
+ },
+ {
+  "name": "chat_en/sampled",
+  "positions": 223,
+  "same_accepted": 223,
+  "mean_metal": 0.9417040358744395,
+  "mean_fp32": 0.9417040358744395,
+  "prob_abs_median": 3.933906555175781e-05,
+  "prob_abs_p99": 0.00021660327911376953,
+  "timing": "seq: 223 positions from 28, 7 drafts: GPU 9.18 ms per draft call, 0.46 ms per context token"
+ },
+ {
+  "name": "chat_it/greedy",
+  "positions": 223,
+  "same_accepted": 223,
+  "mean_metal": 1.0762331838565022,
+  "mean_fp32": 1.0762331838565022,
+  "prob_abs_median": 3.5218894481658936e-05,
+  "prob_abs_p99": 0.00019980430079158396,
+  "timing": "seq: 223 positions from 30, 7 drafts: GPU 9.22 ms per draft call, 0.46 ms per context token"
+ },
+ {
+  "name": "chat_it/sampled",
+  "positions": 223,
+  "same_accepted": 223,
+  "mean_metal": 0.7623318385650224,
+  "mean_fp32": 0.7623318385650224,
+  "prob_abs_median": 3.3795833587646484e-05,
+  "prob_abs_p99": 0.00020073055929969996,
+  "timing": "seq: 223 positions from 30, 7 drafts: GPU 9.25 ms per draft call, 0.46 ms per context token"
+ },
+ {
+  "name": "code_edit/greedy",
+  "positions": 933,
+  "same_accepted": 933,
+  "mean_metal": 4.527331189710611,
+  "mean_fp32": 4.527331189710611,
+  "prob_abs_median": 1.1622905731201172e-05,
+  "prob_abs_p99": 0.0007195055368356407,
+  "timing": "seq: 933 positions from 531, 7 drafts: GPU 10.37 ms per draft call, 0.46 ms per context token"
+ },
+ {
+  "name": "code_edit/sampled",
+  "positions": 999,
+  "same_accepted": 999,
+  "mean_metal": 4.7957957957957955,
+  "mean_fp32": 4.7957957957957955,
+  "prob_abs_median": 1.0311603546142578e-05,
+  "prob_abs_p99": 0.00021109997760504484,
+  "timing": "seq: 999 positions from 531, 7 drafts: GPU 10.42 ms per draft call, 0.46 ms per context token"
+ },
+ {
+  "name": "code_new/greedy",
+  "positions": 223,
+  "same_accepted": 223,
+  "mean_metal": 2.0403587443946187,
+  "mean_fp32": 2.0403587443946187,
+  "prob_abs_median": 3.078579902648926e-05,
+  "prob_abs_p99": 0.00020143836445640773,
+  "timing": "seq: 223 positions from 42, 7 drafts: GPU 9.24 ms per draft call, 0.46 ms per context token"
+ },
+ {
+  "name": "code_new/sampled",
+  "positions": 223,
+  "same_accepted": 223,
+  "mean_metal": 3.282511210762332,
+  "mean_fp32": 3.282511210762332,
+  "prob_abs_median": 2.714991569519043e-05,
+  "prob_abs_p99": 0.00021845102310180664,
+  "timing": "seq: 223 positions from 42, 7 drafts: GPU 9.21 ms per draft call, 0.46 ms per context token"
+ },
+ {
+  "name": "reasoning/greedy",
+  "positions": 223,
+  "same_accepted": 223,
+  "mean_metal": 3.591928251121076,
+  "mean_fp32": 3.591928251121076,
+  "prob_abs_median": 2.6285648345947266e-05,
+  "prob_abs_p99": 0.00019257068925071508,
+  "timing": "seq: 223 positions from 61, 7 drafts: GPU 9.28 ms per draft call, 0.46 ms per context token"
+ },
+ {
+  "name": "reasoning/sampled",
+  "positions": 223,
+  "same_accepted": 223,
+  "mean_metal": 3.125560538116592,
+  "mean_fp32": 3.125560538116592,
+  "prob_abs_median": 2.6524066925048828e-05,
+  "prob_abs_p99": 0.00020070553000550717,
+  "timing": "seq: 223 positions from 61, 7 drafts: GPU 9.26 ms per draft call, 0.46 ms per context token"
+ },
+ {
+  "name": "rewrite/greedy",
+  "positions": 388,
+  "same_accepted": 388,
+  "mean_metal": 4.260309278350515,
+  "mean_fp32": 4.260309278350515,
+  "prob_abs_median": 2.2351741790771484e-05,
+  "prob_abs_p99": 0.00016865014913491905,
+  "timing": "seq: 388 positions from 114, 7 drafts: GPU 9.47 ms per draft call, 0.46 ms per context token"
+ },
+ {
+  "name": "rewrite/sampled",
+  "positions": 406,
+  "same_accepted": 406,
+  "mean_metal": 4.004926108374384,
+  "mean_fp32": 4.004926108374384,
+  "prob_abs_median": 2.0265579223632812e-05,
+  "prob_abs_p99": 0.00037071763654239476,
+  "timing": "seq: 406 positions from 114, 7 drafts: GPU 9.46 ms per draft call, 0.46 ms per context token"
+ }
+]
