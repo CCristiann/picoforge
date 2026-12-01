@@ -1,0 +1,2 @@
+prompt,mode,pair,draft,tokens,decode_tok_s,same,gpu_before,gpu_after,busy,passes
+n_comment,greedy,0,0,1400,31.2,True,0.0,0.0,False,1:1399x31.4

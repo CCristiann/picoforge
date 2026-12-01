@@ -1,0 +1,17 @@
+prompt,mode,pair,draft,tokens,decode_tok_s,same,gpu_before,gpu_after,busy,passes
+chat_it,greedy,0,0,300,41.0,True,0.0,0.0,False,1:299x23.9
+chat_it,greedy,0,auto,300,40.4,True,0.0,0.0,False,1:211x24.2 2:13x30.9 3:24x38.4 4:5x47.2
+chat_it,greedy,0,3,300,31.1,True,0.0,0.0,False,4:169x47.4
+chat_it,greedy,0,7,300,19.4,True,0.0,0.0,False,8:161x82.5
+chat_en,greedy,0,0,300,41.0,True,0.0,0.0,False,1:299x23.9
+chat_en,greedy,0,auto,300,39.5,True,0.0,0.0,False,1:242x24.1 2:8x30.7 3:10x38.4 4:10x46.0
+chat_en,greedy,0,3,300,32.5,True,0.0,0.0,False,4:162x47.0
+chat_en,greedy,0,7,300,20.3,True,0.0,0.0,False,8:154x82.2
+reasoning,greedy,0,0,300,40.7,True,0.0,0.0,False,1:299x24.2
+reasoning,greedy,0,auto,300,55.0,True,0.0,0.0,False,1:3x24.3 2:3x32.0 3:13x39.7 4:73x47.1 5:6x55.3
+reasoning,greedy,0,3,300,55.4,True,0.0,0.0,False,4:94x47.2
+reasoning,greedy,0,7,300,43.4,True,0.0,0.0,False,8:71x82.3
+code_new,greedy,0,0,300,41.0,True,0.0,0.0,False,1:299x23.9
+code_new,greedy,0,auto,300,47.5,True,0.0,0.0,False,1:80x23.6 2:11x31.0 3:36x39.4 4:35x47.8
+code_new,greedy,0,3,300,44.6,True,0.0,0.0,False,4:118x46.9
+code_new,greedy,0,7,300,32.3,True,0.0,0.0,False,8:97x81.7

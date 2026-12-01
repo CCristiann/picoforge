@@ -1,0 +1,19 @@
+prompt,mode,pair,draft,tokens,decode_tok_s,same,gpu_before,gpu_after,busy,passes
+n_story,greedy,0,0,300,41.0,True,0.0,0.0,False,1:299x23.9
+n_story,greedy,0,auto@old,300,40.2,True,0.0,0.0,False,1:178x23.9 2:32x32.3 3:11x39.9 4:16x46.0
+n_story,greedy,0,auto,300,40.6,True,0.0,0.0,False,1:243x24.1 2:7x31.4 3:21x38.3 4:1x47.6
+n_story,greedy,1,auto,300,40.3,True,3.5,0.0,False,1:230x24.2 2:12x32.3 3:21x38.5 4:3x47.7
+n_story,greedy,1,auto@old,300,39.7,True,0.0,0.0,False,1:231x24.1 2:5x32.0 3:11x39.6 4:15x46.1
+n_story,greedy,1,0,300,41.0,True,0.0,0.0,False,1:299x23.9
+n_python,greedy,0,0,300,40.4,True,0.0,4.0,False,1:299x24.3
+n_python,greedy,0,auto@old,300,44.8,True,0.0,0.0,False,1:38x24.1 2:43x31.9 3:55x39.8 4:18x46.3
+n_python,greedy,0,auto,300,44.6,True,0.0,0.0,False,1:14x23.8 2:98x31.7 3:50x38.6
+n_python,greedy,1,auto,300,44.8,True,0.0,0.0,False,1:12x23.8 2:76x31.7 3:68x39.3
+n_python,greedy,1,auto@old,300,44.0,True,0.0,0.0,False,1:45x24.1 2:81x31.9 3:30x38.7 4:12x46.0
+n_python,greedy,1,0,300,41.1,True,0.0,0.0,False,1:299x23.9
+reasoning,greedy,0,0,300,40.6,True,9.0,0.0,False,1:299x24.1
+reasoning,greedy,0,auto@old,300,54.5,True,0.0,0.0,False,1:3x24.6 2:2x32.4 3:13x40.0 4:58x48.1 5:19x55.0
+reasoning,greedy,0,auto,300,53.8,True,0.0,0.0,False,1:2x23.6 2:1x31.9 3:112x39.8
+reasoning,greedy,1,auto,300,54.2,True,0.0,0.0,False,1:2x23.6 2:1x32.0 3:112x39.4
+reasoning,greedy,1,auto@old,300,55.4,True,0.0,0.0,False,1:3x24.7 2:2x33.8 3:19x39.6 4:65x48.0 5:7x57.0
+reasoning,greedy,1,0,300,40.6,True,0.0,0.0,False,1:299x24.2
