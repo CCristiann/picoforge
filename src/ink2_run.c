@@ -282,8 +282,10 @@ static void chat_summary(void *ctx, FILE *f, bool color) {
     chat_ui_row(f, color, "GPU", line);
     chat_count(count, sizeof count, r->n_ctx);
     effort_text(r->effort, e, sizeof e);
-    snprintf(line, sizeof line, "context %s · MTP off · thinking %s (effort %s%s) · power %d%% · prefill fp32, chunk %u",
-             count, r->effort > 0 ? "on" : "off", e, r->show_think ? "" : ", hidden", r->power,
+    char drafts[16] = "off";
+    if (r->spec) snprintf(drafts, sizeof drafts, r->draft < 0 ? "auto" : "%d", r->draft);
+    snprintf(line, sizeof line, "context %s · DSpark drafts %s · thinking %s (effort %s%s) · power %d%% · prefill fp32, chunk %u",
+             count, drafts, r->effort > 0 ? "on" : "off", e, r->show_think ? "" : ", hidden", r->power,
              r->use_cpu ? 1 : r->n_ctx < BLOCK ? r->n_ctx : (uint32_t)BLOCK);
     chat_ui_row(f, color, "session", line);
     chat_ui_sampling(f, color, &r->sampler);

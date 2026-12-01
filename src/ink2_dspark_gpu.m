@@ -1,7 +1,9 @@
 /* ink2_dspark_gpu.m — DSpark on Metal (tools/ink2/dspark.py has the equations and their sources).
  *
  * Context: for each token of a block the target has run, a layer's mix of four target states gives
- * its key and value. A local layer keeps a ring of them, the global one all of them.
+ * its key and value. A local layer keeps a ring of them, the global one all of them. The states of
+ * a few tokens wait on the CPU and go in together, in the next draft's command buffer or when
+ * SPARK_PENDING of them wait: one update costs almost the same for 1 token as for 64.
  * Draft: the block is the anchor and block - 1 masks, one pass of three layers. Its keys and values
  * go after the context, where the next context rows will overwrite them. Then the Markov head picks
  * the drafts one after the other on the GPU, inside the same command buffer: each one changes the
@@ -12,7 +14,7 @@
 #include "ink2_dspark_gpu.h"
 #include <math.h>
 
-enum { SPARK_KEYS = 1024, SPARK_TURNS = 2 };     /* ink2.metal; turn tables: the context's, the block's */
+enum { SPARK_KEYS = 1024, SPARK_TURNS = 2, SPARK_PENDING = 64 };   /* ink2.metal; turn tables: the context's, the block's */
 
 /* a block's matrix; pack: its copy in s->packed, if it can be packed (a fixture's cannot) */
 typedef struct { Buf w; uint32_t rows, cols; bool packed; Packed pack; } SparkMat;
@@ -32,10 +34,13 @@ struct Ink2DsparkGpu {
     SparkLayer layer[INK2_DSPARK_LAYERS];
     Buf mask, norm, markov_norm, markov_embed, rnn, rnn_bias;
     float alpha[INK2_DSPARK_VISITS][INK2_DSPARK_VISITS];    /* softmaxed rows of fuse_weight */
+    id<MTLBuffer> pending;                       /* [4][SPARK_PENDING, H]: the states of the last `waiting` tokens */
+    uint32_t waiting;
+    size_t rows_max;                             /* tokens in one context update, or rows of a block */
     id<MTLBuffer> packed, kv, work, turn, low, bias, part, best, tokens, probs;
     /* regions of `work`, in floats */
     size_t x, n, q, k, v, qn, att, o, gate, up, rows, mixed, state, latent, concat, z, base;
-    uint32_t first, pos;                         /* the context holds the tokens first .. pos - 1 */
+    uint32_t first, pos;                         /* the context is of the tokens first .. pos - 1, the waiting ones included */
     double ms;
 };
 
@@ -91,7 +96,7 @@ static int run(Ink2DsparkGpu *s, Enc *e) {
 /* cos and sin of the positions from .. from + count - 1, in double: FP32 angles drift at long positions */
 static Buf turns(Ink2DsparkGpu *s, int table, uint32_t from, uint32_t count) {
     uint32_t half = s->d->c.head_dim / 2;
-    size_t at = (size_t)table * s->g->t_max * half * 2;
+    size_t at = (size_t)table * s->rows_max * half * 2;
     float *out = (float *)s->turn.contents + at;
     for (uint32_t i = 0; i < half; i++) {
         double freq = pow(s->d->c.rope_base, -(double)i / half);
@@ -115,43 +120,73 @@ static void ring_rows(Enc *e, uint32_t n, uint32_t t, Buf x, Buf out, uint32_t f
     grid(e, "ink2_spark_rows", n, t, 2, (Buf[]){x, out}, &a, sizeof a);
 }
 
-/* The mix of `row` of fuse_weight over the t tokens whose states start at token `from` of the block. */
-static void mix(Ink2DsparkGpu *s, Enc *e, uint32_t row, uint32_t from, uint32_t t, Buf norm, Buf out) {
+/* The states of some tokens: those of visit j, [tokens, H], start at at(src, j * stride). */
+typedef struct { Buf src; size_t stride; } States;
+
+/* The mix of `row` of fuse_weight over the t tokens from token `from` of the states. */
+static void mix(Ink2DsparkGpu *s, Enc *e, States v, uint32_t row, uint32_t from, uint32_t t, Buf norm, Buf out) {
     uint32_t H = s->d->c.hidden;
-    struct { uint32_t n, stride; float alpha[4]; } a = {H, (uint32_t)TH(s->g), {0}};
+    struct { uint32_t n, stride; float alpha[4]; } a = {H, (uint32_t)v.stride, {0}};
     memcpy(a.alpha, s->alpha[row], sizeof a.alpha);
-    grid(e, "ink2_spark_mix", H, t, 2, (Buf[]){{s->g->visits, (size_t)from * H * sizeof(float)}, region(s, s->x)}, &a, sizeof a);
+    grid(e, "ink2_spark_mix", H, t, 2, (Buf[]){at(v.src, (size_t)from * H), region(s, s->x)}, &a, sizeof a);
     rms(e, region(s, s->x), norm, out, t, H, H, H, s->d->c.eps);
 }
 
-void ink2_dspark_gpu_reset(Ink2DsparkGpu *s) { s->first = s->pos = 0; }
+void ink2_dspark_gpu_reset(Ink2DsparkGpu *s) { s->first = s->pos = s->waiting = 0; }
+
+/* The keys and values of t tokens from position `from`, and the Markov head's mix of the last one. */
+static void add_context(Ink2DsparkGpu *s, Enc *e, States v, uint32_t from, uint32_t t) {
+    const Ink2DsparkConfig *c = &s->d->c;
+    uint32_t KV = c->kv_heads * c->head_dim;
+    Buf turn = turns(s, 0, from, t);
+    for (uint32_t i = 0; i < c->layers; i++) {
+        SparkLayer *y = &s->layer[i];
+        mix(s, e, v, i, 0, t, y->dflare_norm, region(s, s->n));
+        parallel_begin(e);
+        mul(e, y->k_ctx, KV, c->hidden, t, region(s, s->n), region(s, s->k));
+        mul(e, y->v_ctx, KV, c->hidden, t, region(s, s->n), region(s, s->v));
+        parallel_end(e);
+        parallel_begin(e);
+        heads(e, c->kv_heads, c->head_dim, t, region(s, s->k), y->k_norm_ctx, turn, (Buf){s->kv, y->kc * sizeof(float)}, from, y->cap, c->eps);
+        ring_rows(e, KV, t, region(s, s->v), (Buf){s->kv, y->vc * sizeof(float)}, from, y->cap);
+        parallel_end(e);
+    }
+    mix(s, e, v, c->layers, t - 1, 1, s->markov_norm, region(s, s->mixed));       /* only the last token's is read */
+}
+
+static void add_waiting(Ink2DsparkGpu *s, Enc *e) {
+    if (s->waiting) add_context(s, e, (States){{s->pending, 0}, (size_t)SPARK_PENDING * s->d->c.hidden}, s->pos - s->waiting, s->waiting);
+}
+
+/* The waiting tokens, or the t of the engine's last block that end at s->pos, in their own command buffer. */
+static int update(Ink2DsparkGpu *s, uint32_t block) {
+    @autoreleasepool {
+        Enc e = enc_open(s->g, block ? block : s->waiting, 0);
+        if (block) add_context(s, &e, (States){{s->g->visits, 0}, TH(s->g)}, s->pos - block, block);
+        else add_waiting(s, &e);
+        if (run(s, &e)) { ink2_dspark_gpu_reset(s); return -1; }
+    }
+    if (!block) s->waiting = 0;
+    return 0;
+}
 
 int ink2_dspark_gpu_context(Ink2DsparkGpu *s) {
-    const Ink2DsparkConfig *c = &s->d->c;
-    uint32_t t = s->g->visit_rows, from = s->g->pos - t, KV = c->kv_heads * c->head_dim;
+    uint32_t t = s->g->visit_rows, from = s->g->pos - t;
+    size_t H = s->d->c.hidden;
+    s->ms = 0;
     if (!t) return 0;
-    uint32_t first = from == s->pos ? s->first : from;
-    ink2_dspark_gpu_reset(s);                    /* empty if this fails */
-    @autoreleasepool {
-        Enc e = enc_open(s->g, t, 0);
-        Buf turn = turns(s, 0, from, t);
-        for (uint32_t i = 0; i < c->layers; i++) {
-            SparkLayer *y = &s->layer[i];
-            mix(s, &e, i, 0, t, y->dflare_norm, region(s, s->n));
-            parallel_begin(&e);
-            mul(&e, y->k_ctx, KV, c->hidden, t, region(s, s->n), region(s, s->k));
-            mul(&e, y->v_ctx, KV, c->hidden, t, region(s, s->n), region(s, s->v));
-            parallel_end(&e);
-            parallel_begin(&e);
-            heads(&e, c->kv_heads, c->head_dim, t, region(s, s->k), y->k_norm_ctx, turn, (Buf){s->kv, y->kc * sizeof(float)}, from, y->cap, c->eps);
-            ring_rows(&e, KV, t, region(s, s->v), (Buf){s->kv, y->vc * sizeof(float)}, from, y->cap);
-            parallel_end(&e);
-        }
-        mix(s, &e, c->layers, t - 1, 1, s->markov_norm, region(s, s->mixed));     /* only the last token's is read */
-        if (run(s, &e)) return -1;
+    if (from != s->pos) { s->first = s->pos = from; s->waiting = 0; }
+    if (s->waiting + t > SPARK_PENDING && s->waiting && update(s, 0)) return -1;
+    if (t > SPARK_PENDING) {
+        s->pos += t;
+        return update(s, t);
     }
-    s->first = first;
-    s->pos = from + t;
+    const float *states = s->g->visits.contents;
+    float *out = s->pending.contents;
+    for (size_t j = 0; j < INK2_GPU_VISITS; j++)
+        memcpy(out + (j * SPARK_PENDING + s->waiting) * H, states + j * TH(s->g), t * H * sizeof *out);
+    s->waiting += t;
+    s->pos += t;
     return 0;
 }
 
@@ -199,6 +234,7 @@ int ink2_dspark_gpu_draft(Ink2DsparkGpu *s, int32_t anchor, uint32_t count, int3
         tokens[0] = anchor;
         memset((float *)s->work.contents + s->state, 0, R * sizeof(float));
         Enc e = enc_open(g, B, 0);
+        add_waiting(s, &e);
         Buf turn = turns(s, 1, s->pos, B), tok = {s->tokens, 0};
         struct { uint32_t n; float value; } row = {H, 0};
         parallel_begin(&e);
@@ -223,7 +259,8 @@ int ink2_dspark_gpu_draft(Ink2DsparkGpu *s, int32_t anchor, uint32_t count, int3
                (Buf[]){region(s, s->base), {s->low, 0}, {s->bias, 0}, region(s, s->latent), {s->best, 0}}, &pa, sizeof pa);
             grid(&e, "ink2_spark_choose", 1, 1, 3, (Buf[]){{s->best, 0}, tok, {s->probs, 0}}, &pa, sizeof pa);
         }
-        if (run(s, &e)) return -1;
+        if (run(s, &e)) { ink2_dspark_gpu_reset(s); return -1; }
+        s->waiting = 0;
         memcpy(drafts, tokens + 1, count * sizeof *drafts);
         memcpy(probs, s->probs.contents, count * sizeof *probs);
     }
@@ -333,11 +370,13 @@ int ink2_dspark_gpu_open(Ink2DsparkGpu **out, Ink2Gpu *g, const Ink2Dspark *d, c
         s->d = d;
         uint32_t T = g->t_max, B = c->block, H = c->hidden, A_ = c->heads * c->head_dim, KV = c->kv_heads * c->head_dim;
         uint32_t V = g->m->c.vocab_unpadded, R = c->rank;
-        size_t kv = 0, at = 0, rows = T > B ? T : B;
+        size_t kv = 0, at = 0, rows = max_u(max_u(T, B), SPARK_PENDING);
+        s->rows_max = rows;
         for (uint32_t i = 0; i < c->layers; i++) {
             SparkLayer *y = &s->layer[i];
             y->cap = g->n_ctx + B;               /* the block's keys follow the context's */
-            if (c->local[i] && c->window + T + B < y->cap) y->cap = c->window + T + B;
+            /* a local layer: the window, one update (its rows must not meet in the ring) and the block */
+            if (c->local[i] && c->window + rows + B < y->cap) y->cap = c->window + (uint32_t)rows + B;
             y->kc = kv; kv += (size_t)y->cap * KV;
             y->vc = kv; kv += (size_t)y->cap * KV;
         }
@@ -354,7 +393,8 @@ int ink2_dspark_gpu_open(Ink2DsparkGpu **out, Ink2Gpu *g, const Ink2Dspark *d, c
         /* as ink2_gpu_open: past the GPU budget the Mac swaps or freezes. The temporary U A is the largest
          * extra, R * V floats */
         double need = (double)g->dev.currentAllocatedSize + (double)d->g.file_size + (double)(kv + at + part + turn + V) * sizeof(float) +
-                      (double)low + (double)visits + (double)R * V * sizeof(float);
+                      (double)low + (double)visits + (double)R * V * sizeof(float) +
+                      (double)((size_t)INK2_GPU_VISITS * SPARK_PENDING * H * sizeof(float));
         if (need > (double)g->dev.recommendedMaxWorkingSetSize) { free(s); return failed(err, errcap, "not enough GPU memory"); }
         s->store = gpu_weights_open((__bridge void *)g->dev, &d->g, 0);
         find_weights(s);
@@ -370,6 +410,7 @@ int ink2_dspark_gpu_open(Ink2DsparkGpu **out, Ink2Gpu *g, const Ink2Dspark *d, c
         if (need + (double)packed <= (double)g->dev.recommendedMaxWorkingSetSize && !getenv("PICOFORGE_INK2_NO_PACK"))
             pack_matrices(s, packed);
         s->kv = [g->dev newBufferWithLength:kv * sizeof(float) options:MTLResourceStorageModePrivate];
+        s->pending = [g->dev newBufferWithLength:(size_t)INK2_GPU_VISITS * SPARK_PENDING * H * sizeof(float) options:MTLResourceStorageModeShared];
         s->work = [g->dev newBufferWithLength:at * sizeof(float) options:MTLResourceStorageModeShared];
         s->part = [g->dev newBufferWithLength:part * sizeof(float) options:MTLResourceStorageModePrivate];
         s->turn = [g->dev newBufferWithLength:turn * sizeof(float) options:MTLResourceStorageModeShared];
@@ -378,7 +419,7 @@ int ink2_dspark_gpu_open(Ink2DsparkGpu **out, Ink2Gpu *g, const Ink2Dspark *d, c
         s->best = [g->dev newBufferWithLength:(size_t)(V + 1023) / 1024 * 16 options:MTLResourceStorageModePrivate];
         s->tokens = [g->dev newBufferWithLength:(size_t)B * sizeof(int32_t) options:MTLResourceStorageModeShared];
         s->probs = [g->dev newBufferWithLength:(size_t)B * sizeof(float) options:MTLResourceStorageModeShared];
-        if (!s->kv || !s->work || !s->part || !s->turn || !s->low || !s->bias || !s->best || !s->tokens || !s->probs ||
+        if (!s->pending || !s->kv || !s->work || !s->part || !s->turn || !s->low || !s->bias || !s->best || !s->tokens || !s->probs ||
             low_rank(s) || ink2_gpu_keep_visits(g, c->visits)) {
             ink2_dspark_gpu_close(s);
             return failed(err, errcap, "no memory for its buffers, or a GPU error");
@@ -395,7 +436,7 @@ void ink2_dspark_gpu_close(Ink2DsparkGpu *s) {
     for (uint32_t i = 0; i < INK2_DSPARK_LAYERS; i++) s->layer[i] = (SparkLayer){0};
     s->mask = s->norm = s->markov_norm = s->markov_embed = s->rnn = s->rnn_bias = (Buf){nil, 0};
     if (s->store) gpu_weights_close(s->store);
-    s->packed = nil; s->kv = nil; s->work = nil; s->turn = nil; s->low = nil; s->bias = nil; s->part = nil; s->best = nil;
+    s->pending = nil; s->packed = nil; s->kv = nil; s->work = nil; s->turn = nil; s->low = nil; s->bias = nil; s->part = nil; s->best = nil;
     s->tokens = nil; s->probs = nil;
     free(s);
 }

@@ -43,8 +43,8 @@ void ink2_spec_reset(Ink2Spec *s);
 Ink2SpecStats ink2_spec_stats(const Ink2Spec *s);
 
 /* The number of drafts to verify (0: none) that makes the most tokens per ms. Draft i is right with
- * probability p[i] if the ones before it are; rows_ms[n]: a pass over n tokens; draft_ms: already
- * spent or not, part of the round. */
+ * probability p[i] if the ones before it are; rows_ms[n]: a pass over n tokens; draft_ms: the cost
+ * of asking for them (0 once they are there). */
 uint32_t ink2_spec_choose(const double *p, uint32_t count, const double *rows_ms, double draft_ms);
 
 #endif

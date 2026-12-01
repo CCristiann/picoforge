@@ -8,7 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { PROBE_EVERY = 32, PROBE_DRAFTS = 3 };     /* while no depth pays: a round every 32 tokens */
+enum { PROBE_EVERY = 16, PROBE_DRAFTS = 3 };     /* while no depth pays: a try every 16 tokens */
 
 struct Ink2Spec {
     Ink2Gpu *g;
@@ -123,7 +123,7 @@ int ink2_spec_step(Ink2Spec *s, Ink2Gpu *g, int32_t id, float *logits) {
         if (s->depth < 0) {
             double p[INK2_SPEC_MAX];
             for (int j = 0; j < got; j++) p[j] = (double)s->probs[j];
-            verify = ink2_spec_choose(p, (uint32_t)got, s->rows_ms, draft_ms);
+            verify = ink2_spec_choose(p, (uint32_t)got, s->rows_ms, 0);       /* the drafts are already paid for */
             /* a draft that is not run teaches what the drafter thinks of it, once those before it were run */
             if (verify < (uint32_t)got) average(&s->alpha[verify], p[verify], 1.0 / 16);
         }
@@ -179,7 +179,7 @@ int ink2_spec_open_with(Ink2Spec **out, const Ink2Model *m, Ink2Gpu *g, Ink2Draf
     s->ctx = ctx;
     s->depth = depth;
     for (int n = 1; n <= INK2_ROWS; n++) s->rows_ms[n] = PLAIN_MS * ROWS_COST[n];
-    for (int j = 0; j < INK2_SPEC_MAX; j++) s->alpha[j] = 0.8;
+    for (int j = 0; j < INK2_SPEC_MAX; j++) s->alpha[j] = 0.65;
     s->draft_base = DRAFT_BASE_MS;
     *out = s;
     return 0;

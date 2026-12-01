@@ -165,11 +165,11 @@ class MetalDrafterTests(unittest.TestCase):
     def test_matches_the_reference(self):
         """Drafts and their probabilities, at several positions (the window of the local layers is 8)
         and with the context built in prefill blocks, one token at a time, and from groups with
-        rejected tokens, whose states must not stay in it, or without the first tokens. Chunks of 8 and 16 wrap the local rings
-        (24 and 32 positions)."""
+        rejected tokens, whose states must not stay in it, or without the first tokens. The states of
+        up to 64 tokens wait and go in together. Chunks of 8 and 16 wrap the local rings (80 positions)."""
         torch.set_grad_enabled(False)
         torch.manual_seed(4)
-        ids, count = torch.randint(0, 250, (90,)).tolist(), 7
+        ids, count = torch.randint(0, 250, (200,)).tolist(), 7
         w = reference.Weights(TINY)
         cfg = reference.Config(w.meta)
         target = dspark.Target(lambda t: rms_w(w.rows("token_embd.weight", t), w.get("token_embd_norm.weight"), cfg.eps),
@@ -179,7 +179,7 @@ class MetalDrafterTests(unittest.TestCase):
         reference.forward(w, ids, trace=trace, final=final)
         states = dspark.target_states(trace, final[0], d.c.visits)
         want = {}
-        for p, skip in ((1, 0), (5, 0), (8, 0), (9, 0), (23, 0), (60, 0), (88, 0), (23, 20), (60, 35), (88, 87)):
+        for p, skip in ((1, 0), (5, 0), (8, 0), (9, 0), (23, 0), (60, 0), (88, 0), (130, 0), (190, 0), (23, 20), (60, 35), (88, 87), (150, 3)):
             steps, out = d.steps(d.context(states[skip:], first=skip), p, ids[p]), []
             logits = next(steps)
             for k in range(count):
@@ -189,7 +189,7 @@ class MetalDrafterTests(unittest.TestCase):
                     logits = steps.send(out[-1][0])
             want[p, skip] = out
         for chunk in (None, "8", "16"):
-            pairs = [(b, p, skip) for p, skip in want for b in (90, 7, 0, -1)]
+            pairs = [(b, p, skip) for p, skip in want for b in (200, 7, 0, -1, -2)]
             drafts, probs = run_metal(RUN, TINY, TINY_DSPARK, ids, count, pairs, {"PICOFORGE_INK2_CHUNK": chunk} if chunk else None)
             for i, (b, p, skip) in enumerate(pairs):
                 for k, (token, prob, margin) in enumerate(want[p, skip]):

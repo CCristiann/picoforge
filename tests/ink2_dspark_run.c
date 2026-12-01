@@ -1,7 +1,8 @@
 /* Test driver for the DSpark drafter on Metal.
  *   ink2_dspark_run MODEL.gguf DSPARK.gguf IDS.txt OUT.bin ink2.metallib COUNT BLOCK:P[:SKIP] ...
  * For each entry, from an empty cache: the first P tokens of the sequence in prefill blocks of BLOCK
- * (0: one token at a time; -1: groups of 4 of which the last one is wrong and taken back), then COUNT
+ * (0: one token at a time; -1: groups of 4 of which the last one is wrong and taken back; -2: 5
+ * tokens one at a time, then all the others in one block), then COUNT
  * drafts after token P. The drafter does not see the first SKIP tokens (as after a loaded state).
  * An entry seq:P writes the drafts after every token from P to the last but one: the first P in
  * prefill blocks, the others one at a time. DSPARK_TIMES also prints GPU times. OUT.bin: for each entry int32 drafts[COUNT], float32 probs[COUNT]. */
@@ -20,11 +21,11 @@ static void progress(void *ctx, size_t done, size_t total) {
 static int feed(Ink2Gpu *g, Ink2DsparkGpu *s, const int32_t *ids, int count, int block, int skip, float *rows) {
     if (skip && ink2_gpu_forward(g, ids, (size_t)skip, rows, NULL, NULL, NULL)) return -1;
     for (int t = skip; t < count;) {
-        int n = block > 0 ? block : block ? 4 : 1;
+        int n = block > 0 ? block : block == -1 ? 4 : block == -2 && t - skip >= 5 ? count - t : 1;
         Progress p = {s, 0};
-        if (block >= 0 || count - t < 4) {               /* a prefill block, or one token */
+        if (block != -1 || count - t < 4) {               /* a prefill block, or one token */
             if (n > count - t) n = count - t;
-            if (block < 0) n = 1;
+            if (block == -1) n = 1;
             if (ink2_gpu_forward(g, ids + t, (size_t)n, rows, NULL, progress, &p) || p.failed) return -1;
         } else {
             int32_t group[4] = {ids[t], ids[t + 1], ids[t + 2], (ids[t + 3] + 1) % 250};
