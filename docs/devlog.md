@@ -2,6 +2,16 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Cleanup, and a simpler README (2026-12-01)
+
+Inkling and its drafter now read GGUF metadata with the same functions. 16 Inkling kernels are gone,
+and so are the switches of finished experiments: nine kernels were unused, and seven served only
+those experiments. The operation tests mostly checked the old kernels; now they check the ones the
+engine runs. On the real weights, the old and new builds give the same bits in 10 cases out of 10.
+Encoding a pass on the CPU takes 1.02 ms instead of 1.12 for 4 tokens, about 0.2% of the pass: the
+gain is simpler code, not speed. The README now explains the project and its steps in plain words.
+Its options and model details moved to `docs/USAGE.md`, and its results to `docs/BENCHMARKS.md`.
+
 ## Inkling: DSpark on Metal, inside the decode step (2026-11-30 and 12-01)
 
 The paused branch is merged into a new one from main. The engine can now keep the four states the

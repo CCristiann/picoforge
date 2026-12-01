@@ -128,3 +128,42 @@ the file again within ~1.5 s of an exit froze this Mac twice.
 
 **Speculative paths** (MTP) must emit exactly the tokens of plain greedy
 decoding, warm-ups included. A mismatch aborts the run and keeps the evidence.
+
+## Results
+
+All on the machine described above, on AC power.
+
+### Qwen3.8-Flash-Next
+
+The Q2 file against DwarfStar `fc80bd6`, on the same file and machine: paired runs, 3 warm-ups and
+20 measured per engine, alternating ([`pg_20261115`](../bench/qwen38/pg_20261115/README.md)).
+
+| | picoforge | DwarfStar | ratio |
+|---|---:|---:|---:|
+| Decode, short prompt | 32.2 tok/s | 33.2 tok/s | 0.97x |
+| Decode, 8K context | 29.0 tok/s | 31.1 tok/s | 0.94x |
+| Prefill, 8K prompt (FP32) | 26.9 s | ~14 s¹ | — |
+
+¹ DwarfStar prefills with f16 activations; its figure is the earlier R3 measurement.
+
+- The FP32 prefill runs its GEMMs and attention on the Neural Accelerators with FP32 operands; the
+  GEMMs are bit-identical to the simdgroup path.
+- Multi-token prediction: 1.09–1.65x over plain decode, token-identical.
+- Q4 with experts streamed from the SSD: ~18–19 tok/s (it does not fit in 64 GB otherwise).
+- Q2 against Q4 on an unseen corpus: KL 0.40, top-1 agreement 77%, perplexity +8%.
+
+### Inkling 2 Mini
+
+Alternating pairs, not the 20-run protocol, which is still to do.
+
+| | | how it was measured |
+|---|---:|---|
+| Prefill, 3668 tokens | 553 tok/s | 6 pairs ([`long_context_20261130`](../bench/ink2/long_context_20261130/README.md)); 365 before [`prefill_20261130`](../bench/ink2/prefill_20261130/README.md) |
+| Prefill, 24576 tokens | 487 tok/s | GPU time, 3 pairs, was 408 (the same evidence) |
+| Decode, after 3668 tokens | 38.3 tok/s | the same 6 pairs |
+| Decode, short prompt | 42.2 tok/s | 6 pairs ([`l6_stages_20261130`](../bench/ink2/l6_stages_20261130/README.md)) |
+| Prefill of a 14-token message, 3 s after the last | 171 ms | 5 pairs ([`prefill_20261130`](../bench/ink2/prefill_20261130/README.md)); it was 499 ms before [`l6_prefill_20261130`](../bench/ink2/l6_prefill_20261130/README.md) |
+
+With DSpark at `auto`, greedy decode is 1.1–1.6x faster on code, corrections, reasoning and a long
+prompt, and about the same in chat and a story (0.97–1.02x): 2 pairs
+([`dspark_metal_20261130`](../bench/ink2/dspark_metal_20261130/README.md)).

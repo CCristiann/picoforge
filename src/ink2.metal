@@ -1,9 +1,9 @@
-/* Metal kernels of the Inkling 2 decode (experimental looped-model branch).
+/* Metal kernels of the Inkling 2 engine (src/ink2_gpu.m) and of its drafter (src/ink2_dspark_gpu.m).
  *
- * L3 is correctness first: one kernel per operation, float32 activations and accumulators, no
- * fast-math, no FMA contraction, compared with the C CPU path (src/ink2_ops.c) that passed G3.
- * Only the summation order differs from the CPU: a row's dot product is split across the 32 lanes
- * of one simdgroup and joined with simd_sum. */
+ * Float32 activations and accumulators, no fast-math, no FMA contraction, compared with the C CPU
+ * path (src/ink2_ops.c). Only the summation order differs from the CPU. In decode, a row's dot
+ * product is split across the 32 lanes of a simdgroup and joined with simd_sum. Prefill blocks use
+ * the Neural Accelerators (Metal 4 matmul2d) with FP32 operands. */
 #include <metal_stdlib>
 using namespace metal;
 #pragma METAL fp contract(off)
@@ -26,97 +26,12 @@ constant float E2M1[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -
 
 struct MatArgs { uint rows, cols, type; };        /* type 30 BF16, 0 F32; W row-major [rows, cols] */
 
-/* y[r] = sum_c W[r, c] x[c]: one simdgroup per row, lane l takes columns l, l+32, ... */
-kernel void ink2_matvec(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
-                        device float *y [[buffer(2)]], constant MatArgs &a [[buffer(3)]],
-                        uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    if (row >= a.rows) return;
-    float acc = 0;
-    if (a.type == 30) {
-        device const ushort *wr = (device const ushort *)w + ulong(row) * a.cols;
-        for (uint c = lane; c < a.cols; c += 32) acc += bf16(wr[c]) * x[c];
-    } else {
-        device const float *wr = (device const float *)w + ulong(row) * a.cols;
-        for (uint c = lane; c < a.cols; c += 32) acc += wr[c] * x[c];
-    }
-    acc = simd_sum(acc);
-    if (lane == 0) y[row] = acc;
-}
-
 /* ------------------------------------------------------------------ routed experts */
 
 /* rows, cols: of one expert's matrix; expert_bytes: its size; k: experts per token */
 struct ExpertArgs { uint type, rows, cols, k; ulong expert_bytes; float gate_softcap, up_softcap; };
 
-/* One row of an expert against x: NVFP4 rows are 64-value ggml blocks (4 unsigned-E4M3 scales,
- * then per 16-value sub-block byte j = element j low nibble, j+8 high nibble), MXFP8 rows are
- * 33-byte blocks (E8M0 scale, 32 E4M3 values). Lane l takes blocks l, l+32, ... */
-static inline float expert_row(device const uchar *row, device const float *x, uint type, uint cols, uint lane) {
-    float acc = 0;
-    if (type == INK2_NVFP4) {
-        for (uint b = lane; b < cols / 64; b += 32) {
-            device const uchar *blk = row + ulong(b) * 36;
-            for (uint s = 0; s < 4; s++) {
-                float d = e4m3(blk[s]);
-                device const uchar *q = blk + 4 + 8 * s;
-                device const float *xs = x + 64 * b + 16 * s;
-                float part = 0;
-                for (uint j = 0; j < 8; j++) part += E2M1[q[j] & 15] * xs[j] + E2M1[q[j] >> 4] * xs[j + 8];
-                acc += part * d;
-            }
-        }
-    } else {
-        for (uint b = lane; b < cols / 32; b += 32) {
-            device const uchar *blk = row + ulong(b) * 33;
-            float part = 0;
-            for (uint j = 0; j < 32; j++) part += e4m3(blk[1 + j]) * x[32 * b + j];
-            acc += part * exp2(float(blk[0]) - 127.0f);
-        }
-    }
-    return simd_sum(acc);
-}
-
 static inline ulong row_bytes(uint type, uint cols) { return type == INK2_NVFP4 ? ulong(cols / 64) * 36 : ulong(cols / 32) * 33; }
-
-/* act[k][j] = softcap(g, gate_softcap) * sigmoid(g) * softcap(u, up_softcap), with g = row j and
- * u = row j + rows/2 of expert ids[k] applied to x (gate rows first, then up rows).
- * Grid: (rows/2, k) threadgroups of one simdgroup. */
-kernel void ink2_expert_gate_up(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
-                                device const int *ids [[buffer(2)]], device const float *x [[buffer(3)]],
-                                device float *act [[buffer(4)]], constant ExpertArgs &a [[buffer(5)]],
-                                uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint half_rows = a.rows / 2, j = tg.x, k = tg.y;
-    if (j >= half_rows || k >= a.k) return;
-    uint e = uint(ids[k]);
-    device const uchar *base = w + ulong(e) * a.expert_bytes;
-    ulong rb = row_bytes(a.type, a.cols);
-    float g = expert_row(base + ulong(j) * rb, x, a.type, a.cols, lane);
-    float u = expert_row(base + ulong(j + half_rows) * rb, x, a.type, a.cols, lane);
-    if (a.type == INK2_NVFP4) { g *= factor[e]; u *= factor[e]; }
-    if (lane == 0) {
-        float sg = 1.0f / (1.0f + exp(-g));
-        act[ulong(k) * half_rows + j] = tanh(g / a.gate_softcap) * a.gate_softcap * sg * (tanh(u / a.up_softcap) * a.up_softcap);
-    }
-}
-
-/* out[r] = sum_k weights[k] * (W_ids[k] row r . act[k]), the k experts summed in order inside the
- * kernel (deterministic, no atomics). Grid: rows threadgroups of one simdgroup. */
-kernel void ink2_expert_down(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
-                             device const int *ids [[buffer(2)]], device const float *act [[buffer(3)]],
-                             device const float *weights [[buffer(4)]], device float *out [[buffer(5)]],
-                             constant ExpertArgs &a [[buffer(6)]],
-                             uint r [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    if (r >= a.rows) return;
-    ulong rb = row_bytes(a.type, a.cols);
-    float total = 0;
-    for (uint k = 0; k < a.k; k++) {
-        uint e = uint(ids[k]);
-        float y = expert_row(w + ulong(e) * a.expert_bytes + ulong(r) * rb, act + ulong(k) * a.cols, a.type, a.cols, lane);
-        if (a.type == INK2_NVFP4) y *= factor[e];
-        total += weights[k] * y;
-    }
-    if (lane == 0) out[r] = total;
-}
 
 /* ------------------------------------------------------------------ small vector ops */
 
@@ -130,55 +45,6 @@ static inline float tg_sum(float v, threadgroup float *tmp, uint tid, uint nt) {
     for (uint i = 0; i < (nt + 31) / 32; i++) total += tmp[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return total;
-}
-
-static inline float tg_max(float v, threadgroup float *tmp, uint tid, uint nt) {
-    v = simd_max(v);
-    if ((tid & 31) == 0) tmp[tid >> 5] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float m = -INFINITY;
-    for (uint i = 0; i < (nt + 31) / 32; i++) m = max(m, tmp[i]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return m;
-}
-
-/* y = rms(x) (* w): one threadgroup per row of n; wtype 0 = unweighted, 30 BF16, 1 F32.
- * y may be x: every read happens before the reduction's barrier. */
-struct RmsArgs { uint n, wtype; float eps; };
-kernel void ink2_rms(device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]], device float *y [[buffer(2)]],
-                     constant RmsArgs &a [[buffer(3)]], uint row [[threadgroup_position_in_grid]],
-                     uint tid [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
-    threadgroup float tmp[32];
-    device const float *xr = x + ulong(row) * a.n;
-    device float *yr = y + ulong(row) * a.n;
-    float ss = 0;
-    for (uint i = tid; i < a.n; i += nt) ss += xr[i] * xr[i];
-    float inv = 1.0f / sqrt(tg_sum(ss, tmp, tid, nt) / float(a.n) + a.eps);
-    for (uint i = tid; i < a.n; i += nt) {
-        float v = xr[i] * inv;
-        yr[i] = a.wtype == 0 ? v : v * (a.wtype == 30 ? bf16(((device const ushort *)w)[i]) : ((device const float *)w)[i]);
-    }
-}
-
-/* Per head of d values: x *= scale (BF16 [rows, d], when has_scale), then scale down to
- * `threshold` when longer, then x *= tau. One threadgroup per head. */
-struct ClipArgs { uint d, has_scale; float threshold, tau; };
-kernel void ink2_head_clip(device float *x [[buffer(0)]], device const ushort *scale [[buffer(1)]],
-                           constant ClipArgs &a [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
-                           uint tid [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
-    threadgroup float tmp[32];
-    device float *xr = x + ulong(row) * a.d;
-    float ss = 0;
-    for (uint i = tid; i < a.d; i += nt) {
-        float v = a.has_scale ? xr[i] * bf16(scale[ulong(row) * a.d + i]) : xr[i];
-        ss += v * v;
-    }
-    float s = a.threshold / (sqrt(tg_sum(ss, tmp, tid, nt)) + 1e-6f);
-    for (uint i = tid; i < a.d; i += nt) {
-        float v = a.has_scale ? xr[i] * bf16(scale[ulong(row) * a.d + i]) : xr[i];
-        if (s < 1.0f) v *= s;
-        xr[i] = v * a.tau;
-    }
 }
 
 struct VecArgs { uint n; float value; };
@@ -196,240 +62,22 @@ kernel void ink2_gate_mix(device float *h [[buffer(0)]], device const float *m [
                           device const float *g [[buffer(3)]], constant VecArgs &a [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i < a.n) h[i] = (1.0f - tanh(f[i])) * h[i] + tanh(g[i]) * m[i];
 }
-/* one embedding row (BF16 table) widened to float */
-struct EmbedArgs { uint n; int token; };
-kernel void ink2_embed(device const ushort *table [[buffer(0)]], device float *out [[buffer(1)]], constant EmbedArgs &a [[buffer(2)]],
-                       uint i [[thread_position_in_grid]]) { if (i < a.n) out[i] = bf16(table[ulong(a.token) * a.n + i]); }
-
-/* ------------------------------------------------------------------ attention over depth */
-
-/* out[q] = sum_s softmax_s(<query_q, rms(state_s)> / sqrt(n)) rms(state_s): the block attention
- * residuals and the loop messages. states: ns rows of n (contiguous); one threadgroup per query. */
 #define INK2_MAX_STATES 64
-struct DepthArgs { uint n, ns; };
-kernel void ink2_depth(device const float *queries [[buffer(0)]], device const float *states [[buffer(1)]],
-                       device float *out [[buffer(2)]], constant DepthArgs &a [[buffer(3)]],
-                       uint q [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
-                       uint nt [[threads_per_threadgroup]]) {
-    threadgroup float tmp[32], inv[INK2_MAX_STATES], p[INK2_MAX_STATES];
-    device const float *qv = queries + ulong(q) * a.n;
-    for (uint s = 0; s < a.ns; s++) {
-        device const float *st = states + ulong(s) * a.n;
-        float ss = 0;
-        for (uint i = tid; i < a.n; i += nt) ss += st[i] * st[i];
-        float r = 1.0f / sqrt(tg_sum(ss, tmp, tid, nt) / float(a.n) + 1e-6f);
-        float dot = 0;
-        for (uint i = tid; i < a.n; i += nt) dot += qv[i] * (st[i] * r);
-        dot = tg_sum(dot, tmp, tid, nt);
-        if (tid == 0) { inv[s] = r; p[s] = dot / sqrt(float(a.n)); }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mx = -INFINITY, sum = 0;
-    for (uint s = 0; s < a.ns; s++) mx = max(mx, p[s]);
-    for (uint s = 0; s < a.ns; s++) sum += exp(p[s] - mx);
-    for (uint i = tid; i < a.n; i += nt) {
-        float o = 0;
-        for (uint s = 0; s < a.ns; s++) o += exp(p[s] - mx) / sum * (states[ulong(s) * a.n + i] * inv[s]);
-        out[ulong(q) * a.n + i] = o;
-    }
-}
-
-/* ------------------------------------------------------------------ short convolutions */
-
-/* Depthwise causal conv with residual, w BF16 [C, taps] (last tap = current token); hist holds the
- * previous taps-1 inputs, oldest first, and is shifted in place. One thread per channel. */
-struct ConvArgs { uint C, taps, head_dim; };
-kernel void ink2_short_conv(device const ushort *w [[buffer(0)]], device float *hist [[buffer(1)]],
-                            device const float *x [[buffer(2)]], device float *out [[buffer(3)]],
-                            constant ConvArgs &a [[buffer(4)]], uint ch [[thread_position_in_grid]]) {
-    if (ch >= a.C) return;
-    float acc = bf16(w[ulong(ch) * a.taps + a.taps - 1]) * x[ch];
-    for (uint j = 0; j + 1 < a.taps; j++) acc += bf16(w[ulong(ch) * a.taps + j]) * hist[ulong(j) * a.C + ch];
-    out[ch] = (acc + x[ch]) * (1.0f / sqrt(float(a.taps + 1)));
-    for (uint j = 0; j + 2 < a.taps; j++) hist[ulong(j) * a.C + ch] = hist[ulong(j + 1) * a.C + ch];
-    hist[ulong(a.taps - 2) * a.C + ch] = x[ch];
-}
-
-/* Dynamic conv of the full layers: taps = static BF16 [taps, C] (tap 0 = current token) plus
- * per-token dyn [kv_heads, taps] shared by the channels of each kv head. */
-kernel void ink2_dynamic_conv(device const ushort *stat [[buffer(0)]], device const float *dyn [[buffer(1)]],
-                              device float *hist [[buffer(2)]], device const float *x [[buffer(3)]],
-                              device float *out [[buffer(4)]], constant ConvArgs &a [[buffer(5)]],
-                              uint ch [[thread_position_in_grid]]) {
-    if (ch >= a.C) return;
-    device const float *d = dyn + ulong(ch / a.head_dim) * a.taps;
-    float acc = 0;
-    for (uint lag = 0; lag < a.taps; lag++) {
-        float past = lag == 0 ? x[ch] : hist[ulong(a.taps - 1 - lag) * a.C + ch];
-        acc += (bf16(stat[ulong(lag) * a.C + ch]) + d[lag]) * past;
-    }
-    out[ch] = (acc + x[ch]) * (1.0f / sqrt(float(2 * a.taps + 1)));
-    for (uint j = 0; j + 2 < a.taps; j++) hist[ulong(j) * a.C + ch] = hist[ulong(j + 1) * a.C + ch];
-    hist[ulong(a.taps - 2) * a.C + ch] = x[ch];
-}
-
-/* ------------------------------------------------------------------ attention (decode) */
-
-/* profile[h, d] = sum_i rel[h, i] * bank[i, d] for distances d < reach (bank BF16 [d_rel, extent]) */
-struct RelArgs { uint heads, rel_dim, extent, reach; };
-kernel void ink2_rel_profile(device const float *rel [[buffer(0)]], device const ushort *bank [[buffer(1)]],
-                             device float *profile [[buffer(2)]], constant RelArgs &a [[buffer(3)]],
-                             uint2 g [[thread_position_in_grid]]) {
-    uint d = g.x, h = g.y;
-    if (d >= a.reach || h >= a.heads) return;
-    float acc = 0;
-    for (uint i = 0; i < a.rel_dim; i++) acc += rel[h * a.rel_dim + i] * bf16(bank[ulong(i) * a.extent + d]);
-    profile[ulong(h) * a.extent + d] = acc;
-}
-
-/* One head per threadgroup: scores over keys lo..t (keys at p % cap in the cache), plus the
- * relative bias for distances < extent, plus a sink logit with no value; then the weighted sum of
- * the values. scores: scratch [heads, n_ctx]. */
-struct AttnArgs { uint heads, kv_heads, head_dim, t, lo, cap, extent, n_ctx; };
-kernel void ink2_attend(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
-                        device const float *vc [[buffer(2)]], device const float *profile [[buffer(3)]],
-                        device const float *sink [[buffer(4)]], device float *scores [[buffer(5)]],
-                        device float *out [[buffer(6)]], constant AttnArgs &a [[buffer(7)]],
-                        uint h [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
-                        uint nt [[threads_per_threadgroup]]) {
-    threadgroup float tmp[32];
-    uint g = h / (a.heads / a.kv_heads), kv = a.kv_heads * a.head_dim;
-    device const float *qh = q + ulong(h) * a.head_dim;
-    device float *sc = scores + ulong(h) * a.n_ctx;
-    float inv = 1.0f / sqrt(float(a.head_dim)), local_max = -INFINITY;
-    for (uint p = a.lo + tid; p <= a.t; p += nt) {
-        device const float *kp = kc + ulong(p % a.cap) * kv + ulong(g) * a.head_dim;
-        float dot = 0;
-        for (uint d = 0; d < a.head_dim; d++) dot += qh[d] * kp[d];
-        uint dist = a.t - p;
-        float s = dot * inv + (dist < a.extent ? profile[ulong(h) * a.extent + dist] : 0.0f);
-        sc[p] = s;
-        local_max = max(local_max, s);
-    }
-    float mx = max(tg_max(local_max, tmp, tid, nt), sink[h]);
-    float local_sum = 0;
-    for (uint p = a.lo + tid; p <= a.t; p += nt) local_sum += (sc[p] = exp(sc[p] - mx));
-    float sum = tg_sum(local_sum, tmp, tid, nt) + exp(sink[h] - mx);
-    threadgroup_barrier(mem_flags::mem_device);
-    for (uint d = tid; d < a.head_dim; d += nt) {
-        float o = 0;
-        for (uint p = a.lo; p <= a.t; p++) o += sc[p] / sum * vc[ulong(p % a.cap) * kv + ulong(g) * a.head_dim + d];
-        out[ulong(h) * a.head_dim + d] = o;
-    }
-}
-
-/* ------------------------------------------------------------------ router */
-
-/* Sigmoid scores; top-k by score + bias (the lower index wins a tie), weights = chosen scores
- * normalized and scaled. A single thread: 128 experts, 8 picks. */
-struct RouterArgs { uint experts, k; float scale; };
-kernel void ink2_router(device float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
-                        device int *ids [[buffer(2)]], device float *weights [[buffer(3)]],
-                        constant RouterArgs &a [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
-    if (tid != 0) return;
-    for (uint e = 0; e < a.experts; e++) logits[e] = 1.0f / (1.0f + exp(-logits[e]));
-    float total = 0;
-    for (uint k = 0; k < a.k; k++) {
-        int best = -1;
-        for (uint e = 0; e < a.experts; e++) {
-            bool taken = false;
-            for (uint j = 0; j < k; j++) taken = taken || ids[j] == int(e);
-            if (!taken && (best < 0 || logits[e] + bias[e] > logits[best] + bias[best])) best = int(e);
-        }
-        ids[k] = best;
-        total += weights[k] = logits[best];
-    }
-    for (uint k = 0; k < a.k; k++) weights[k] = weights[k] / (total + 1e-20f) * a.scale;
-}
 
 /* ------------------------------------------------------------------ prefill: dense GEMM */
 
 /* Y[T, N] = X[T, K] . W[N, K]^T for a block of T tokens, on the Neural Accelerators (Metal 4
- * matmul2d, the pattern of qwen4's prefill GEMMs): a tile of GM tokens x GN outputs, K in GK-wide
+ * matmul2d, the pattern of qwen4's prefill GEMMs): a tile of M tokens x GN outputs, K in GK-wide
  * steps. W is BF16 (or F32) widened to float in threadgroup memory and X is float, so every product
- * is exact and accumulates in FP32: FP32 operands, not half. The tile goes back through
- * threadgroup memory so partial tiles write only their valid elements. */
+ * is exact and accumulates in FP32: FP32 operands, not half. */
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-#define GM 32u
 #define GN 64u
 #define GK 32u
 #define G_THREADS 128u
-using Ink2Mm = mpp::tensor_ops::matmul2d<
-    mpp::tensor_ops::matmul2d_descriptor(GM, GN, GK, false, true, false,
-                                         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-    execution_simdgroups<4>>;
-
 struct GemmArgs { uint t, n, k, wtype, x_stride, y_stride; };   /* strides in floats */
 
-kernel void ink2_gemm(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
-                      device float *y [[buffer(2)]], constant GemmArgs &a [[buffer(3)]],
-                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float xs[GM * GK], ws[GN * GK], out[GM * GN];
-    uint n0 = tg.x * GN, t0 = tg.y * GM;
-    if (n0 >= a.n || t0 >= a.t) return;
-    uint nt = min(GN, a.n - n0), mt = min(GM, a.t - t0);
-    auto tx = tensor(xs, dextents<int32_t, 2>(GK, GM));
-    auto tw = tensor(ws, dextents<int32_t, 2>(GK, GN));
-    Ink2Mm mm;
-    auto acc = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
-    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    for (uint k0 = 0; k0 < a.k; k0 += GK) {
-        uint kc = min(GK, a.k - k0);
-        for (uint i = tid; i < GM * GK; i += G_THREADS) {
-            uint r = i / GK, c = i % GK;
-            xs[i] = r < mt && c < kc ? x[ulong(t0 + r) * a.x_stride + k0 + c] : 0.0f;
-        }
-        for (uint i = tid; i < GN * GK; i += G_THREADS) {
-            uint r = i / GK, c = i % GK;
-            float v = 0.0f;
-            if (r < nt && c < kc) {
-                ulong at = ulong(n0 + r) * a.k + k0 + c;
-                v = a.wtype == 30 ? bf16(((device const ushort *)w)[at]) : ((device const float *)w)[at];
-            }
-            ws[i] = v;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto sx = tx.slice(0, 0);
-        auto sw = tw.slice(0, 0);
-        mm.run(sx, sw, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    auto to = tensor(out, dextents<int32_t, 2>(GN, GM));
-    acc.store(to);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < GM * GN; i += G_THREADS) {
-        uint r = i / GN, c = i % GN;
-        if (r < mt && c < nt) y[ulong(t0 + r) * a.y_stride + n0 + c] = out[i];
-    }
-}
-
 /* ------------------------------------------------------------------ prefill: routed experts */
-
-/* Router for T tokens: one thread per token, the decode router's exact steps. */
-struct RouterBatchArgs { uint t, experts, k; float scale; };
-kernel void ink2_router_batch(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
-                              device int *ids [[buffer(2)]], device float *weights [[buffer(3)]],
-                              constant RouterBatchArgs &a [[buffer(4)]], uint t [[thread_position_in_grid]]) {
-    if (t >= a.t) return;
-    device const float *l = logits + ulong(t) * a.experts;
-    device int *id = ids + ulong(t) * a.k;
-    device float *wt = weights + ulong(t) * a.k;
-    float total = 0;
-    for (uint k = 0; k < a.k; k++) {
-        int best = -1;
-        float best_score = 0;
-        for (uint e = 0; e < a.experts; e++) {
-            bool taken = false;
-            for (uint j = 0; j < k; j++) taken = taken || id[j] == int(e);
-            float s = 1.0f / (1.0f + exp(-l[e]));
-            if (!taken && (best < 0 || s + bias[e] > best_score + bias[best])) { best = int(e); best_score = s; }
-        }
-        id[k] = best;
-        total += wt[k] = best_score;
-    }
-    for (uint k = 0; k < a.k; k++) wt[k] = wt[k] / (total + 1e-20f) * a.scale;
-}
 
 /* Pairs (token, slot) grouped by expert, in token order inside each expert (deterministic):
  * group[0..E] = row offsets, then for each tile size (64, 32, 16, 8) E+1 tile offsets,
@@ -980,7 +628,7 @@ kernel void ink2_attend_mm(device const float *q [[buffer(0)]], device const flo
 }
 
 /* Y[T, N] = X[T, K] . W[N, K]^T in tiles of M tokens, with 4-wide loads when the shapes allow them (K
- * a multiple of 4, full K steps): same products and K order as ink2_gemm, so the same bits. */
+ * a multiple of 4, full K steps): the same products in the same K order for every M, so the same bits. */
 template <uint M>
 static inline void gemm_impl(device const uchar *w, device const float *x, device float *y, constant GemmArgs &a,
                              uint2 tg, uint tid, threadgroup float *smem) {
@@ -1406,15 +1054,17 @@ MATVEC12_KERNEL(ink2_matvec12_6, 6)
 MATVEC12_KERNEL(ink2_matvec12_7, 7)
 MATVEC12_KERNEL(ink2_matvec12_8, 8)
 
-/* ------------------------------------------------------------------ router, in parallel */
+/* ------------------------------------------------------------------ router */
+
+struct RouterArgs { uint t, experts, k; float scale; };
 
 /* One threadgroup per token, a thread per expert (experts <= 4 * 32 * 8 handled by striding):
  * sigmoid scores in parallel, then k rounds of an argmax of score + bias (the lower index wins a
- * tie, as in the serial router) by simdgroup reductions and one combine. Weights = chosen scores
- * normalized and scaled, summed in slot order as before. */
+ * tie) by simdgroup reductions and one combine. Weights = chosen scores normalized and scaled,
+ * summed in slot order. */
 kernel void ink2_router_par(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
                             device int *ids [[buffer(2)]], device float *weights [[buffer(3)]],
-                            constant RouterBatchArgs &a [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
+                            constant RouterArgs &a [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
     threadgroup float score[1024], key[1024], best_v[32];
     threadgroup uint best_i[32];
@@ -1456,80 +1106,29 @@ kernel void ink2_router_par(device const float *logits [[buffer(0)]], device con
     }
 }
 
-/* ------------------------------------------------------------------ decode experts, finer lane work */
+/* ------------------------------------------------------------------ decode experts */
 
-/* expert_row with finer units, so the 32 lanes stay busy on short rows (a gate_up row has 36 NVFP4
- * blocks, a down row 18): NVFP4 lane work = one 16-value sub-block (its scale byte, 8 code bytes in
- * one load); MXFP8 = 8 values of a block (8 bytes) with the block's scale. */
-static inline float expert_row16(device const uchar *row, device const float *x, uint type, uint cols, uint lane) {
+/* One MXFP8 row of an expert against x: 33-byte blocks (E8M0 scale, 32 E4M3 values). A lane takes 8
+ * values of a block at a time, so the 32 lanes stay busy on short rows. */
+static inline float mxfp8_row(device const uchar *row, device const float *x, uint cols, uint lane) {
     float acc = 0;
-    if (type == INK2_NVFP4) {
-        for (uint j = lane; j < cols / 16; j += 32) {
-            device const uchar *blk = row + ulong(j / 4) * 36;
-            uint s = j % 4;
-            float d = e4m3(blk[s]);
-            uint2 q = *(device const uint2 *)(blk + 4 + 8 * s);
-            device const float *xs = x + 16 * j;
-            float4 x0 = *(device const float4 *)(xs), x1 = *(device const float4 *)(xs + 4);
-            float4 x2 = *(device const float4 *)(xs + 8), x3 = *(device const float4 *)(xs + 12);
-            float part = E2M1[q.x & 15] * x0.x + E2M1[(q.x >> 8) & 15] * x0.y + E2M1[(q.x >> 16) & 15] * x0.z + E2M1[(q.x >> 24) & 15] * x0.w
-                       + E2M1[q.y & 15] * x1.x + E2M1[(q.y >> 8) & 15] * x1.y + E2M1[(q.y >> 16) & 15] * x1.z + E2M1[(q.y >> 24) & 15] * x1.w
-                       + E2M1[(q.x >> 4) & 15] * x2.x + E2M1[(q.x >> 12) & 15] * x2.y + E2M1[(q.x >> 20) & 15] * x2.z + E2M1[(q.x >> 28) & 15] * x2.w
-                       + E2M1[(q.y >> 4) & 15] * x3.x + E2M1[(q.y >> 12) & 15] * x3.y + E2M1[(q.y >> 20) & 15] * x3.z + E2M1[(q.y >> 28) & 15] * x3.w;
-            acc += part * d;
-        }
-    } else {
-        for (uint j = lane; j < cols / 8; j += 32) {
-            device const uchar *blk = row + ulong(j / 4) * 33;
-            float sc = exp2(float(blk[0]) - 127.0f);
-            device const uchar *v = blk + 1 + 8 * (j % 4);
-            device const float *xs = x + 8 * j;
-            float part = 0;
-            for (uint i = 0; i < 8; i++) part += e4m3(v[i]) * xs[i];
-            acc += part * sc;
-        }
+    for (uint j = lane; j < cols / 8; j += 32) {
+        device const uchar *blk = row + ulong(j / 4) * 33;
+        float sc = exp2(float(blk[0]) - 127.0f);
+        device const uchar *v = blk + 1 + 8 * (j % 4);
+        device const float *xs = x + 8 * j;
+        float part = 0;
+        for (uint i = 0; i < 8; i++) part += e4m3(v[i]) * xs[i];
+        acc += part * sc;
     }
     return simd_sum(acc);
 }
 
-kernel void ink2_expert_gate_up16(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
-                                  device const int *ids [[buffer(2)]], device const float *x [[buffer(3)]],
-                                  device float *act [[buffer(4)]], constant ExpertArgs &a [[buffer(5)]],
-                                  uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint half_rows = a.rows / 2, j = tg.x, k = tg.y;
-    if (j >= half_rows || k >= a.k) return;
-    uint e = uint(ids[k]);
-    device const uchar *base = w + ulong(e) * a.expert_bytes;
-    ulong rb = row_bytes(a.type, a.cols);
-    float g = expert_row16(base + ulong(j) * rb, x, a.type, a.cols, lane);
-    float u = expert_row16(base + ulong(j + half_rows) * rb, x, a.type, a.cols, lane);
-    if (a.type == INK2_NVFP4) { g *= factor[e]; u *= factor[e]; }
-    if (lane == 0) {
-        float sg = 1.0f / (1.0f + exp(-g));
-        act[ulong(k) * half_rows + j] = tanh(g / a.gate_softcap) * a.gate_softcap * sg * (tanh(u / a.up_softcap) * a.up_softcap);
-    }
-}
-
-kernel void ink2_expert_down16(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
-                               device const int *ids [[buffer(2)]], device const float *act [[buffer(3)]],
-                               device const float *weights [[buffer(4)]], device float *out [[buffer(5)]],
-                               constant ExpertArgs &a [[buffer(6)]],
-                               uint r [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    if (r >= a.rows) return;
-    ulong rb = row_bytes(a.type, a.cols);
-    float total = 0;
-    for (uint k = 0; k < a.k; k++) {
-        uint e = uint(ids[k]);
-        float y = expert_row16(w + ulong(e) * a.expert_bytes + ulong(r) * rb, act + ulong(k) * a.cols, a.type, a.cols, lane);
-        if (a.type == INK2_NVFP4) y *= factor[e];
-        total += weights[k] * y;
-    }
-    if (lane == 0) out[r] = total;
-}
-
 /* gate and up rows of one expert in one pass (each x sub-block loaded once for both), 4 rows of an
- * expert per threadgroup; down with 4 output rows per threadgroup. NVFP4 sub-blocks / MXFP8 groups as
- * in expert_row16. */
+ * expert per threadgroup: act[k][j] = softcap(g) * sigmoid(g) * softcap(u), with g = row j and u = row
+ * j + rows/2 (gate rows first, then up rows). Down has 4 output rows per threadgroup.
+ * An NVFP4 row is 64-value ggml blocks: 4 unsigned-E4M3 scales, then for each 16-value sub-block 8
+ * bytes, byte j = element j in the low nibble and j + 8 in the high one. A lane takes a sub-block. */
 static inline float nvfp4_sub(device const uchar *row, uint j, float4 x0, float4 x1, float4 x2, float4 x3) {
     device const uchar *blk = row + ulong(j / 4) * 36;
     uint s = j % 4;
@@ -1563,8 +1162,8 @@ kernel void ink2_expert_gate_up_pair(device const uchar *w [[buffer(0)]], device
         g = simd_sum(g) * factor[e];
         u = simd_sum(u) * factor[e];
     } else {
-        g = expert_row16(gr, x, a.type, a.cols, lane);
-        u = expert_row16(ur, x, a.type, a.cols, lane);
+        g = mxfp8_row(gr, x, a.cols, lane);
+        u = mxfp8_row(ur, x, a.cols, lane);
     }
     if (lane == 0) {
         float sg = 1.0f / (1.0f + exp(-g));
@@ -1574,8 +1173,7 @@ kernel void ink2_expert_gate_up_pair(device const uchar *w [[buffer(0)]], device
 
 /* The k experts of an output row laid end to end, so the 32 lanes share k * units sub-blocks evenly
  * (NVFP4, 8 experts of 72 sub-blocks: 18 turns per lane, against 8 x 3 one expert at a time) with one
- * simd_sum. Short-prompt decode 35.2 -> 35.9 tok/s (GPU -0.54 ms, 7 pairs of 7, 2026-11-30). The sum
- * order differs from ink2_expert_down16, which PICOFORGE_INK2_EXPERT_ROW=1 selects. */
+ * simd_sum. Short-prompt decode 35.2 -> 35.9 tok/s (GPU -0.54 ms, 7 pairs of 7, 2026-11-30). */
 kernel void ink2_expert_down4(device const uchar *w [[buffer(0)]], device const float *factor [[buffer(1)]],
                               device const int *ids [[buffer(2)]], device const float *act [[buffer(3)]],
                               device const float *weights [[buffer(4)]], device float *out [[buffer(5)]],
