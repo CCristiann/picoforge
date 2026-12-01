@@ -12,7 +12,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-typedef struct { char *name, *path; const char *handle; double gib; } Model;
+/* handle: what `-m` shows and takes ("q2", "q2-code5"); alias: one more short form ("ink", "code5");
+ * family: the first word of the name, lowercase; cut: length of the words the family shares. */
+typedef struct { char *name, *path; char handle[96], alias[32], family[32]; size_t cut; double gib; } Model;
 typedef struct { Model *at; size_t n, cap; char dir[PATH_MAX]; } Models;
 
 /* $PICOFORGE_MODELS, else models/ beside the real binary (so it works from any working directory). */
@@ -51,20 +53,62 @@ static void scan(Models *m, const char *dir, int depth) {
     closedir(d);
 }
 static int by_name(const void *a, const void *b) { return strcasecmp(((const Model *)a)->name, ((const Model *)b)->name); }
-/* The handle of a model is its name without the words every model shares, keeping at least one
- * word of each: Qwen3.8-Flash-Next-Q2 and Qwen3.8-Flash-Next-Q2-Code5 are "q2" and "q2-code5". A
- * lone model keeps its last word. Words are the parts between '-'. */
+/* `query` is one or more whole words of `name`: "q4" is in ...-Q2-Code5-Q4 but "4" and "q" are not. */
+static int has_words(const char *name, const char *query) {
+    size_t n = strlen(query);
+    for (const char *at = name; (at = strcasestr(at, query)); at++)
+        if ((at == name || at[-1] == '-') && (at[n] == 0 || at[n] == '-')) return 1;
+    return 0;
+}
+static void lower_copy(char *dst, size_t cap, const char *src) {
+    snprintf(dst, cap, "%s", src);
+    for (char *c = dst; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
+}
+/* Short names for a model that is alone in its family; the file name is too long to type. */
+static const struct { const char *family, *alias; } ALIASES[] = { {"inkling", "ink"} };
+
+/* Handles are made inside a family (the first word of the name: Qwen3.8, Inkling), so a model of
+ * another family never takes away a short name. In a family of several models the handle is the
+ * name without the words they all share, keeping at least one word of each: Qwen3.8-Flash-Next-Q2
+ * and Qwen3.8-Flash-Next-Q2-Code5 are "q2" and "q2-code5". A lone model keeps its whole name and
+ * gets an alias ("ink"). Words are the parts between '-'. */
 static void handles(Models *m) {
-    size_t cut = 0;
-    if (m->n == 1) { const char *dash = strrchr(m->at[0].name, '-'); cut = dash ? (size_t)(dash - m->at[0].name + 1) : 0; }
-    for (size_t p = 1; m->n > 1; p++) {
-        int shared = 1;
-        for (size_t i = 0; i < m->n && shared; i++)
-            shared = strlen(m->at[i].name) > p && !strncasecmp(m->at[i].name, m->at[0].name, p);
-        if (!shared) break;
-        if (m->at[0].name[p - 1] == '-') cut = p;
+    for (size_t i = 0; i < m->n; i++) {
+        Model *x = &m->at[i];
+        char word[sizeof x->family]; snprintf(word, sizeof word, "%.*s", (int)strcspn(x->name, "-"), x->name);
+        lower_copy(x->family, sizeof x->family, word);
     }
-    for (size_t i = 0; i < m->n; i++) m->at[i].handle = m->at[i].name + cut;
+    for (size_t i = 0; i < m->n; i++) {
+        Model *x = &m->at[i];
+        size_t members = 0;
+        for (size_t j = 0; j < m->n; j++) members += !strcmp(m->at[j].family, x->family);
+        x->alias[0] = 0; x->cut = 0;
+        if (members == 1) {
+            lower_copy(x->handle, sizeof x->handle, x->name);
+            for (size_t k = 0; k < sizeof ALIASES / sizeof *ALIASES; k++)   /* the short name leads, the family word follows */
+                if (!strcmp(x->family, ALIASES[k].family)) snprintf(x->handle, sizeof x->handle, "%s", ALIASES[k].alias);
+            if (strcmp(x->family, x->handle)) snprintf(x->alias, sizeof x->alias, "%s", x->family);
+            continue;
+        }
+        for (size_t p = 1;; p++) {
+            int shared = 1;
+            for (size_t j = 0; j < m->n && shared; j++)
+                if (!strcmp(m->at[j].family, x->family))
+                    shared = strlen(m->at[j].name) > p && !strncasecmp(m->at[j].name, x->name, p);
+            if (!shared) break;
+            if (x->name[p - 1] == '-') x->cut = p;
+        }
+        lower_copy(x->handle, sizeof x->handle, x->name + x->cut);
+    }
+    /* "q2-code5" is also "code5" while that word belongs to this model only */
+    for (size_t i = 0; i < m->n; i++) {
+        Model *x = &m->at[i];
+        const char *last = strrchr(x->handle, '-');
+        if (!last || x->alias[0]) continue;
+        size_t users = 0;
+        for (size_t j = 0; j < m->n; j++) users += has_words(m->at[j].name, last + 1) ? 1u : 0u;
+        if (users == 1) snprintf(x->alias, sizeof x->alias, "%s", last + 1);
+    }
 }
 static Models find(const char *argv0) {
     Models m = {0};
@@ -73,13 +117,32 @@ static Models find(const char *argv0) {
     if (m.n) { qsort(m.at, m.n, sizeof *m.at, by_name); handles(&m); }
     return m;
 }
+/* Colours only for a terminal that wants them (https://no-color.org). */
+typedef struct { const char *bold, *dim, *name, *alias, *size, *head, *off; } Style;
+static Style style(FILE *f) {
+    const char *term = getenv("TERM");
+    if (!isatty(fileno(f)) || getenv("NO_COLOR") || (term && !strcmp(term, "dumb"))) return (Style){"", "", "", "", "", "", ""};
+    return (Style){"\x1b[1m", "\x1b[2m", "\x1b[1;36m", "\x1b[32m", "\x1b[33m", "\x1b[1;35m", "\x1b[0m"};
+}
+/* A table grouped by family: number, the name -m takes, its short form, size, file. */
 static void print(FILE *f, const Models *m) {
-    int width = 0;
-    for (size_t i = 0; i < m->n; i++) if ((int)strlen(m->at[i].handle) > width) width = (int)strlen(m->at[i].handle);
+    Style c = style(f);
+    int nw = 4, aw = 5;
     for (size_t i = 0; i < m->n; i++) {
-        char handle[PATH_MAX]; snprintf(handle, sizeof handle, "%s", m->at[i].handle);
-        for (char *c = handle; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
-        fprintf(f, "  %zu) -m %-*s %7.1f GiB  %s\n", i + 1, width, handle, m->at[i].gib, m->at[i].path);
+        if ((int)strlen(m->at[i].handle) > nw) nw = (int)strlen(m->at[i].handle);
+        if ((int)strlen(m->at[i].alias) > aw) aw = (int)strlen(m->at[i].alias);
+    }
+    size_t dir = strlen(m->dir);
+    fprintf(f, "    %s%-*s  %-*s  %10s  %s%s\n", c.dim, nw, "name", aw, "or", "size", "file", c.off);
+    for (size_t i = 0; i < m->n; i++) {
+        const Model *x = &m->at[i];
+        if (!i || strcmp(x->family, m->at[i - 1].family)) {   /* family header: the words its models share */
+            int len = x->cut ? (int)x->cut - 1 : (int)strcspn(x->name, "-");
+            fprintf(f, "\n  %s%.*s%s\n", c.head, len, x->name, c.off);
+        }
+        const char *file = !strncmp(x->path, m->dir, dir) && x->path[dir] == '/' ? x->path + dir + 1 : x->path;
+        fprintf(f, " %s%2zu%s %s%-*s%s  %s%-*s%s  %s%6.1f GiB%s  %s%s%s\n", c.dim, i + 1, c.off,
+                c.name, nw, x->handle, c.off, c.alias, aw, x->alias, c.off, c.size, x->gib, c.off, c.dim, file, c.off);
     }
 }
 static char *pick(Models *m, size_t i) {
@@ -89,28 +152,24 @@ static char *pick(Models *m, size_t i) {
     return path;
 }
 static _Noreturn void fail(const Models *m, const char *why) {
-    fprintf(stderr, "picoforge: %s\n", why);
-    if (m->n) { fprintf(stderr, "models in %s:\n", m->dir); print(stderr, m); }
+    Style c = style(stderr);
+    fprintf(stderr, "%spicoforge:%s %s\n", c.bold, c.off, why);
+    if (m->n) { fprintf(stderr, "\nmodels in %s%s%s\n", c.dim, m->dir, c.off); print(stderr, m); fputc('\n', stderr); }
     else fprintf(stderr, "no .gguf model in %s (set PICOFORGE_MODELS or pass -m FILE.gguf)\n", m->dir);
     exit(2);
 }
 
-/* `query` is one or more whole words of `name`: "q4" is in ...-Q2-Code5-Q4 but "4" and "q" are not. */
-static int has_words(const char *name, const char *query) {
-    size_t n = strlen(query);
-    for (const char *at = name; (at = strcasestr(at, query)); at++)
-        if ((at == name || at[-1] == '-') && (at[n] == 0 || at[n] == '-')) return 1;
-    return 0;
-}
 /* Four rules, from strict to loose; the first that matches anything decides, and it must match one
- * model only: the full name, the handle, whole words of the name, any part of the name. So "q2"
- * is the Q2 even beside Q2-Code5, and "code" picks Q2-Code5 while it is the only coding model. */
+ * model only: the full name, the handle or alias, whole words of the name, any part of the name. So
+ * "q2" is the Q2 even beside Q2-Code5, "ink" is Inkling, and "code" picks Q2-Code5 while it is the
+ * only coding model. */
 static char *by_short_name(Models *m, const char *query) {
     for (int rule = 0; rule < 4; rule++) {
         size_t found = 0, hits = 0;
         for (size_t i = 0; i < m->n; i++) {
             const char *name = m->at[i].name;
-            int match = rule == 0 ? !strcasecmp(name, query) : rule == 1 ? !strcasecmp(m->at[i].handle, query)
+            int match = rule == 0 ? !strcasecmp(name, query)
+                      : rule == 1 ? !strcasecmp(m->at[i].handle, query) || (*m->at[i].alias && !strcasecmp(m->at[i].alias, query))
                       : rule == 2 ? has_words(name, query) : strcasestr(name, query) != NULL;
             if (match) { found = i; hits++; }
         }
@@ -131,7 +190,8 @@ static char *by_short_name(Models *m, const char *query) {
 /* Several models and nobody said which: ask, but only when a person is at the terminal. */
 static char *ask(Models *m) {
     if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) fail(m, "several models: choose one with -m NAME");
-    fprintf(stderr, "Which model?\n"); print(stderr, m);
+    Style c = style(stderr);
+    fprintf(stderr, "%sWhich model?%s\n", c.bold, c.off); print(stderr, m); fputc('\n', stderr);
     for (;;) {
         fprintf(stderr, "number or name: ");
         char line[256];
@@ -164,8 +224,12 @@ char *pf_models_pick(const char *arg, const char *argv0) {
 int pf_models_list(const char *argv0) {
     Models m = find(argv0);
     if (!m.n) fail(&m, "no models");
-    printf("models in %s (-m takes the name shown, any part of the file name that is unique, or a path):\n", m.dir);
+    Style c = style(stdout);
+    printf("%spicoforge models%s  %s%s%s\n", c.bold, c.off, c.dim, m.dir, c.off);
     print(stdout, &m);
+    printf("\n%sPick one with%s -m %s%s%s%s", c.dim, c.off, c.name, m.at[0].handle, c.off, c.dim);
+    if (m.n > 1) printf(", -m %s", m.at[m.n - 1].handle);
+    printf("  (or a path, or any unique part of a name)%s\n", c.off);
     free(pick(&m, 0));
     return 0;
 }

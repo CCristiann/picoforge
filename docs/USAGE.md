@@ -6,8 +6,12 @@ own [guide](SERVER.md).
 
 ## Models
 
-`./pf models` lists the models found in `models/` (and one level of subfolders), with the name `-m`
-takes. `-m` also accepts a path or any part of the name that only one model has. Without `-m`, the
+`./pf models` lists the models found in `models/` (and one level of subfolders), grouped by family,
+with the name `-m` takes (`ink`, `q2`, `q2-code5`) and a second short form when there is one
+(`inkling`, `code5`). `-m` also accepts a path or any part of the name that only one model has. Names
+are chosen inside a family: `q2` is the Qwen Q2 file even when Inkling is installed, because the
+words that models share are removed only among models of the same family. The list is colored on a
+terminal and plain when the output goes to a pipe or `NO_COLOR` is set. Without `-m`, the
 programs use `$PICOFORGE_MODEL`, or the only model found, or ask. The SHA-256 of every file is in
 [`weights.lock`](weights.lock); to check the ones you have:
 
@@ -48,7 +52,7 @@ Run one process at a time: wired GPU memory takes about 1.5 s to be released aft
 
 ## Options
 
-`./pf -h`, `./pf-agent -h` and `./pf-server -h` list each program's options; `./pf -m inkling -h`
+`./pf -h`, `./pf-agent -h` and `./pf-server -h` list each program's options; `./pf -m ink -h`
 lists those of Inkling. With Qwen:
 
 | Option | Effect |

@@ -156,8 +156,22 @@ which also cover Code10. Only picoforge is known to support this file layout.
 ./pf models
 ```
 
-The output shows the names accepted by `-m`. Short names such as `q2`, `code5` and `inkling` also
-work when they identify a single model. `-m` also accepts the path to a GGUF file.
+The output groups the models by family and shows the name `-m` takes, a second short form where one
+exists, the size and the file:
+
+```text
+  Inkling
+  1 ink       inkling    17.6 GiB  Inkling-2-Mini/Inkling-2-Mini.gguf
+
+  Qwen3.8-Flash-Next
+  2 q2                  137.1 GiB  Qwen3.8-Flash-Next-Q2/Qwen3.8-Flash-Next-Q2.gguf
+  3 q2-code5  code5     138.5 GiB  Qwen3.8-Flash-Next-Q2-Code5/Qwen3.8-Flash-Next-Q2-Code5.gguf
+```
+
+`-m` accepts the name, the second short form (`ink`, `inkling`, `code5`), any part of a file name
+that only one model has, or the path to a GGUF file. A short name is chosen inside its family, so
+`q2` still means the Qwen Q2 file when Inkling is installed. When a name fits several models, the
+program stops and shows the list. The table uses colors on a terminal; `NO_COLOR=1` turns them off.
 
 ## Usage
 
@@ -248,7 +262,7 @@ authentication, network access and caching.
 DSpark is off by default. After converting it, enable it when you start a program:
 
 ```sh
-PICOFORGE_INK2_DRAFT=auto ./pf -m inkling
+PICOFORGE_INK2_DRAFT=auto ./pf -m ink
 ```
 
 The same variable works with `pf-agent` and `pf-server`. In our tests, DSpark sped up decoding for

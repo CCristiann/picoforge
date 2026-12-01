@@ -423,7 +423,7 @@ int ink2_cli(int argc, char **argv) {
                  "  --metallib FILE  --token-ids FILE\n"
                  "Without -p, the chat (/help inside).");
             return 0;
-        } else die("pf: option %s is not supported for Inkling 2 models (pf -m inkling -h)", o);
+        } else die("pf: option %s is not supported for Inkling 2 models (pf -m ink -h)", o);
 #undef VALUE
     }
     if (!(r.effort >= 0 && r.effort <= 0.99f)) die("pf: --effort must be in 0..0.99");
