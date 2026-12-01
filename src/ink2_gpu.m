@@ -63,6 +63,7 @@ static void pack_weights(Ink2Gpu *g, size_t bytes) {
 static uint64_t uptime_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
 #define DSPLIT 256u              /* ink2.metal: keys per threadgroup of the decode attention */
+#define DGROUP 4u                /* ink2.metal: most heads of a key group that ink2_attend_split_g takes */
 
 /* floats of the decode attention's split results, for one token */
 static size_t part_floats(const Ink2Config *c, uint32_t n_ctx) {
@@ -252,9 +253,12 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
             uint32_t splits = (pos + 1 - lo + DSPLIT - 1) / DSPLIT;
             da[t].heads = heads; da[t].kv_heads = kvh; da[t].head_dim = hd; da[t].pos = pos; da[t].window = c->window;
             da[t].full = (uint32_t)full; da[t].cap = cap; da[t].extent = extent; da[t].rel_dim = c->rel_dim; da[t].splits = splits;
-            bind(e, "ink2_attend_split", 6, (Buf[]){at(ab[0], (size_t)t * heads * hd), kc, vc, at(ab[3], (size_t)t * heads * c->rel_dim),
-                 ab[4], Aplus(g, r->part, t * part)}, &da[t], sizeof da[t]);
-            [e->enc dispatchThreadgroups:MTLSizeMake(heads, splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            /* heads that share keys go together (the same bits, each row read once), up to DGROUP of them */
+            bool shared = !g->no_shared_keys && heads / kvh > 1 && heads / kvh <= DGROUP;
+            bind(e, shared ? "ink2_attend_split_g" : "ink2_attend_split", 6,
+                 (Buf[]){at(ab[0], (size_t)t * heads * hd), kc, vc, at(ab[3], (size_t)t * heads * c->rel_dim), ab[4],
+                         Aplus(g, r->part, t * part)}, &da[t], sizeof da[t]);
+            [e->enc dispatchThreadgroups:MTLSizeMake(shared ? kvh : heads, splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         parallel_end(e);
         parallel_begin(e);
@@ -592,7 +596,7 @@ int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace) {
 static const char *const KERNELS[] = {
     "ink2_copy", "ink2_add", "ink2_mul_sigmoid", "ink2_softcap", "ink2_gate_mix", "ink2_group", "ink2_expert_combine",
     "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_conv_log", "ink2_attend_t",
-    "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_attend_split", "ink2_attend_merge", "ink2_matvec8",
+    "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_attend_split", "ink2_attend_split_g", "ink2_attend_merge", "ink2_matvec8",
     "ink2_router_par", "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_gemm64d",
     "ink2_gemm16d", "ink2_gather", "ink2_gate_up_direct64", "ink2_gate_up_direct32", "ink2_gate_up_direct16",
     "ink2_gate_up_direct8", "ink2_down_direct64", "ink2_down_direct32", "ink2_down_direct16", "ink2_down_direct8",
@@ -660,6 +664,7 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
         g->profile = getenv("PICOFORGE_INK2_PROFILE") != NULL;
         g->timing = getenv("PICOFORGE_INK2_TIMING") != NULL;
         g->no_preencode = getenv("PICOFORGE_INK2_NO_PREENCODE") != NULL;
+        g->no_shared_keys = getenv("PICOFORGE_INK2_NO_SHARED_KEYS") != NULL;
         g->dense_tile = env_number("PICOFORGE_INK2_DENSE_TILE");
         g->expert_tile = env_number("PICOFORGE_INK2_EXPERT_TILE");
         g->scores_min = env_number("PICOFORGE_INK2_SCORES_MIN");
