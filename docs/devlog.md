@@ -15,12 +15,21 @@ every depth. Two lessons. The drafter test first missed a planted bug, for conte
 the middle of a conversation. The new case for it found a real one: the context's start was lost.
 And a file called MODEL-DSpark.gguf would have made `-m ink` find two models and stop: it is
 MODEL.dspark.
-First runs, one each: the same tokens in 18 of 18, `auto` from 0.99x (chat) to 1.36x (reasoning). But
-another project's tests were using the CPU and the GPU, at least at the end, so no speed here counts
-yet (`bench/ink2/dspark_metal_20261130`).
+The first speed runs were disturbed by other programs (passes of 4 tokens looked up to 25% slower)
+and say nothing. Repeated on a quiet Mac, in alternating pairs (128 runs, 80 with drafts; in each block of
+runs, the same tokens for the same prompt): `auto` is 1.10-1.56x plain decoding on code, corrections, reasoning and an 11008-token
+prompt, and 0.97-1.03x in chat and a story. At temperature 1 it is 1.21-1.36x on reasoning, code and
+corrections. The drafter's context now takes up to 64 tokens at once, so a token that drafts nothing
+no longer pays for its own update. Its new rules for `auto` came from a simulation on the saved
+texts. Over 10 real prompts they are no faster overall than the old ones (geometric mean 1.002). They
+help the chats and the story a little and cost a little on some other prompts, so they are kept
+but not called a speedup. Checking only that the GPU is idle missed two slow runs. The passes' own
+times show them, and the script now checks those too. `make test-all`, the Inkling suite and the
+server and agent tests pass, and so do the tests of Qwen's chat, command line and speculative
+decoding (`bench/ink2/dspark_metal_20261130`).
 
-**Next:** on a quiet Mac, alternating pairs (also sampled and with long contexts); why passes looked
-slower inside a round; a cheaper context while drafts are off; then the default.
+**Next:** the default is the user's decision; the 20-run protocol; a real opencode session with drafts;
+the drafter's context in the checkpoints.
 
 ## Inkling: attention in long contexts, half the time with the same bits (2026-11-30)
 

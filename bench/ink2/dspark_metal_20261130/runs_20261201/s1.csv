@@ -1,0 +1,17 @@
+prompt,mode,pair,draft,tokens,decode_tok_s,same,gpu_before,gpu_after,busy,slow_passes,passes
+chat_it,sampled,0,0,300,41.0,True,0.0,0.0,False,False,1:299x24.0
+chat_it,sampled,0,auto,300,40.8,True,2.5,0.0,False,False,1:216x24.1 2:31x31.3 3:15x38.2 4:1x48.5
+chat_it,sampled,1,auto,300,41.2,True,0.0,4.0,False,False,1:218x24.1 2:28x31.3 3:16x38.2
+chat_it,sampled,1,0,300,40.8,True,0.0,0.0,False,False,1:299x24.2
+chat_en,sampled,0,0,268,41.3,True,5.0,0.0,False,False,1:267x23.8
+chat_en,sampled,0,auto,268,40.8,True,0.0,0.0,False,False,1:195x23.9 2:19x31.4 3:20x38.7 4:1x47.1
+chat_en,sampled,1,auto,268,40.9,True,0.0,0.0,False,False,1:196x24.0 2:16x31.4 3:23x38.8
+chat_en,sampled,1,0,268,41.3,True,0.0,0.0,False,False,1:267x24.0
+n_story,sampled,0,0,300,41.2,True,0.0,0.0,False,False,1:299x24.0
+n_story,sampled,0,auto,300,42.1,True,0.0,0.0,False,False,1:174x24.1 2:27x32.1 3:32x38.5 4:3x47.6
+n_story,sampled,1,auto,300,42.0,True,0.0,0.0,False,False,1:183x24.1 2:20x31.9 3:33x38.4 4:3x47.5
+n_story,sampled,1,0,300,40.7,True,0.0,0.0,False,False,1:299x24.3
+reasoning,sampled,0,0,300,40.6,True,0.0,0.0,False,False,1:299x24.4
+reasoning,sampled,0,auto,300,48.8,True,0.0,0.0,False,False,1:1x23.7 2:3x33.2 3:122x40.1
+reasoning,sampled,1,auto,300,49.8,True,0.0,0.0,False,False,1:1x23.0 2:4x32.3 3:121x39.7
+reasoning,sampled,1,0,300,40.8,True,0.0,0.0,False,False,1:299x24.3

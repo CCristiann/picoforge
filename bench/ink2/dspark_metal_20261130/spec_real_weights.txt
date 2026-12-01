@@ -1,10 +1,10 @@
 greedy, depth 3, wrong every 0: 22 steps, 6 rounds, 15 drafts accepted of 18
-greedy, drafter, depth -1: 22 steps, 0 rounds, 21 drafts, 0 verified, 0 accepted
+greedy, drafter, depth -1: 22 steps, 1 rounds, 5 drafts, 3 verified, 0 accepted
 greedy, drafter, depth 1: 22 steps, 11 rounds, 11 drafts, 11 verified, 9 accepted
 greedy, drafter, depth 4: 22 steps, 9 rounds, 35 drafts, 35 verified, 11 accepted
 greedy, drafter, depth 7: 22 steps, 8 rounds, 52 drafts, 52 verified, 12 accepted
 sampled, depth 3, wrong every 0: 22 steps, 6 rounds, 15 drafts accepted of 18
-sampled, drafter, depth -1: 22 steps, 0 rounds, 18 drafts, 0 verified, 0 accepted
+sampled, drafter, depth -1: 22 steps, 0 rounds, 5 drafts, 0 verified, 0 accepted
 sampled, drafter, depth 1: 22 steps, 19 rounds, 19 drafts, 19 verified, 0 accepted
 sampled, drafter, depth 4: 22 steps, 19 rounds, 70 drafts, 70 verified, 0 accepted
 sampled, drafter, depth 7: 22 steps, 19 rounds, 117 drafts, 117 verified, 0 accepted
