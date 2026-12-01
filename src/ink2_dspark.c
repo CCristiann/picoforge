@@ -14,68 +14,30 @@ static int fail(char *err, size_t cap, const char *fmt, ...) {
     return -1;
 }
 
-static uint64_t le(const unsigned char *p, int width) {
-    uint64_t v = 0;
-    for (int i = width - 1; i >= 0; i--) v = v << 8 | p[i];
-    return v;
-}
-
-/* The value of KEY `key` (GGUF type 4 uint32, 6 float32 or 9 array), or NULL. */
-static const unsigned char *value(const Gguf *g, const char *key, uint32_t type, size_t *bytes) {
-    char name[96];
-    snprintf(name, sizeof name, KEY "%s", key);
-    for (size_t i = 0; i < g->metadata_count; i++) {
-        const GgufMetadata *m = &g->metadata[i];
-        if (strcmp(m->name, name)) continue;
-        if (m->type != type || m->offset + m->bytes > g->header_size) return NULL;
-        *bytes = m->bytes;
-        return (const unsigned char *)g->header + m->offset;
-    }
-    return NULL;
-}
-
-/* A uint32 array of at most `most` values: its length, or -1. */
-static long array(const Gguf *g, const char *key, uint32_t *out, size_t most) {
-    size_t n;
-    const unsigned char *p = value(g, key, 9, &n);
-    if (!p || n < 12 || le(p, 4) != 4) return -1;
-    uint64_t count = le(p + 4, 8);
-    if (count > most || n != 12 + count * 4) return -1;
-    for (uint64_t i = 0; i < count; i++) out[i] = (uint32_t)le(p + 12 + 4 * i, 4);
-    return (long)count;
-}
-
 static int read_config(const Gguf *g, Ink2DsparkConfig *c, char *err, size_t cap) {
     memset(c, 0, sizeof *c);
     if (strcmp(g->architecture, "inkling2_dspark")) return fail(err, cap, "dspark: architecture %s", g->architecture);
     struct { const char *key; uint32_t *dst; } ints[] = {
-        {"block_count", &c->layers}, {"embedding_length", &c->hidden}, {"attention.head_count", &c->heads},
-        {"attention.head_count_kv", &c->kv_heads}, {"attention.key_length", &c->head_dim}, {"feed_forward_length", &c->ffn},
-        {"attention.sliding_window", &c->window}, {"draft.block_size", &c->block}, {"draft.markov_rank", &c->rank},
-        {"vocab_size", &c->vocab}};
+        {KEY "block_count", &c->layers}, {KEY "embedding_length", &c->hidden}, {KEY "attention.head_count", &c->heads},
+        {KEY "attention.head_count_kv", &c->kv_heads}, {KEY "attention.key_length", &c->head_dim}, {KEY "feed_forward_length", &c->ffn},
+        {KEY "attention.sliding_window", &c->window}, {KEY "draft.block_size", &c->block}, {KEY "draft.markov_rank", &c->rank},
+        {KEY "vocab_size", &c->vocab}};
     struct { const char *key; float *dst; } floats[] = {
-        {"attention.layer_norm_rms_epsilon", &c->eps}, {"rope.freq_base", &c->rope_base}};
+        {KEY "attention.layer_norm_rms_epsilon", &c->eps}, {KEY "rope.freq_base", &c->rope_base}};
     for (size_t i = 0; i < sizeof ints / sizeof *ints; i++) {
-        size_t n;
-        const unsigned char *p = value(g, ints[i].key, 4, &n);
-        if (!p || n != 4) return fail(err, cap, "dspark: missing or non-uint32 metadata " KEY "%s", ints[i].key);
-        if (!(*ints[i].dst = (uint32_t)le(p, 4))) return fail(err, cap, "dspark: " KEY "%s is 0", ints[i].key);
+        if (!gguf_u32(g, ints[i].key, ints[i].dst)) return fail(err, cap, "dspark: missing or non-uint32 metadata %s", ints[i].key);
+        if (!*ints[i].dst) return fail(err, cap, "dspark: %s is 0", ints[i].key);
     }
-    for (size_t i = 0; i < sizeof floats / sizeof *floats; i++) {
-        size_t n;
-        const unsigned char *p = value(g, floats[i].key, 6, &n);
-        if (!p || n != 4) return fail(err, cap, "dspark: missing or non-float32 metadata " KEY "%s", floats[i].key);
-        uint32_t bits = (uint32_t)le(p, 4);
-        memcpy(floats[i].dst, &bits, 4);
-    }
+    for (size_t i = 0; i < sizeof floats / sizeof *floats; i++)
+        if (!gguf_f32(g, floats[i].key, floats[i].dst)) return fail(err, cap, "dspark: missing or non-float32 metadata %s", floats[i].key);
     uint32_t local[INK2_DSPARK_LAYERS];
-    long n = array(g, "attention.local_layers", local, INK2_DSPARK_LAYERS);
+    long n = gguf_u32s(g, KEY "attention.local_layers", local, INK2_DSPARK_LAYERS);
     if (c->layers > INK2_DSPARK_LAYERS || n < 0) return fail(err, cap, "dspark: %u layers, or bad local layers", c->layers);
     for (long i = 0; i < n; i++) {
         if (local[i] >= c->layers) return fail(err, cap, "dspark: local layer %u out of range", local[i]);
         c->local[local[i]] = 1;
     }
-    if (array(g, "draft.target_visits", c->visits, INK2_DSPARK_VISITS) != INK2_DSPARK_VISITS)
+    if (gguf_u32s(g, KEY "draft.target_visits", c->visits, INK2_DSPARK_VISITS) != INK2_DSPARK_VISITS)
         return fail(err, cap, "dspark: %d target visits expected", INK2_DSPARK_VISITS);
     if (c->block < 2 || c->block > INK2_DSPARK_BLOCK) return fail(err, cap, "dspark: blocks of %u tokens", c->block);
     if (c->heads % c->kv_heads || c->head_dim % 2) return fail(err, cap, "dspark: %u heads of %u for %u key/value heads",

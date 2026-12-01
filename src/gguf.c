@@ -1,5 +1,6 @@
 /* A deliberately narrow GGUF v3 loader for the architectures picoforge runs (qwen4exp, the
- * experimental inkling2_loop and its drafter inkling2_dspark). No tensor payload is read, converted, or exposed to Metal here.
+ * experimental inkling2_loop and its drafter inkling2_dspark). No tensor payload is read,
+ * converted, or exposed to Metal here.
  * File contents must remain immutable. Each engine checks g->architecture again before use. */
 #include "common.h"
 #include "gguf.h"
@@ -121,6 +122,49 @@ void gguf_close(Gguf *g) {
     free(g->metadata);
     memset(g, 0, sizeof *g);
     g->fd = -1;
+}
+
+static uint32_t le32(const unsigned char *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* The bytes of `key` if it has GGUF type `type` (4 uint32, 6 float32, 9 array); gguf_open checked their bounds. */
+static const unsigned char *value(const Gguf *g, const char *key, uint32_t type, size_t *bytes) {
+    for (size_t i = 0; i < g->metadata_count; i++) {
+        const GgufMetadata *m = &g->metadata[i];
+        if (strcmp(m->name, key)) continue;
+        if (m->type != type || m->offset + m->bytes > g->header_size) return NULL;
+        *bytes = m->bytes;
+        return (const unsigned char *)g->header + m->offset;
+    }
+    return NULL;
+}
+
+bool gguf_u32(const Gguf *g, const char *key, uint32_t *out) {
+    size_t n;
+    const unsigned char *p = value(g, key, 4, &n);
+    if (!p || n != 4) return false;
+    *out = le32(p);
+    return true;
+}
+
+bool gguf_f32(const Gguf *g, const char *key, float *out) {
+    size_t n;
+    const unsigned char *p = value(g, key, 6, &n);
+    if (!p || n != 4) return false;
+    uint32_t bits = le32(p);
+    memcpy(out, &bits, sizeof bits);
+    return true;
+}
+
+long gguf_u32s(const Gguf *g, const char *key, uint32_t *out, size_t most) {
+    size_t n;
+    const unsigned char *p = value(g, key, 9, &n);       /* the element type, a uint64 count, the values */
+    if (!p || n < 12 || le32(p) != 4) return -1;
+    uint64_t count = le32(p + 4) | (uint64_t)le32(p + 8) << 32;
+    if (count > most || n != 12 + count * 4) return -1;
+    for (uint64_t i = 0; i < count; i++) out[i] = le32(p + 12 + 4 * i);
+    return (long)count;
 }
 
 void gguf_inspect(const Gguf *g) {

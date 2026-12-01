@@ -1,6 +1,7 @@
 /* Bounded GGUF v3 decoding. This interface does not imply model inference. */
 #ifndef PICOFORGE_GGUF_H
 #define PICOFORGE_GGUF_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -37,6 +38,11 @@ const GgufFormat *gguf_format(uint32_t id);
 void gguf_open(const char *path, Gguf *g);
 void gguf_close(Gguf *g);
 void gguf_inspect(const Gguf *g);
+/* The metadata value `key`: false (or -1) if it is missing or of another type. gguf_u32s reads an
+ * array of at most `most` uint32 values and returns its length. */
+bool gguf_u32(const Gguf *g, const char *key, uint32_t *out);
+bool gguf_f32(const Gguf *g, const char *key, float *out);
+long gguf_u32s(const Gguf *g, const char *key, uint32_t *out, size_t most);
 
 typedef struct { size_t file_offset, bytes; } GgufView;
 typedef struct GgufPlan GgufPlan;
