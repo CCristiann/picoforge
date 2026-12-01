@@ -159,6 +159,7 @@ Merge into `~/.config/opencode/opencode.json` (or `opencode.json` in a project).
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "picoforge/pf",
+  "compaction": { "background": false },
   "providers": {
     "picoforge": {
       "name": "picoforge",
@@ -169,7 +170,13 @@ Merge into `~/.config/opencode/opencode.json` (or `opencode.json` in a project).
           "modelID": "pf",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
-          "limit": { "context": 100000, "output": 32768 }
+          "limit": { "context": 100000, "output": 32768 },
+          "variants": [
+            { "id": "none", "settings": { "reasoningEffort": "none" } },
+            { "id": "low", "settings": { "reasoningEffort": "low" } },
+            { "id": "medium", "settings": { "reasoningEffort": "medium" } },
+            { "id": "high", "settings": { "reasoningEffort": "high" } }
+          ]
         }
       }
     }
@@ -177,8 +184,8 @@ Merge into `~/.config/opencode/opencode.json` (or `opencode.json` in a project).
 }
 ```
 
-with `./pf-server -m q2 --alias pf`. `reasoningField` makes opencode show the reasoning and send it
-back with the conversation; the server's cache works either way.
+with `./pf-server -m q2 --alias pf` (or `-m code5`). `reasoningField` names the field that carries
+the reasoning when opencode sends it back; the server's cache works either way.
 
 opencode 1.x has an older schema:
 
@@ -190,15 +197,57 @@ opencode 1.x has an older schema:
       "npm": "@ai-sdk/openai-compatible",
       "name": "picoforge",
       "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "pf-local" },
-      "models": { "pf": { "name": "picoforge Qwen3.8", "limit": { "context": 100000, "output": 32768 } } }
+      "models": {
+        "pf": {
+          "name": "picoforge Qwen3.8",
+          "tool_call": true,
+          "reasoning": true,
+          "interleaved": { "field": "reasoning_content" },
+          "limit": { "context": 100000, "output": 32768 },
+          "variants": {
+            "none": { "reasoningEffort": "none" },
+            "low": { "reasoningEffort": "low" },
+            "medium": { "reasoningEffort": "medium" },
+            "high": { "reasoningEffort": "high" }
+          }
+        }
+      }
     }
   }
 }
 ```
 
-Select `picoforge/pf` with `/models`. opencode also asks the model for a session title in a separate
-request: with checkpoints on, that costs the main conversation one checkpoint save and load, not a
-new prefill. To spare even that, point opencode's `small_model` at another provider.
+opencode 2.4.3 also reads this format. Select `picoforge/pf` with `/models`.
+
+- **Reasoning.** opencode defines no variants for these models, so the examples list them. With none
+  selected, the server's default applies (`medium`). For Inkling, the server only turns the
+  reasoning on or off (off is effort 0, which can still reason a little): two variants are enough,
+  `none` and one with `"reasoningEffort": "medium"`. Keep one level for a whole session. With Qwen,
+  a change to or from `low` or `high` changes the start of the prompt, so the conversation may be
+  read again; `none` and `medium` start the same. With Inkling, a change comes after the system
+  prompt, so the conversation after it may be read again.
+- **Titles.** opencode asks for a session title in a separate request, to the same model unless
+  another one is set for it. With checkpoints on, that costs the main conversation one checkpoint
+  save and load, not a new prefill. opencode 2.4.3 uses the `none` variant for it when it comes
+  first, so the title does not wait for the reasoning.
+- **Compaction.** With a 100000-token context, opencode 2.4.3 compacts at about 84000 tokens. By
+  default it also writes summaries in the background before that. The server takes one request at a
+  time, so they hold up the conversation: `"background": false` turns them off, for every provider.
+  opencode 1.19.6 has no background summaries, but it keeps room for the longest reply (at most
+  32000 tokens): with `output` at 32768 it compacts at 68000. `prune` changes old messages, so part
+  of the conversation may be read again: leave it off.
+- **Sampling.** Leave the temperature out of opencode: the server has the defaults of each model.
+- **Model.** The server answers with the model it loaded, whatever name opencode sends: select the
+  matching one. Another server on the same port (MLX uses 8080 too) must not run at the same time.
+- **Sessions.** Run one session at a time. Subagents and other sessions wait for their turn and
+  replace each other's live state; checkpoints make that cheaper, not free. The tools of MCP servers
+  can make prompts longer: in the log, `N tools: X tokens` is the length of the whole prompt, so
+  compare it with and without them.
+
+Checked with opencode 2.4.3 in an isolated setup. A fake server recorded the requests: variants,
+titles, and background summaries on and off. `pf-server` on a synthetic Qwen checkpoint, with canned
+replies, reused the conversation at every step. It has not been run on the real weights yet. The
+1.19.6 numbers come from its source code.
 
 ### Claude Code
 
