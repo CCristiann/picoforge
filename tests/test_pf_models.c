@@ -73,6 +73,24 @@ int main(void) {
     expect("q4", "Qwen4-27B-Q4");
     expect("q2", q2);
 
+    /* Qwen and Inkling together: a model of another family must not take the short names away */
+    const char *ink = "Inkling-2-Mini";
+    models((const char *[]){ink, q2, c5, NULL});
+    expect("q2", q2);
+    expect("q2-code5", c5);
+    expect("code5", c5);
+    expect("ink", ink);                  /* alias */
+    expect("inkling", ink);              /* family word */
+    expect("mini", ink);                 /* whole word */
+    expect("INK", ink);
+    expect("Inkling-2-Mini", ink);
+    expect("qwen", "");                  /* three models */
+    expect("q4", "");
+
+    models((const char *[]){ink, q2, q4, NULL});
+    expect("q4", q4);
+    expect("ink", ink);
+
     char cmd[64]; snprintf(cmd, sizeof cmd, "rm -rf %s", root); system(cmd);
     if (failures) { printf("%d pf_models failures\n", failures); return 1; }
     printf("pf_models: ok\n");

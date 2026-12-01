@@ -2,6 +2,15 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Model names per family (2026-12-01)
+
+With Inkling next to the Qwen files, `-m q2` stopped working: the names no longer shared a first word,
+so no word was taken off them, and "q2" matched both Qwen files as a whole word. Short names are now
+made inside a family (the first word of the file name). Qwen3.8 keeps `q2` and `q2-code5`; the lone
+Inkling file is `ink`, also called `inkling`; `code5` is a second name for `q2-code5` while no other
+file uses that word. `pf models` groups the table by family and uses colors on a terminal (not for
+pipes or `NO_COLOR`). `tests/test_pf_models.c` has the Qwen plus Inkling cases.
+
 ## Cleanup, and a simpler README (2026-12-01)
 
 Inkling and its drafter now read GGUF metadata with the same functions. 16 Inkling kernels are gone,
