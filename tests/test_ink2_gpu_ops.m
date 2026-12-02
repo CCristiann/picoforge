@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 #include "ink2_model.h"
 #include "ink2_gpu.h"     /* INK2_ROWS */
+#include "ink2_f8.h"
 #include "ink2_pack.h"
 #include <math.h>
 #include <stdio.h>
@@ -121,6 +122,57 @@ static size_t check_packed(const char *name, const Ink2Mat *w, id<MTLBuffer> wb,
     return raw;
 }
 
+/* The 8-bit model's copy of w (ink2_f8.h): the weights rounded, then ink2_matvec_f8 on their codes
+ * must give the bits of ink2_matvec8 on the rounded BF16 weights, and its kernels for 2 to 8 tokens
+ * the bits of one token at a time. Returns the blocks that stay in BF16. */
+static size_t check_f8(const char *name, const Ink2Mat *w, const float *x) {
+    size_t n = (size_t)w->rows * w->cols, blocks = n / INK2_F8_BLOCK, bad = 0, diff = 0;
+    id<MTLBuffer> rb = [dev newBufferWithLength:n * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> head = [dev newBufferWithLength:blocks options:MTLResourceStorageModeShared];
+    id<MTLBuffer> codes = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+    uint8_t *again = malloc(blocks);
+    size_t stay = ink2_f8_round(w->data, blocks, head.contents, codes.contents, rb.contents);
+    ink2_f8_round(rb.contents, blocks, again, codes.contents, NULL);      /* as the engine packs: from the rounded weights */
+    const uint8_t *h = head.contents, *cd = codes.contents;
+    const uint16_t *rounded = rb.contents;
+    for (size_t i = 0; i < n; i++) bad += h[i / 32] != again[i / 32] || (h[i / 32] && ink2_f8_value(h[i / 32], cd[i]) != rounded[i]);
+    free(again);
+    id<MTLBuffer> xb = floats(x, w->cols), y8 = floats(NULL, w->rows), yf = floats(NULL, w->rows);
+    MatArgs a = {w->rows, w->cols, w->type};
+    MTLSize grid = MTLSizeMake((a.rows + 3) / 4, 1, 1);
+    run(kernel_pipe("ink2_matvec8"), ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setBuffer:rb offset:0 atIndex:0]; [enc setBuffer:xb offset:0 atIndex:1];
+        [enc setBuffer:y8 offset:0 atIndex:2]; [enc setBytes:&a length:sizeof a atIndex:3];
+    }, grid, 128);
+    void (^f8)(const char *, id<MTLBuffer>, NSUInteger, id<MTLBuffer>) = ^(const char *kernel, id<MTLBuffer> in, NSUInteger off, id<MTLBuffer> out) {
+        run(kernel_pipe(kernel), ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:head offset:0 atIndex:0]; [enc setBuffer:codes offset:0 atIndex:1]; [enc setBuffer:rb offset:0 atIndex:2];
+            [enc setBuffer:in offset:off atIndex:3]; [enc setBuffer:out offset:0 atIndex:4]; [enc setBytes:&a length:sizeof a atIndex:5];
+        }, grid, 128);
+    };
+    f8("ink2_matvec_f8", xb, 0, yf);
+    const float *p8 = y8.contents, *pf = yf.contents;
+    for (uint32_t r = 0; r < a.rows; r++) diff += isnan(p8[r]) ? !isnan(pf[r]) : memcmp(&p8[r], &pf[r], sizeof(float)) != 0;
+    id<MTLBuffer> xs = floats(NULL, (size_t)INK2_ROWS * w->cols), ys = floats(NULL, (size_t)INK2_ROWS * w->rows);
+    float *xr = xs.contents;
+    for (uint32_t t = 0; t < INK2_ROWS; t++)
+        for (uint32_t c = 0; c < w->cols; c++) xr[(size_t)t * w->cols + c] = x[(c + 13 * t) % w->cols] * (1.0f + 0.1f * (float)t);
+    for (uint32_t k = 2; k <= INK2_ROWS; k++) {
+        char kernel[32];
+        snprintf(kernel, sizeof kernel, "ink2_matvec_f8_%u", k);
+        f8(kernel, xs, 0, ys);
+        for (uint32_t t = 0; t < k; t++) {
+            f8("ink2_matvec_f8", xs, (NSUInteger)t * w->cols * sizeof(float), yf);
+            const float *row = (const float *)ys.contents + (size_t)t * a.rows;
+            for (uint32_t r = 0; r < a.rows; r++) diff += isnan(pf[r]) ? !isnan(row[r]) : memcmp(&pf[r], &row[r], sizeof(float)) != 0;
+        }
+    }
+    printf("8-bit  %-37s %zu of %zu blocks in BF16, %zu weights and %zu results differ %s\n", name, stay, blocks, bad, diff,
+           bad || diff ? "FAIL" : "ok");
+    failures += bad || diff;
+    return stay;
+}
+
 /* Rows of every kind a block can meet; the fixture's matrices are too narrow to be packed. */
 static void check_packed_edges(void) {
     enum { ROWS = 130, COLS = 768 };             /* a partial last threadgroup, three steps per lane */
@@ -147,6 +199,8 @@ static void check_packed_edges(void) {
     if (!ink2_pack_fits(&w)) { printf("packed edge cases: the matrix does not fit FAIL\n"); failures++; return; }
     size_t raw = check_packed("edge cases", &w, wb, 0, x);
     if (!raw || raw == ink2_pack_head_bytes(&w)) { printf("packed edge cases: only one kind of block FAIL\n"); failures++; }
+    size_t stay = check_f8("edge cases", &w, x);
+    if (!stay || stay == (size_t)ROWS * COLS / 32) { printf("8-bit edge cases: only one kind of block FAIL\n"); failures++; }
 }
 
 /* The grouped experts of `pairs` (token, slot) pairs, k per token, as the engine runs them: grouping,
@@ -338,6 +392,7 @@ int main(int argc, char **argv) {
                 snprintf(what, sizeof what, "matvec %s", name);
                 report(what, yb.contents, cpu, a.rows);
                 if (ink2_pack_fits(mats[k].w)) check_packed(name, mats[k].w, wb, off, mats[k].in);
+                if (ink2_pack_fits(mats[k].w)) check_f8(name, mats[k].w, mats[k].in);
             }
             /* experts: the first K ids spread over the expert range, router weights 1/K */
             int ids[64];

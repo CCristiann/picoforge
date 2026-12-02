@@ -4,6 +4,7 @@
 #define PICOFORGE_INK2_GPU_INTERNAL_H
 #import <Metal/Metal.h>
 #include "ink2_gpu.h"
+#include "ink2_f8.h"
 #include "ink2_pack.h"
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -21,7 +22,7 @@ typedef struct {
     size_t total;
 } Regions;
 
-typedef struct { size_t head, data; } Packed;     /* offsets in the packed buffer */
+typedef struct { size_t head, data; bool f8; } Packed;   /* offsets in the packed buffer; f8: ink2_f8.h codes */
 
 struct Ink2Gpu {
     const Ink2Model *m;
@@ -46,6 +47,7 @@ struct Ink2Gpu {
     id<MTLBuffer> packed;
     Packed *pack;
     uint16_t *pack_at;
+    id<MTLBuffer> rounded;                       /* the model's rounded matrices (Ink2Model.rounded), not copied */
     /* keeps the buffers ready for the GPU while in use (start_keepalive) */
     id residency;                                /* id<MTLResidencySet>, or nil */
     dispatch_queue_t keep_queue;
@@ -64,6 +66,7 @@ struct Ink2Gpu {
      * of a dense product) */
     uint32_t dense_tile, expert_tile, scores_min;    /* PICOFORGE_INK2_DENSE_TILE, _EXPERT_TILE, _SCORES_MIN */
     bool timing, no_preencode, no_shared_keys;       /* _TIMING, _NO_PREENCODE, _NO_SHARED_KEYS */
+    bool no_wide_merge;                              /* _NARROW_MERGE */
     bool profile;
     const char *weight;                          /* the last W() name, for the stage's label */
     NSMutableDictionary<NSString *, NSMutableArray<id<MTLCommandBuffer>> *> *stages;
@@ -202,14 +205,19 @@ enum { DECODE_THREADS = 512 };
 /* Y[t] = W X[t] for the block's T rows: matvec when decoding, a Neural Accelerator GEMM for a prefill
  * block. Packed weights are read once for all the tokens; the other matrices (small) once for each. */
 static inline void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
+    const Ink2Model *model = e->g->m;                         /* a matrix of the 8-bit model is not in the file */
+    const char *data = shape->data, *lo = (const char *)model->rounded;
+    if (lo && data >= lo && data < lo + model->rounded_bytes) w = (Buf){e->g->rounded, (size_t)(data - lo)};
     if (decoding(e)) {
         static const char *const packed_kernel[INK2_ROWS] = {"ink2_matvec12", "ink2_matvec12_2", "ink2_matvec12_3",
             "ink2_matvec12_4", "ink2_matvec12_5", "ink2_matvec12_6", "ink2_matvec12_7", "ink2_matvec12_8"};
         struct { uint32_t rows, cols, type; } a = {shape->rows, shape->cols, shape->type};
+        static const char *const f8_kernel[INK2_ROWS] = {"ink2_matvec_f8", "ink2_matvec_f8_2", "ink2_matvec_f8_3",
+            "ink2_matvec_f8_4", "ink2_matvec_f8_5", "ink2_matvec_f8_6", "ink2_matvec_f8_7", "ink2_matvec_f8_8"};
         uint16_t entry = e->g->packed ? e->g->pack_at[mat_slot(e->g, shape)] : 0;
         if (entry) {
             Packed p = e->g->pack[entry - 1];
-            go(e, packed_kernel[e->t - 1], MTLSizeMake((shape->rows + 3) / 4, 1, 1), 128, 5,
+            go(e, (p.f8 ? f8_kernel : packed_kernel)[e->t - 1], MTLSizeMake((shape->rows + 3) / 4, 1, 1), 128, 5,
                (Buf[]){{e->g->packed, p.head}, {e->g->packed, p.data}, w, x, y}, &a, sizeof a);
             return;
         }

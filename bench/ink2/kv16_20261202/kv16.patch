@@ -1,0 +1,460 @@
+diff --git a/src/ink2.metal b/src/ink2.metal
+index 3768fbdf..4355b055 100644
+--- a/src/ink2.metal
++++ b/src/ink2.metal
+@@ -228,14 +228,16 @@ kernel void ink2_head_clip_t(device float *x [[buffer(0)]], device const ushort
+ 
+ /* Keys / values just written into the cache, per (token, kv head): L2 clip (keys, mode 0) or
+  * RMS (values, mode 1). Rows sit at ring positions (pos0 + t) % cap. */
+-struct KvPostArgs { uint kv_heads, head_dim, pos0, cap, mode; float threshold, eps; };
++struct KvPostArgs { uint kv_heads, head_dim, pos0, cap, mode; float threshold, eps; uint round16, copy16; };
+ kernel void ink2_kv_post(device float *cache [[buffer(0)]], constant KvPostArgs &a [[buffer(1)]],
++                         device half *cache16 [[buffer(2)]],
+                          uint2 g [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]],
+                          uint2 nt2 [[threads_per_threadgroup]]) {
+     uint tid = tid2.x, nt = nt2.x;
+     threadgroup float tmp[32];
+     uint h = g.x, t = g.y;
+-    device float *xr = cache + ulong((a.pos0 + t) % a.cap) * a.kv_heads * a.head_dim + ulong(h) * a.head_dim;
++    ulong at = ulong((a.pos0 + t) % a.cap) * a.kv_heads * a.head_dim + ulong(h) * a.head_dim;
++    device float *xr = cache + at;
+     float ss = 0;
+     for (uint i = tid; i < a.head_dim; i += nt) ss += xr[i] * xr[i];
+     float total = tg_sum(ss, tmp, tid, nt);
+@@ -246,6 +248,21 @@ kernel void ink2_kv_post(device float *cache [[buffer(0)]], constant KvPostArgs
+         float inv = 1.0f / sqrt(total / float(a.head_dim) + a.eps);
+         for (uint i = tid; i < a.head_dim; i += nt) xr[i] *= inv;
+     }
++    /* PICOFORGE_INK2_KV16: the cache holds float16 values, as float32 for the prefill kernels and,
++     * with copy16, again in 2 bytes at the same place of cache16, which the decode attention reads */
++    if (a.round16)
++        for (uint i = tid; i < a.head_dim; i += nt) {
++            half v = half(xr[i]);
++            xr[i] = float(v);
++            if (a.copy16) cache16[at + i] = v;
++        }
++}
++
++/* The float16 copy of cache rows read from a saved state (they hold float16 values already). */
++struct KvHalfArgs { uint n; };
++kernel void ink2_kv_half(device const float *cache [[buffer(0)]], device half *cache16 [[buffer(1)]],
++                         constant KvHalfArgs &a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
++    if (i < a.n) cache16[i] = half(cache[i]);
+ }
+ 
+ /* Attention over depth for T tokens: state s of token t at act + off[s] + t * n (every state is a
+@@ -942,12 +959,12 @@ kernel void ink2_attend_split(device const float *q [[buffer(0)]], device const
+  * runs every head's dot product and online softmax on it. Per head the operations and their order
+  * are those of ink2_attend_split, so `part` has the same bits. */
+ #define DGROUP 4u
+-kernel void ink2_attend_split_g(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
+-                                device const float *vc [[buffer(2)]], device const float *rel [[buffer(3)]],
+-                                device const ushort *bank [[buffer(4)]], device float *part [[buffer(5)]],
+-                                constant AttnDecArgs &a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+-                                uint2 tid2 [[thread_position_in_threadgroup]]) {
+-    threadgroup float sm[4 * DGROUP], sl[4 * DGROUP], so[4 * 128 * DGROUP], rs[16 * DGROUP];
++static inline float4 kv4(device const float *p) { return *(device const float4 *)p; }
++static inline float4 kv4(device const half *p) { return float4(*(device const half4 *)p); }   /* exact */
++template <typename KV>
++static inline void attend_split_g_impl(device const float *q, device const KV *kc, device const KV *vc, device const float *rel,
++                                       device const ushort *bank, device float *part, constant AttnDecArgs &a, uint2 tg, uint2 tid2,
++                                       threadgroup float *sm, threadgroup float *sl, threadgroup float *so, threadgroup float *rs) {
+     uint tid = tid2.x, lane = tid % 32, sg = tid / 32, grp = tg.x, split = tg.y;
+     uint G = a.heads / a.kv_heads, h0 = grp * G, kv = a.kv_heads * a.head_dim;
+     uint lo = a.full ? 0 : (a.pos + 1 > a.window ? a.pos + 1 - a.window : 0);
+@@ -968,8 +985,8 @@ kernel void ink2_attend_split_g(device const float *q [[buffer(0)]], device cons
+     }
+     for (uint p = k0 + sg; p < k1; p += 4) {
+         ulong row = ulong(p % a.cap) * kv + ulong(grp) * a.head_dim;
+-        float4 kk = have ? *(device const float4 *)(kc + row + d) : float4(0.0f);
+-        float4 vv = have ? *(device const float4 *)(vc + row + d) : float4(0.0f);
++        float4 kk = have ? kv4(kc + row + d) : float4(0.0f);
++        float4 vv = have ? kv4(vc + row + d) : float4(0.0f);
+         uint dist = a.pos - p;
+         bool near = dist < a.extent;
+         float bk = near && lane < a.rel_dim ? bf16(bank[ulong(lane) * a.extent + dist]) : 0.0f;
+@@ -1005,6 +1022,19 @@ kernel void ink2_attend_split_g(device const float *q [[buffer(0)]], device cons
+         if (have) *(device float4 *)(dst + 2 + d) = oo;
+     }
+ }
++#define ATTEND_SPLIT_G(name, KV)                                                                                     \
++kernel void name(device const float *q [[buffer(0)]], device const KV *kc [[buffer(1)]],                            \
++                 device const KV *vc [[buffer(2)]], device const float *rel [[buffer(3)]],                          \
++                 device const ushort *bank [[buffer(4)]], device float *part [[buffer(5)]],                         \
++                 constant AttnDecArgs &a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],                  \
++                 uint2 tid2 [[thread_position_in_threadgroup]]) {                                                   \
++    threadgroup float sm[4 * DGROUP], sl[4 * DGROUP], so[4 * 128 * DGROUP], rs[16 * DGROUP];                        \
++    attend_split_g_impl<KV>(q, kc, vc, rel, bank, part, a, tg, tid2, sm, sl, so, rs);                              \
++}
++ATTEND_SPLIT_G(ink2_attend_split_g, float)
++/* The same from the float16 copy of the keys and values (PICOFORGE_INK2_KV16): half the bytes, and the
++ * bits of the kernel above on the float32 cache, which holds the same values. */
++ATTEND_SPLIT_G(ink2_attend_split_g16, half)
+ 
+ /* out[h] = the splits' outputs joined with the sink: max over the splits and the sink logit,
+  * sum = exp(sink - max) + sum of l * exp(m - max); then times the sigmoid of the output gate (the
+diff --git a/src/ink2_cpu.c b/src/ink2_cpu.c
+index 84281ed5..2a3567d8 100644
+--- a/src/ink2_cpu.c
++++ b/src/ink2_cpu.c
+@@ -120,6 +120,8 @@ static void attention(const Ink2Model *m, Ink2State *st, const Scratch *s, uint3
+         ink2_l2_clip(kc + (size_t)h * hd, hd, c->qk_clip);
+         ink2_rms(vc + (size_t)h * hd, vc + (size_t)h * hd, hd, c->eps);
+     }
++    if (ink2_kv16())                                              /* what the cache holds is what every token reads */
++        for (uint32_t j = 0; j < kvh * hd; j++) { kc[j] = ink2_f16(kc[j]); vc[j] = ink2_f16(vc[j]); }
+     /* relative position bias: per-head relative states mix a bank of distance profiles */
+     ink2_matvec(&y->rel, hidden, s->rel);
+     uint32_t reach = t + 1 < extent ? t + 1 : extent;
+diff --git a/src/ink2_gpu.m b/src/ink2_gpu.m
+index 573cef71..97b89602 100644
+--- a/src/ink2_gpu.m
++++ b/src/ink2_gpu.m
+@@ -209,8 +209,13 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
+     parallel_end(e);
+     parallel_begin(e);
+     for (int side = 0; side < 2; side++) {
+-        struct { uint32_t kv_heads, head_dim, pos0, cap, mode; float threshold, eps; } pa = {kvh, hd, g->pos, cap, (uint32_t)side, c->qk_clip, c->eps};
+-        go(e, "ink2_kv_post", MTLSizeMake(kvh, e->t, 1), hd < 256 ? hd : 256, 1, (Buf[]){side ? vc : kc}, &pa, sizeof pa);
++        struct { uint32_t kv_heads, head_dim, pos0, cap, mode; float threshold, eps; uint32_t round16, copy16; } pa = {
++            kvh, hd, g->pos, cap, (uint32_t)side, c->qk_clip, c->eps, g->kv16_mode != 0, g->kv16 != nil};
++        Buf cache = side ? vc : kc, half16 = g->kv16 ? (Buf){g->kv16, cache.off / 2} : cache;   /* the same rows, 2 bytes a value */
++        bind(e, "ink2_kv_post", 1, &cache, &pa, sizeof pa);
++        [e->enc setBuffer:half16.b offset:half16.off atIndex:2];
++        [e->enc dispatchThreadgroups:MTLSizeMake(kvh, e->t, 1) threadsPerThreadgroup:MTLSizeMake(hd < 256 ? hd : 256, 1, 1)];
++        fence(e);
+     }
+     parallel_end(e);
+     Buf ab[7] = {A(g, r->q), kc, vc, A(g, r->rel), W(g, "blk.%u.attn_rel_bias.weight", i), A(g, r->sink), A(g, r->att)};
+@@ -254,8 +259,11 @@ static void attention(Enc *e, uint32_t i, uint32_t slot, size_t k_region, size_t
+             da[t].full = (uint32_t)full; da[t].cap = cap; da[t].extent = extent; da[t].rel_dim = c->rel_dim; da[t].splits = splits;
+             /* heads that share keys go together (the same bits, each row read once), up to DGROUP of them */
+             bool shared = !g->no_shared_keys && heads / kvh > 1 && heads / kvh <= DGROUP;
+-            bind(e, shared ? "ink2_attend_split_g" : "ink2_attend_split", 6,
+-                 (Buf[]){at(ab[0], (size_t)t * heads * hd), kc, vc, at(ab[3], (size_t)t * heads * c->rel_dim), ab[4],
++            /* a full layer reads the whole context: from the float16 copy when there is one (the same values) */
++            bool half16 = shared && full && g->kv16;
++            Buf keys = half16 ? (Buf){g->kv16, kc.off / 2} : kc, values = half16 ? (Buf){g->kv16, vc.off / 2} : vc;
++            bind(e, half16 ? "ink2_attend_split_g16" : shared ? "ink2_attend_split_g" : "ink2_attend_split", 6,
++                 (Buf[]){at(ab[0], (size_t)t * heads * hd), keys, values, at(ab[3], (size_t)t * heads * c->rel_dim), ab[4],
+                          Aplus(g, r->part, t * part)}, &da[t], sizeof da[t]);
+             [e->enc dispatchThreadgroups:MTLSizeMake(shared ? kvh : heads, splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+         }
+@@ -598,7 +606,7 @@ int ink2_gpu_token(Ink2Gpu *g, int32_t token, float *logits, float *trace) {
+ static const char *const KERNELS[] = {
+     "ink2_copy", "ink2_add", "ink2_mul_sigmoid", "ink2_softcap", "ink2_gate_mix", "ink2_group", "ink2_expert_combine",
+     "ink2_rms_t", "ink2_head_clip_t", "ink2_kv_post", "ink2_depth_t", "ink2_conv_t", "ink2_conv_log", "ink2_attend_t",
+-    "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_attend_split", "ink2_attend_split_g", "ink2_attend_merge", "ink2_attend_merge_w", "ink2_matvec8",
++    "ink2_embed_t", "ink2_attend_mm", "ink2_gemm64", "ink2_attend_split", "ink2_attend_split_g", "ink2_attend_split_g16", "ink2_kv_half", "ink2_attend_merge", "ink2_attend_merge_w", "ink2_matvec8",
+     "ink2_router_par", "ink2_expert_gate_up_pair", "ink2_expert_down4", "ink2_depth1", "ink2_gemm16", "ink2_gemm64d",
+     "ink2_gemm16d", "ink2_gather", "ink2_gate_up_direct64", "ink2_gate_up_direct32", "ink2_gate_up_direct16",
+     "ink2_gate_up_direct8", "ink2_down_direct64", "ink2_down_direct32", "ink2_down_direct16", "ink2_down_direct8",
+@@ -625,6 +633,7 @@ static void start_keepalive(Ink2Gpu *g) {
+             if (![set containsAllocation:b]) [set addAllocation:b];
+         }
+         for (id<MTLBuffer> b in @[g->act, g->kv, g->conv]) [set addAllocation:b];
++        if (g->kv16) [set addAllocation:g->kv16];
+         if (g->packed) [set addAllocation:g->packed];
+         if (g->rounded) [set addAllocation:g->rounded];
+         [set commit];
+@@ -733,7 +742,7 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
+         }
+         /* past the GPU budget the Mac swaps or freezes: refuse before allocating */
+         double need = (double)m->g.file_size + (double)(g->r.total + kv_total + conv_total +
+-                       conv_total / (c->conv_taps - 1) * log_rows(c)) * sizeof(float);
++                       conv_total / (c->conv_taps - 1) * log_rows(c)) * sizeof(float) + (ink2_kv16() == 1 ? (double)kv_total * 2 : 0);
+         double budget = (double)g->dev.recommendedMaxWorkingSetSize;
+         if (need > budget) {
+             ink2_gpu_close(g);
+@@ -743,6 +752,8 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
+         uint32_t pairs = g->t_max * c->top_k;
+         g->act = [g->dev newBufferWithLength:g->r.total * sizeof(float) options:MTLResourceStorageModeShared];
+         g->kv = [g->dev newBufferWithLength:kv_total * sizeof(float) options:MTLResourceStorageModePrivate];
++        g->kv16_mode = ink2_kv16();
++        if (g->kv16_mode == 1) g->kv16 = [g->dev newBufferWithLength:kv_total * 2 options:MTLResourceStorageModePrivate];
+         g->conv = [g->dev newBufferWithLength:conv_total * sizeof(float) options:MTLResourceStorageModeShared];
+         memset(g->conv.contents, 0, conv_total * sizeof(float));      /* conv histories start at zero */
+         g->log = [g->dev newBufferWithLength:conv_total / (c->conv_taps - 1) * log_rows(c) * sizeof(float) options:MTLResourceStorageModeShared];
+@@ -821,6 +832,35 @@ static bool state_rows(Ink2Gpu *g, FILE *f, uint32_t pos, bool read) {
+     return true;
+ }
+ 
++/* After a state is read: the float16 copy of the rows it brought (a full layer's first `pos` rows; a
++ * sliding layer's whole ring, which is small). The other rows stay untouched, so not resident. */
++static bool halve_caches(Ink2Gpu *g, uint32_t pos) {
++    if (!g->kv16) return true;
++    const Ink2Config *c = &g->m->c;
++    @autoreleasepool {
++        id<MTLCommandBuffer> cb = [g->queue commandBuffer];
++        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++        id<MTLComputePipelineState> p = pipeline(g, "ink2_kv_half");
++        [enc setComputePipelineState:p];
++        for (size_t s = 0; s < g->m->n_steps; s++) {
++            int full = c->full[g->m->steps[s].layer];
++            uint32_t slot = g->m->steps[s].slot, kv = full ? c->kv_heads * c->head_dim : c->kv_heads_swa * c->head_dim_swa;
++            uint32_t n = (full ? pos : ring_cap(g, full)) * kv;
++            for (int side = 0; n && side < 2; side++) {
++                size_t at = (side ? g->v_off : g->k_off)[slot];
++                [enc setBuffer:g->kv offset:at * sizeof(float) atIndex:0];
++                [enc setBuffer:g->kv16 offset:at * 2 atIndex:1];
++                [enc setBytes:&n length:sizeof n atIndex:2];
++                [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(p.maxTotalThreadsPerThreadgroup, 1, 1)];
++            }
++        }
++        [enc endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        return cb.error == nil;
++    }
++}
++
+ int ink2_gpu_state_write(Ink2Gpu *g, FILE *f) {
+     StateHead h = {.magic = "INK2ST1", .pos = g->pos, .slots = (uint32_t)g->m->n_steps, .conv_bytes = g->conv.length};
+     atomic_store(&g->last_use, uptime_ns());
+@@ -837,7 +877,7 @@ int ink2_gpu_state_read(Ink2Gpu *g, FILE *f) {
+     @autoreleasepool {
+         if (fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "INK2ST1", 8) && h.pos <= g->n_ctx &&
+             h.slots == g->m->n_steps && h.conv_bytes == g->conv.length &&
+-            fread(g->conv.contents, 1, g->conv.length, f) == g->conv.length && state_rows(g, f, h.pos, true)) {
++            fread(g->conv.contents, 1, g->conv.length, f) == g->conv.length && state_rows(g, f, h.pos, true) && halve_caches(g, h.pos)) {
+             g->pos = h.pos;
+             return 0;
+         }
+@@ -860,7 +900,7 @@ void ink2_gpu_close(Ink2Gpu *g) {
+     free(g->k_off); free(g->v_off);
+     for (int j = 0; j < 4; j++) free(g->conv_off[j]);
+     g->act = nil; g->kv = nil; g->conv = nil; g->log = nil; g->visits = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
+-    g->packed = nil; g->rounded = nil;
++    g->packed = nil; g->rounded = nil; g->kv16 = nil;
+     g->stages = nil; g->pipes = nil; g->queue = nil; g->dev = nil; g->next = nil;
+     free(g);
+ }
+diff --git a/src/ink2_gpu_internal.h b/src/ink2_gpu_internal.h
+index 2a290423..1e03d1f4 100644
+--- a/src/ink2_gpu_internal.h
++++ b/src/ink2_gpu_internal.h
+@@ -33,6 +33,8 @@ struct Ink2Gpu {
+     id<MTLBuffer> act, kv, conv, log, ids, tokens, group, order, where;
+     Regions r;
+     size_t *k_off, *v_off, *conv_off[4];         /* per slot, in floats */
++    id<MTLBuffer> kv16;                          /* PICOFORGE_INK2_KV16: the caches again in float16, laid out as kv */
++    int kv16_mode;                               /* ink2_kv16() at open */
+     uint32_t n_ctx, pos, t_max, max_blocks;
+     uint32_t rows_from, rows_count;              /* the last ink2_gpu_rows, for ink2_gpu_keep (count 0: none) */
+     /* for the drafter (nil: off): of every token of the last block, the states at `visit`, [4][T_max, H] */
+diff --git a/src/ink2_ops.c b/src/ink2_ops.c
+index 5a270c0c..45366857 100644
+--- a/src/ink2_ops.c
++++ b/src/ink2_ops.c
+@@ -1,9 +1,15 @@
++#include <stdlib.h>
+ #include "ink2_ops.h"
+ #include "ink2_config.h"
+ #include <dispatch/dispatch.h>
+ #include <math.h>
+ #include <string.h>
+ 
++int ink2_kv16(void) {
++    const char *v = getenv("PICOFORGE_INK2_KV16");
++    return !v || !strcmp(v, "0") ? 0 : !strcmp(v, "fp32") ? 2 : 1;
++}
++
+ float ink2_bf16(uint16_t bits) {
+     uint32_t u = (uint32_t)bits << 16;
+     float f;
+diff --git a/src/ink2_ops.h b/src/ink2_ops.h
+index 6c870a6a..077245de 100644
+--- a/src/ink2_ops.h
++++ b/src/ink2_ops.h
+@@ -11,6 +11,11 @@ typedef struct { const void *data; uint32_t type, rows, cols; } Ink2Mat;
+ typedef struct { const uint8_t *data; const float *factor; uint32_t type, experts, rows, cols; } Ink2Experts;
+ 
+ float ink2_bf16(uint16_t bits);
++/* PICOFORGE_INK2_KV16: the attention's keys and values are rounded to float16 as they enter the
++ * cache, so that decode can read them from a copy half the size. Another model, off by default.
++ * 0: off; 1: on; 2 ("fp32"): rounded, but decode reads the float32 cache (to compare bits). */
++int ink2_kv16(void);
++static inline float ink2_f16(float x) { return (float)(_Float16)x; }      /* to nearest, ties to even */
+ /* y[r] = sum_c W[r, c] x[c], rows split across the CPU cores. */
+ void ink2_matvec(const Ink2Mat *w, const float *x, float *y);
+ /* y = W_e x for one expert, decoding its blocks on the fly. */
+diff --git a/src/pf_ink.c b/src/pf_ink.c
+index db6fe3fe..249d4405 100644
+--- a/src/pf_ink.c
++++ b/src/pf_ink.c
+@@ -552,7 +552,9 @@ int pf_ink_state_read(PfInk *k, FILE *f) {
+     return ink2_gpu_state_read(k->gpu, f);
+ }
+ const Gguf *pf_ink_gguf(const PfInk *k) { return &k->m.g; }
+-bool pf_ink_dense8(const PfInk *k) { return k->m.rounded != NULL; }
++uint64_t pf_ink_variant(const PfInk *k) {
++    return (k->m.rounded ? 0x38746962386e6564ull : 0) ^ (ink2_kv16() ? 0x3631766b32696e6bull : 0);
++}
+ 
+ void pf_ink_sampler(PfInk *k, float temperature, float top_p, int top_k, float min_p) {
+     qw4_sampler_init(&k->sampler, temperature < 0 ? 1.0f : temperature, top_k < 0 ? 0 : (uint32_t)top_k,
+diff --git a/src/pf_ink.h b/src/pf_ink.h
+index 90104eb0..562c2b73 100644
+--- a/src/pf_ink.h
++++ b/src/pf_ink.h
+@@ -34,8 +34,9 @@ size_t pf_ink_position(const PfInk *);                 /* tokens the cache holds
+ int pf_ink_state_write(PfInk *, FILE *);
+ int pf_ink_state_read(PfInk *, FILE *);
+ const Gguf *pf_ink_gguf(const PfInk *);
+-/* PICOFORGE_INK2_DENSE8 made another model of the file: its saved states are not the file's. */
+-bool pf_ink_dense8(const PfInk *);
++/* PICOFORGE_INK2_DENSE8 and _KV16 make another model of the file, whose saved states are not the
++ * file's: 0 for the original, else a value to mix into the model's id. */
++uint64_t pf_ink_variant(const PfInk *);
+ /* For one request: what it leaves out (negative) is Thinking Machines' T 1, top-p 1, no top-k. */
+ void pf_ink_sampler(PfInk *, float temperature, float top_p, int top_k, float min_p);
+ /* Prefill ids[held..upto) and sample nothing; false if stopped (between two blocks) or failed. A
+diff --git a/src/pf_session.c b/src/pf_session.c
+index 1ad6bde0..f4534cea 100644
+--- a/src/pf_session.c
++++ b/src/pf_session.c
+@@ -623,7 +623,7 @@ void pf_session_open(PfSession *s, const PfSessionOptions *o) {
+         s->ink = pf_ink_open(o->model, o->metallib, o->context, o->temperature);
+         s->run.capacity = o->context;
+         s->model_id = header_id(pf_ink_gguf(s->ink));
+-        if (pf_ink_dense8(s->ink)) s->model_id ^= 0x38746962386e6564ull;   /* "den8bit8": states of the 8-bit model apart */
++        s->model_id ^= pf_ink_variant(s->ink);                    /* a rounded model's states are kept apart */
+         s->ids = malloc((size_t)o->context*sizeof *s->ids); s->generated = malloc((size_t)o->context*sizeof *s->generated);
+         if (!s->ids || !s->generated || !s->model_path) die("out of memory");
+         return;
+diff --git a/tests/test_ink2_forward.py b/tests/test_ink2_forward.py
+index fb384e0f..c3886fee 100644
+--- a/tests/test_ink2_forward.py
++++ b/tests/test_ink2_forward.py
+@@ -270,6 +270,59 @@ class TinyDense8Tests(unittest.TestCase):
+         for a, b in zip(one, off): self.assertTrue(np.array_equal(a, b))
+ 
+ 
++
++@unittest.skipUnless(TINY.exists() and (ROOT / "build/ink2_forward_asan").exists() and METALLIB.exists(), "tiny fixture, driver or library missing")
++class TinyKv16Tests(unittest.TestCase):
++    """PICOFORGE_INK2_KV16: the attention's keys and values are rounded to float16 as they enter the
++    cache, another model. Rounding is not continuous: two engines whose keys differ in the last
++    float32 bit can round one to different float16 values, so they agree with each other less closely
++    than without it (5e-4 here, where the rounding itself moves the logits by 1.5e-3). What is exact:
++    decode from the float16 copy against decode from the float32 cache, which holds the same values."""
++    def setUp(self):
++        import torch
++        torch.set_grad_enabled(False)
++        torch.manual_seed(3)
++        self.ids = torch.randint(0, 300, (40,)).tolist()
++        os.environ["PICOFORGE_INK2_KV16"] = "1"
++        self.addCleanup(os.environ.pop, "PICOFORGE_INK2_KV16", None)
++        self.drv = ROOT / "build/ink2_forward_asan"
++
++    def test_engines_and_reference(self):
++        import reference
++        w = reference.Weights(TINY)
++        plain = reference.forward(w, self.ids).numpy()
++        w.kv16 = True
++        ref = reference.forward(w, self.ids).numpy()
++        self.assertGreater(np.abs(ref - plain).max(), 1e-3)                     # another model
++        cpu = run_driver(self.drv, TINY, self.ids, len(self.ids))
++        gpu = run_driver(self.drv, TINY, self.ids, len(self.ids), gpu=True)
++        _, last, _ = run_driver(self.drv, TINY, self.ids, 1, block=40)
++        for what, err in (("CPU against the reference", np.abs(cpu[1] - ref).max()), ("Metal against the CPU", np.abs(gpu[1] - cpu[1]).max()),
++                          ("prefill against the CPU", np.abs(last[0] - cpu[1][-1]).max())):
++            self.assertLess(err, 1e-3, what)                                    # measured 5.5e-4, 5.2e-4, 2.4e-4
++
++    def test_copy_gives_the_bits_of_the_cache(self):
++        """Decode from the float16 copy, one token at a time and in groups, after a prefill block,
++        and through a saved state: the bits of decode from the float32 cache ("fp32")."""
++        def runs():
++            out = [run_driver(self.drv, TINY, self.ids, len(self.ids), gpu=True),
++                   run_driver(self.drv, TINY, self.ids, len(self.ids), rows=(3, 8, 5)),
++                   run_driver(self.drv, TINY, self.ids, len(self.ids), rows=(0, 4, 1, 7))]
++            os.environ["INK2_RESTART"] = "13"
++            try:
++                out.append(run_driver(self.drv, TINY, self.ids, len(self.ids), gpu=True))
++            finally:
++                os.environ.pop("INK2_RESTART")
++            return out
++        copy = runs()
++        os.environ["PICOFORGE_INK2_KV16"] = "fp32"
++        cache = runs()
++        for a, b in zip(copy, cache):
++            for x, y in zip(a, b): self.assertTrue(np.array_equal(x, y))
++        for other in copy[1:2] + copy[3:]:                                      # groups and the restart: the single-token bits
++            self.assertTrue(np.array_equal(other[1], copy[0][1]))
++
++
+ @unittest.skipUnless(os.environ.get("INK2_REAL") == "1" and REAL.exists() and ORACLE.exists(),
+                      "real-weight G3: INK2_REAL=1 under the GPU lock (make test-ink2-model)")
+ class RealG3Tests(unittest.TestCase):
+@@ -409,5 +462,38 @@ class RealDense8Tests(unittest.TestCase):
+         print(f"dense8 G3: decode {np.abs(logits - ref[-keep:]).max():.2e}, prefill {err:.2e}, "
+               f"rounded against original logits {np.abs(ref[-keep:] - plain).max():.2f}", file=sys.stderr)
+ 
++
++@unittest.skipUnless(os.environ.get("INK2_REAL") and REAL.exists() and (ROOT / "build/ink2_forward").exists(), "INK2_REAL=1 and the real checkpoint")
++class RealKv16Tests(unittest.TestCase):
++    """PICOFORGE_INK2_KV16=1 on the real weights: the engine against the reference with float16 keys
++    and values (loosely: see below), and decode from the float16 copy against decode from the float32
++    cache, bit for bit, past the window and over several splits of the keys (1100 tokens)."""
++    def test_g3_and_the_copy(self):
++        import torch
++        import reference
++        torch.set_grad_enabled(False)
++        ids = np.load(ORACLE / "code.npz")["ids"].tolist()
++        w = reference.Weights(REAL)
++        w.kv16 = True
++        ref = reference.forward(w, ids).numpy()
++        plain = np.load(ORACLE / "code.npz")["logits_last"]
++        keep = plain.shape[0]
++        os.environ["PICOFORGE_INK2_KV16"] = "1"
++        self.addCleanup(os.environ.pop, "PICOFORGE_INK2_KV16", None)
++        argmax, logits, _ = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, gpu=True)
++        _, last, _ = run_driver(ROOT / "build/ink2_forward", REAL, ids, 1, block=len(ids))
++        dec, pre, moved = np.abs(logits - ref[-keep:]).max(), np.abs(last[0] - ref[-1]).max(), np.abs(ref[-keep:] - plain).max()
++        print(f"kv16 G3: decode {dec:.2e}, prefill {pre:.2e}, float16 against float32 keys and values {moved:.2e}", file=sys.stderr)
++        # NOT the G3 gate (1e-3), which this mode does not pass: measured 1.33e-3 and 8.2e-4, where the
++        # rounding itself moves the logits by 2.9e-3. Two engines round a key that differs in its last
++        # float32 bit to different float16 values. This bound only catches a broken engine.
++        self.assertLess(dec, 3e-3)
++        self.assertLess(pre, 3e-3)
++        long_ids = np.load(ORACLE / "long_fp64.npz")["ids"].tolist()
++        copy = run_driver(ROOT / "build/ink2_forward", REAL, long_ids, 16, gpu=True)
++        os.environ["PICOFORGE_INK2_KV16"] = "fp32"
++        cache = run_driver(ROOT / "build/ink2_forward", REAL, long_ids, 16, gpu=True)
++        for a, b in zip(copy, cache): self.assertTrue(np.array_equal(a, b))
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tools/ink2.mk b/tools/ink2.mk
+index 8b06fbc1..f7f57b3a 100644
+--- a/tools/ink2.mk
++++ b/tools/ink2.mk
+@@ -95,6 +95,7 @@ test-ink2: build/ink2_f8_round build/ink2/tiny.gguf build/ink2/tiny.dspark build
+ test-ink2-model: build/ink2_forward build/ink2/ink2.metallib build/test_ink2_gpu_ops build/ink2_forward_asan pf pf-server
+ 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_forward.py RealG3Tests -v
+ 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_forward.py RealDense8Tests -v
++	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_forward.py RealKv16Tests -v
+ 	$(QW4_LOCK) build/test_ink2_gpu_ops models/Inkling-2-Mini/Inkling-2-Mini.gguf build/ink2/ink2.metallib
+ 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_server.py InklingServerTests -v
+ 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_chat.py RealChatTests -v
+diff --git a/tools/ink2/reference.py b/tools/ink2/reference.py
+index 28e19113..c551592f 100644
+--- a/tools/ink2/reference.py
++++ b/tools/ink2/reference.py
+@@ -42,6 +42,7 @@ class Weights:
+         """dense8: the 8-bit model that PICOFORGE_INK2_DENSE8 makes of the checkpoint (src/ink2_f8.h):
+         "1" rounds the dense matrices the decode packing takes, "all" every one made of whole blocks."""
+         self.dtype, self.dense8 = dtype, dense8
++        self.kv16 = False                                # set to True for the model of PICOFORGE_INK2_KV16
+         self.meta, self.table = read_header(path)
+         self.f = open(path, "rb")
+         self.map = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+@@ -211,6 +212,8 @@ def attention(w, cfg, i, hidden, k_in, v_in, pos):
+         v = short_conv(v, w.get(b + "attn_v_conv.weight"), cfg.taps)
+     k = l2_clip(k.view(t, kvh, hd), cfg.qk_clip)
+     v = rms(v.view(t, kvh, hd), cfg.eps)
++    if getattr(w, "kv16", False):                                              # PICOFORGE_INK2_KV16: the cache holds float16
++        k, v = k.to(torch.float16).to(k.dtype), v.to(torch.float16).to(v.dtype)
+     # relative position bias from per-token relative states and a bank of distance profiles
+     rel = (hidden @ w.get(b + "attn_rel.weight").T).view(t, heads, cfg.rel_dim) * w.get(b + "attn_rel_clip.weight")
+     rel = l2_clip(rel, cfg.rel_clip)

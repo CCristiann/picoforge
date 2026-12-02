@@ -1,0 +1,1 @@
+src/ink2_spec.c: 255 positions, logits differ by at most 2.22e-03; KL mean 8.06e-11, p99 1.14e-09, max 5.65e-09; top-1 1.0000; PPL 6.5329 and 6.5329

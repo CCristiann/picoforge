@@ -233,6 +233,43 @@ class TinyForwardTests(unittest.TestCase):
                 np.testing.assert_array_equal(again[2], whole[2])
 
 
+
+@unittest.skipUnless(TINY.exists() and (ROOT / "build/ink2_forward_asan").exists() and METALLIB.exists(), "tiny fixture, driver or library missing")
+class TinyDense8Tests(unittest.TestCase):
+    """PICOFORGE_INK2_DENSE8: the dense matrices rounded to 8 bits at load (src/ink2_f8.h), another
+    model. "all" rounds the fixture's small matrices too ("1" takes only those the packing takes,
+    and the fixture has none). Each engine must be as close to the rounded reference as it is to the
+    original one without the variable."""
+    def setUp(self):
+        import torch
+        torch.set_grad_enabled(False)
+        torch.manual_seed(3)
+        self.ids = torch.randint(0, 300, (40,)).tolist()
+        os.environ["PICOFORGE_INK2_DENSE8"] = "all"
+        self.addCleanup(os.environ.pop, "PICOFORGE_INK2_DENSE8", None)
+
+    def test_engines_match_the_rounded_reference(self):
+        import reference
+        ref = reference.forward(reference.Weights(TINY, dense8="all"), self.ids).numpy()
+        plain = reference.forward(reference.Weights(TINY), self.ids).numpy()
+        self.assertGreater(np.abs(ref - plain).max(), 1e-3)                    # the rounding changes the model
+        cpu = run_driver(ROOT / "build/ink2_forward_asan", TINY, self.ids, len(self.ids))
+        self.assertLess(np.abs(cpu[1] - ref).max(), 1e-4)
+        gpu = run_driver(ROOT / "build/ink2_forward_asan", TINY, self.ids, len(self.ids), gpu=True)
+        self.assertLess(np.abs(gpu[1] - cpu[1]).max(), 1e-4)
+        np.testing.assert_array_equal(gpu[0], cpu[0])
+        argmax, logits, _ = run_driver(ROOT / "build/ink2_forward_asan", TINY, self.ids, 1, block=40)
+        self.assertLess(np.abs(logits[0] - cpu[1][-1]).max(), 1e-4)            # the prefill path
+
+    def test_only_what_the_packing_takes(self):
+        """With "1" nothing of the fixture is rounded: the bits of a run without the variable."""
+        os.environ["PICOFORGE_INK2_DENSE8"] = "1"
+        one = run_driver(ROOT / "build/ink2_forward_asan", TINY, self.ids, len(self.ids), gpu=True)
+        os.environ.pop("PICOFORGE_INK2_DENSE8")
+        off = run_driver(ROOT / "build/ink2_forward_asan", TINY, self.ids, len(self.ids), gpu=True)
+        for a, b in zip(one, off): self.assertTrue(np.array_equal(a, b))
+
+
 @unittest.skipUnless(os.environ.get("INK2_REAL") == "1" and REAL.exists() and ORACLE.exists(),
                      "real-weight G3: INK2_REAL=1 under the GPU lock (make test-ink2-model)")
 class RealG3Tests(unittest.TestCase):
@@ -336,6 +373,41 @@ class RealG3Tests(unittest.TestCase):
         against the float64 golden: the float32 reference drifts 0.163 on these logits."""
         self.check("long_fp64", gpu=True)
 
+
+
+@unittest.skipUnless(os.environ.get("INK2_REAL") and REAL.exists() and (ROOT / "build/ink2_forward").exists(), "INK2_REAL=1 and the real checkpoint")
+class RealDense8Tests(unittest.TestCase):
+    """PICOFORGE_INK2_DENSE8=1 on the real weights: G3 against the reference of the rounded model
+    (the FP32 Python reference with dense8="1"), for the Metal decode and the prefill path."""
+    def test_g3_of_the_rounded_model(self):
+        import torch
+        import reference
+        torch.set_grad_enabled(False)
+        ids = np.load(ORACLE / "code.npz")["ids"].tolist()
+        ref = reference.forward(reference.Weights(REAL, dense8="1"), ids).numpy()
+        plain = np.load(ORACLE / "code.npz")["logits_last"]
+        keep = plain.shape[0]
+        self.assertGreater(np.abs(ref[-keep:] - plain).max(), 1e-2)             # another model
+        os.environ["PICOFORGE_INK2_DENSE8"] = "1"
+        self.addCleanup(os.environ.pop, "PICOFORGE_INK2_DENSE8", None)
+        argmax, logits, _ = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, gpu=True)
+        err = np.abs(logits - ref[-keep:]).max()
+        self.assertLess(err, 1e-3, f"Metal decode against the rounded reference: {err}")
+        np.testing.assert_array_equal(argmax, ref.argmax(-1))
+        _, last, _ = run_driver(ROOT / "build/ink2_forward", REAL, ids, 1, block=len(ids))
+        err = np.abs(last[0] - ref[-1]).max()
+        self.assertLess(err, 1e-3, f"prefill against the rounded reference: {err}")
+        # the 8-bit kernel is a lossless packing of the rounded weights: the bits of the BF16 kernel on them
+        os.environ["PICOFORGE_INK2_NO_PACK"] = "1"
+        self.addCleanup(os.environ.pop, "PICOFORGE_INK2_NO_PACK", None)
+        plain_kernel = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, gpu=True)
+        os.environ.pop("PICOFORGE_INK2_NO_PACK")
+        again = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, gpu=True)
+        for a, b in zip(again, plain_kernel): self.assertTrue(np.array_equal(a, b))
+        rows = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, rows=(3, 8, 5))
+        self.assertTrue(np.array_equal(rows[0], again[0]) and np.array_equal(rows[1], again[1]))
+        print(f"dense8 G3: decode {np.abs(logits - ref[-keep:]).max():.2e}, prefill {err:.2e}, "
+              f"rounded against original logits {np.abs(ref[-keep:] - plain).max():.2f}", file=sys.stderr)
 
 if __name__ == "__main__":
     unittest.main()

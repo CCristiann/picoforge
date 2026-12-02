@@ -623,6 +623,7 @@ void pf_session_open(PfSession *s, const PfSessionOptions *o) {
         s->ink = pf_ink_open(o->model, o->metallib, o->context, o->temperature);
         s->run.capacity = o->context;
         s->model_id = header_id(pf_ink_gguf(s->ink));
+        if (pf_ink_dense8(s->ink)) s->model_id ^= 0x38746962386e6564ull;   /* "den8bit8": states of the 8-bit model apart */
         s->ids = malloc((size_t)o->context*sizeof *s->ids); s->generated = malloc((size_t)o->context*sizeof *s->generated);
         if (!s->ids || !s->generated || !s->model_path) die("out of memory");
         return;

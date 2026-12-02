@@ -2,6 +2,66 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: float16 keys and values, a negative result (2026-12-02)
+
+After the grouped attention kernel, long-context decode reads its keys and values at about the
+memory's speed, so the next step was to halve them. `PICOFORGE_INK2_KV16` rounded them to float16 on
+entering the cache, kept the float32 cache for the prefill kernels and gave decode a copy half the
+size with the same bits. 30.7 -> 33.0 tok/s after 31K tokens. Dropped all the same. The rounding
+moves the model as much as the 8-bit weights do (KL 0.002-0.008, the same first token 96-99%): the
+queries and keys are clipped at a norm of 22.6, the attention is sharp, and one part in 4000 on a key
+is not small. And it leaves the engine without an oracle: a key that differs in its last float32 bit
+between two engines rounds to different float16 values, so Metal is 1.33e-3 from its own reference
+after 33 tokens and its logits up to 3.9 away after 256. A side measurement worth keeping: the CPU
+path and Metal on the same model are at KL 8e-11, so a KL of 0.0075 is the rounding's own. The code
+is on `perf/ink2-kv16`, the patch and the numbers in `bench/ink2/kv16_20261202`.
+
+## Inkling: an 8-bit model that the whole engine already runs (2026-12-02)
+
+The quality measurement said 8-bit dense weights cost little. Building them the obvious way, scaled
+int8 blocks, would have needed a new weight type in the reference, the CPU path, the prefill GEMMs
+and the decode matvec, and a mixed engine in between would have had no oracle. The way out was the
+choice of format. In f5o2 a block of 32 weights keeps its largest exponent, and a weight its sign, 2
+bits of exponent distance and 5 mantissa bits: on the real weights it loses 1.8 times what int8
+loses and a thirteenth of float8 E4M3, it measures the same quality as int8 (KL 0.006, the same
+first token 96.5-98%), and every value it can hold is an exact BF16 number. So
+`PICOFORGE_INK2_DENSE8=1` rounds the matrices at load into BF16 weights in memory, and everything
+that existed runs the rounded model unchanged: G3 against the rounded reference is 4.4e-5 in decode
+and 4.2e-5 in prefill. The fast kernel is then only a lossless packing of that model, and was
+checked the way the 12.25-bit one was, bit for bit against the BF16 kernel. Decode: 43.0 -> 49.1
+tok/s at a short context (5 of 5 alternating runs), 30.7 -> 33.7 after 31K tokens; a first decode of
+the codes with a select was 0.5 ms slower than a product of an integer and a power of two. Prefill
+keeps its speed. It costs 2 GB more memory (the rounded BF16 copy the prefill reads), and its saved
+states are kept apart from the original model's (`bench/ink2/dense8_20261202`).
+
+A wider measurement with the engine itself, 6138 positions of six files: KL 0.0075, the same first
+token 97.1% of the time, perplexity 4.017 -> 4.027 (+0.25%; up to +1.3% on a code file, lower on
+three files).
+
+**Next:** the human decides if and when it becomes more than an opt-in (sampled text, long contexts
+and tool calls were not measured). The prefill could read the codes and drop the
+BF16 copy.
+
+## Inkling: 8-bit dense weights, a first quality measurement (2026-12-02)
+
+The dense BF16 matrices are 2.69 of the ~4.5 GB a decoded token reads, and the lossless packing is
+near its end. In 8 bits they would be a third smaller: another model, so first the numbers. With the
+Python reference on the CPU, on 510 positions of text written after the model's release: blocks of
+32 signed bytes with a scale (as Q8_0) give KL 0.007, the same first token 97.5% of the time and a
+perplexity that moves by under 0.5%; float8 E4M3 blocks are a little worse (KL 0.011, 95%). Qwen's Q2
+against Q4 was KL 0.40 and 77%. The estimate is ~3.3 ms less per token, near 50 tok/s; no kernel
+exists yet, and the decision is the human's (`bench/ink2/dense8_20261202`).
+
+## Inkling: the decode attention's merge with 128 threads per head (2026-12-02)
+
+The merge of the attention's splits was 1.9 ms of a token at 31K tokens, and one weight per split
+instead of one per dimension had not helped. The cost was the shape of the work: 32 threads per head
+walked the splits three times, about 1000 reads in sequence each, and 24 threadgroups are too few
+for the GPU to hide the waits. With 128 threads per head, the splits' maxima and sums loaded once
+into threadgroup memory and a thread per dimension, a token takes 32.7 ms instead of 33.8 (3 of 3
+alternating pairs, 29.2 -> 30.2 tok/s). The sums keep their order, so logits and hidden states are
+identical on the real weights (`bench/ink2/merge_20261202`).
+
 ## Inkling: decode in long contexts, each key read once (2026-12-02)
 
 Decode had never been timed past 11K tokens. After a 31K-token prompt a token took 41.9 ms instead

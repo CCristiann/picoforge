@@ -1,0 +1,80 @@
+ink2 timing: T 2048, encode 2.62 ms, GPU 3464.71 ms, wall 3619.83 ms
+ink2 timing: T 2048, encode 1.27 ms, GPU 3601.18 ms, wall 3603.57 ms
+ink2 timing: T 2048, encode 1.06 ms, GPU 3689.65 ms, wall 3691.62 ms
+ink2 timing: T 2048, encode 1.07 ms, GPU 3795.89 ms, wall 3798.05 ms
+ink2 timing: T 2048, encode 1.07 ms, GPU 3905.46 ms, wall 3907.61 ms
+ink2 timing: T 2048, encode 1.06 ms, GPU 4003.20 ms, wall 4005.35 ms
+ink2 timing: T 2048, encode 1.08 ms, GPU 4134.31 ms, wall 4136.47 ms
+ink2 timing: T 2048, encode 1.11 ms, GPU 4133.46 ms, wall 4135.68 ms
+ink2 timing: T 2048, encode 1.05 ms, GPU 4219.18 ms, wall 4221.36 ms
+ink2 timing: T 2048, encode 1.06 ms, GPU 4339.33 ms, wall 4341.52 ms
+ink2 timing: T 2048, encode 1.03 ms, GPU 4457.98 ms, wall 4460.13 ms
+ink2 timing: T 2048, encode 1.06 ms, GPU 4577.15 ms, wall 4579.40 ms
+ink2 timing: T 2048, encode 1.07 ms, GPU 4702.87 ms, wall 4705.18 ms
+ink2 timing: T 2048, encode 1.04 ms, GPU 4830.18 ms, wall 4832.39 ms
+ink2 timing: T 2048, encode 1.08 ms, GPU 4962.95 ms, wall 4965.28 ms
+ink2 timing: T 6, encode 0.91 ms, GPU 196.91 ms, wall 199.01 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.24 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 30.00 ms, wall 30.23 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.85 ms, wall 30.06 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.90 ms, wall 30.13 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.08 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.14 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.89 ms, wall 30.10 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.10 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.97 ms, wall 30.20 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.85 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.86 ms, wall 30.08 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.91 ms, wall 30.13 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.10 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.86 ms, wall 30.08 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.90 ms, wall 30.13 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.89 ms, wall 30.11 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.07 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.91 ms, wall 30.13 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.89 ms, wall 30.10 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.90 ms, wall 30.12 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.86 ms, wall 30.08 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.91 ms, wall 30.13 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.92 ms, wall 30.14 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.10 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.86 ms, wall 30.08 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.10 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.97 ms, wall 30.18 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.86 ms, wall 30.08 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.10 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.90 ms, wall 30.13 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.85 ms, wall 30.07 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.89 ms, wall 30.11 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.92 ms, wall 30.14 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.89 ms, wall 30.08 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.10 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.94 ms, wall 30.18 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.89 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.86 ms, wall 30.06 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.11 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.90 ms, wall 30.12 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.10 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.10 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.10 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.08 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.93 ms, wall 30.16 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.89 ms, wall 30.11 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.86 ms, wall 30.08 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.88 ms, wall 30.09 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.86 ms, wall 30.08 ms
+ink2 timing: T 1, encode 0.00 ms (pre-encoded), GPU 29.87 ms, wall 30.09 ms
+[prompt 30726 tokens 486.1 tok/s, answer 64 tokens 33.0 tok/s]

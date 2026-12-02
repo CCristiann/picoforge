@@ -20,6 +20,10 @@ build/test_ink2_config: tests/test_ink2_config.c src/ink2_config.c src/ink2_conf
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -o $@ tests/test_ink2_config.c src/ink2_config.c src/gguf.c src/gguf_reader.c src/common.c $(LDFLAGS)
 
+build/ink2_f8_round: tests/ink2_f8_round.c src/ink2_f8.c src/ink2_f8.h
+	@mkdir -p build
+	$(CC) $(INK2_CFLAGS) -o $@ tests/ink2_f8_round.c src/ink2_f8.c $(LDFLAGS)
+
 build/test_loop_schedule: tests/test_loop_schedule.c src/loop_schedule.c src/loop_schedule.h
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -o $@ tests/test_loop_schedule.c src/loop_schedule.c $(LDFLAGS)
@@ -28,8 +32,8 @@ build/ink2_tokenize: tests/ink2_tokenize.c src/ink2_tokenizer.c src/ink2_tokeniz
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -o $@ tests/ink2_tokenize.c src/ink2_tokenizer.c src/ink2_unicode.c src/qwen4_bpe.c src/gguf.c src/gguf_reader.c src/common.c $(LDFLAGS)
 
-INK2_FORWARD_SRC := tests/ink2_forward.c src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/ink2_gpu.m src/ink2_pack.c src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
-INK2_FORWARD_HDR := src/ink2_model.h src/ink2_ops.h src/ink2_config.h src/loop_schedule.h src/ink2_gpu.h src/ink2_gpu_internal.h src/ink2_pack.h src/gguf.h src/common.h
+INK2_FORWARD_SRC := tests/ink2_forward.c src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/ink2_gpu.m src/ink2_pack.c src/ink2_f8.c src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
+INK2_FORWARD_HDR := src/ink2_model.h src/ink2_ops.h src/ink2_config.h src/loop_schedule.h src/ink2_gpu.h src/ink2_gpu_internal.h src/ink2_pack.h src/ink2_f8.h src/gguf.h src/common.h
 
 build/ink2_forward_asan: $(INK2_FORWARD_SRC) $(INK2_FORWARD_HDR)
 	@mkdir -p build
@@ -49,7 +53,7 @@ build/ink2/ink2.metallib: src/ink2.metal
 # pf loads the Inkling kernels from build/ink2/ink2.metallib
 pf pf-bench: build/ink2/ink2.metallib
 
-INK2_GPU_SRC := src/ink2_pack.c src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
+INK2_GPU_SRC := src/ink2_pack.c src/ink2_f8.c src/ink2_model.c src/ink2_cpu.c src/ink2_ops.c src/ink2_config.c src/loop_schedule.c src/gpu_weights.m src/gguf.c src/gguf_plan.c src/gguf_reader.c src/common.c
 
 INK2_DSPARK_SRC := tests/ink2_dspark_run.c src/ink2_dspark.c src/ink2_dspark_gpu.m src/ink2_gpu.m
 build/ink2_dspark_asan: $(INK2_DSPARK_SRC) src/ink2_dspark.h src/ink2_dspark_gpu.h $(filter-out tests/%,$(INK2_FORWARD_SRC)) $(INK2_FORWARD_HDR)
@@ -69,9 +73,10 @@ build/test_ink2_gpu_ops: tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(INK2_FORWAR
 	@mkdir -p build
 	$(CC) $(INK2_CFLAGS) -fobjc-arc -o $@ tests/test_ink2_gpu_ops.m $(INK2_GPU_SRC) $(LDFLAGS) $(FRAMEWORKS)
 
-test-ink2: build/ink2/tiny.gguf build/ink2/tiny.dspark build/test_ink2_dspark_open build/ink2_dspark_asan build/test_ink2_spec build/test_ink2_config build/test_loop_schedule build/ink2_tokenize build/ink2_forward_asan build/ink2/ink2.metallib build/test_ink2_gpu_ops pf pf-server
+test-ink2: build/ink2_f8_round build/ink2/tiny.gguf build/ink2/tiny.dspark build/test_ink2_dspark_open build/ink2_dspark_asan build/test_ink2_spec build/test_ink2_config build/test_loop_schedule build/ink2_tokenize build/ink2_forward_asan build/ink2/ink2.metallib build/test_ink2_gpu_ops pf pf-server
 	@$(PYTHON) -I tests/test_ink2_safetensors.py
 	@$(PYTHON) -I tests/test_ink2_formats.py
+	@$(PYTHON) -I tests/test_ink2_f8.py
 	@$(PYTHON) -I tests/test_ink2_convert.py
 	@build/test_ink2_config build/ink2/tiny.gguf
 	@build/test_ink2_dspark_open build/ink2/tiny.gguf build/ink2/tiny.dspark
@@ -89,6 +94,7 @@ test-ink2: build/ink2/tiny.gguf build/ink2/tiny.dspark build/test_ink2_dspark_op
 
 test-ink2-model: build/ink2_forward build/ink2/ink2.metallib build/test_ink2_gpu_ops build/ink2_forward_asan pf pf-server
 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_forward.py RealG3Tests -v
+	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_forward.py RealDense8Tests -v
 	$(QW4_LOCK) build/test_ink2_gpu_ops models/Inkling-2-Mini/Inkling-2-Mini.gguf build/ink2/ink2.metallib
 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_server.py InklingServerTests -v
 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_chat.py RealChatTests -v

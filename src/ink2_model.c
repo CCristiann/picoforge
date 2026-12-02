@@ -2,6 +2,8 @@
  * (principle 5). Large matrices stay in the read-only file mapping; small BF16 vectors are
  * widened to float32 once. The caches of the decoding state are sized from the schedule. */
 #include "ink2_model.h"
+#include "ink2_f8.h"
+#include "ink2_pack.h"
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -138,6 +140,59 @@ static void load_layer(Loader *L, uint32_t i) {
 #undef NAME
 }
 
+size_t ink2_model_dense(const Ink2Model *m, const Ink2Mat **out) {
+    size_t n = 0;
+    for (uint32_t i = 0; i < m->c.layers; i++) {
+        const Ink2Layer *y = &m->layer[i];
+        const Ink2Mat *one[] = {&y->q, &y->k, &y->v, &y->o, &y->gate, &y->rel, &y->sink, &y->router, &y->k_conv_proj, &y->v_conv_proj};
+        for (size_t j = 0; j < sizeof one / sizeof *one; j++) out[n++] = one[j];
+        for (int k = 0; k < INK2_CTRL_COUNT; k++) {
+            out[n++] = &y->ctrl_down[k]; out[n++] = &y->ctrl_forget[k]; out[n++] = &y->ctrl_gain[k];
+        }
+    }
+    out[n++] = &m->output;
+    return n;
+}
+
+/* The matrices the 8-bit rounding takes: those the decode packing takes, whose bytes are what a
+ * token costs; with `all` (tests: a small fixture has none of those) every one made of whole blocks. */
+static bool rounds(const Ink2Mat *w, bool all) {
+    return w->data && w->type == 30 && w->cols % INK2_F8_BLOCK == 0 && (all || ink2_pack_fits(w));
+}
+
+/* Round them into m->rounded and point their Ink2Mat there. */
+static int round_dense(Ink2Model *m, bool all) {
+    const Ink2Mat *mats[INK2_DENSE_MAX];
+    size_t n = ink2_model_dense(m, mats), bytes = 0, largest = 0, page = (size_t)getpagesize();
+    for (size_t i = 0; i < n; i++) {
+        size_t count = rounds(mats[i], all) ? (size_t)mats[i]->rows * mats[i]->cols : 0;
+        bytes += (count * 2 + 15) & ~(size_t)15;
+        if (count > largest) largest = count;
+    }
+    if (!bytes) return 0;
+    bytes = (bytes + page - 1) / page * page;
+    uint8_t *head = malloc(largest / INK2_F8_BLOCK), *codes = malloc(largest);
+    void *room = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (!head || !codes || room == MAP_FAILED) {
+        free(head); free(codes);
+        if (room != MAP_FAILED) munmap(room, bytes);
+        return -1;
+    }
+    m->rounded = room;
+    m->rounded_bytes = bytes;
+    uint16_t *at = m->rounded;
+    for (size_t i = 0; i < n; i++) {
+        if (!rounds(mats[i], all)) continue;
+        size_t count = (size_t)mats[i]->rows * mats[i]->cols;
+        ink2_f8_round(mats[i]->data, count / INK2_F8_BLOCK, head, codes, at);
+        ((Ink2Mat *)mats[i])->data = at;                          /* the model is ours to change here */
+        m->rounded_weights += count;
+        at += ((count * 2 + 15) & ~(size_t)15) / 2;
+    }
+    free(head); free(codes);
+    return 0;
+}
+
 int ink2_model_open(const char *path, Ink2Model *m, char *err, size_t cap) {
     memset(m, 0, sizeof *m);
     gguf_open(path, &m->g);
@@ -159,11 +214,14 @@ int ink2_model_open(const char *path, Ink2Model *m, char *err, size_t cap) {
     m->steps = calloc(m->n_steps ? m->n_steps : 1, sizeof *m->steps);
     if (!L.bad && (!m->n_steps || !m->steps)) L.bad = fail(err, cap, "ink2: schedule");
     if (!L.bad) loop_schedule(c->layers, c->loop_start, c->loop_end, c->loop_passes, m->steps, m->n_steps);
+    const char *dense8 = getenv("PICOFORGE_INK2_DENSE8");
+    if (!L.bad && dense8 && strcmp(dense8, "0") && round_dense(m, !strcmp(dense8, "all"))) L.bad = fail(err, cap, "ink2: no memory for the 8-bit weights");
     if (L.bad) { ink2_model_close(m); return -1; }
     return 0;
 }
 
 void ink2_model_close(Ink2Model *m) {
+    if (m->rounded) munmap(m->rounded, m->rounded_bytes);
     for (size_t i = 0; i < m->n_owned; i++) free(m->owned[i]);
     free(m->owned);
     free(m->steps);

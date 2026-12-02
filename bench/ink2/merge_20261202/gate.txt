@@ -1,0 +1,27 @@
+test_chat (__main__.RealG3Tests.test_chat) ... ok
+test_code (__main__.RealG3Tests.test_code) ... ok
+test_france (__main__.RealG3Tests.test_france) ... ok
+test_metal_chat (__main__.RealG3Tests.test_metal_chat) ... ok
+test_metal_code (__main__.RealG3Tests.test_metal_code) ... ok
+test_metal_france (__main__.RealG3Tests.test_metal_france) ... ok
+1100 tokens: past the sliding window and the relative extent (test_ring wraps the ring). Gated ... ok
+test_prefill_chat (__main__.RealG3Tests.test_prefill_chat) ... ok
+1100 tokens in blocks of 512: past the window. The ring holds the whole prompt here. ... ok
+The prefill path gives one row per run, and one row can miss a routing flip: a depth kernel ... ok
+The sliding rings wrap: with a chunk of 16 they hold 1040 positions (1056 for blocks of 32), ... ok
+ink2_gpu_rows on the real weights: logits of every kept position, argmax of every position ... ok
+ink2_gpu_keep on the real weights (see the fixture's test_taking_tokens_back). ... ok
+Ran 13 tests in 266.817s
+OK
+test_1_prompt_and_tool_call (__main__.InklingServerTests.test_1_prompt_and_tool_call) ... ok
+A fresh conversation (another system prompt) with a call and its result in the history. ... ok
+Our reply comes back without its reasoning (as clients send it): the server swaps in the ... ok
+opencode sends the reasoning back with the reply: each request still extends the cache. ... ok
+The replies come back without their reasoning: the request after the second reply must ... ok
+A request in between: the conversation goes on from a checkpoint, our reply included. ... ok
+The client hangs up during a long prefill: it stops after the block it is in (2048 ... ok
+Ran 7 tests in 56.751s
+OK
+test_template_effort_and_budget (__main__.RealChatTests.test_template_effort_and_budget) ... ok
+Ran 1 test in 3.525s
+OK

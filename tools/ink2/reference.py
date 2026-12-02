@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import math
 import mmap
+import re
 from pathlib import Path
 import sys
 
@@ -28,6 +29,8 @@ from gguf_header import read_header  # noqa: E402
 from loop_order import schedule  # noqa: E402
 
 A = "inkling2_loop."
+# the dense matrices of ink2_model_dense (src/ink2_model.c)
+DENSE = re.compile(r"(blk\.\d+\.(attn_(q|k|v|output|gate|rel|sink_proj|k_conv_proj|v_conv_proj)|ffn_gate_inp|loop_\w+_ctrl_(down|forget|gain))|output)\.weight")
 
 
 class Weights:
@@ -35,8 +38,10 @@ class Weights:
     weights computed in double precision, the judge when two float32 results disagree), in
     PyTorch's (outer-first) dimension order."""
 
-    def __init__(self, path: Path, dtype=torch.float32):
-        self.dtype = dtype
+    def __init__(self, path: Path, dtype=torch.float32, dense8=None):
+        """dense8: the 8-bit model that PICOFORGE_INK2_DENSE8 makes of the checkpoint (src/ink2_f8.h):
+        "1" rounds the dense matrices the decode packing takes, "all" every one made of whole blocks."""
+        self.dtype, self.dense8 = dtype, dense8
         self.meta, self.table = read_header(path)
         self.f = open(path, "rb")
         self.map = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
@@ -56,7 +61,10 @@ class Weights:
         n = int(np.prod(dims))
         shape = list(reversed([int(d) for d in dims]))
         if gtype == 30:
-            bits = np.frombuffer(self._raw(name, 0, 2 * n), np.uint16).astype(np.uint32) << 16
+            bits = np.frombuffer(self._raw(name, 0, 2 * n), np.uint16)
+            if self.rounds(name, dims):
+                bits = ff.f8_round(bits)[0]
+            bits = bits.astype(np.uint32) << 16
             t = torch.from_numpy(bits.view(np.float32).reshape(shape).copy())
         elif gtype == 0:
             t = torch.from_numpy(np.frombuffer(self._raw(name, 0, 4 * n), np.float32).reshape(shape).copy())
@@ -66,6 +74,13 @@ class Weights:
         if n * 4 <= 64 << 20:                       # keep small tensors; stream the large ones
             self.cache[name] = t
         return t
+
+    def rounds(self, name: str, dims) -> bool:
+        """ink2_model.c, rounds(): a dense matrix (ink2_model_dense) of whole blocks of 32; with "1"
+        only those the packing takes (cols a multiple of 256, at least 64K weights)."""
+        if not self.dense8 or len(dims) != 2 or not DENSE.fullmatch(name) or int(dims[0]) % 32:
+            return False
+        return self.dense8 == "all" or (int(dims[0]) % 256 == 0 and int(dims[0]) * int(dims[1]) >= 1 << 16)
 
     def rows(self, name: str, ids) -> torch.Tensor:
         """Selected rows of a 2-D BF16 tensor (the embedding), without widening the whole table."""

@@ -163,6 +163,8 @@ Alternating pairs, not the 20-run protocol, which is still to do.
 | Decode, after 3668 tokens | 38.3 tok/s | the same 6 pairs |
 | Decode, short prompt | 42.2 tok/s | 6 pairs ([`l6_stages_20261130`](../bench/ink2/l6_stages_20261130/README.md)) |
 | Decode, after 15K / 31K / 61K tokens | 33.3 / 29.0 / 21.5 tok/s | one run each ([`long_decode_20261202`](../bench/ink2/long_decode_20261202/README.md)); they were 31.7 / 24.1 / 16.9 |
+| Decode, after 31K tokens, wider merge | 30.2 tok/s | 3 pairs ([`merge_20261202`](../bench/ink2/merge_20261202/README.md)); it was 29.2 |
+| Decode with 8-bit dense weights (`PICOFORGE_INK2_DENSE8=1`, another model) | 49.1 tok/s short, 33.7 after 31K tokens | 5 and 1 pairs ([`dense8_20261202`](../bench/ink2/dense8_20261202/README.md)); the original in the same runs: 43.0 and 30.7 |
 | Prefill of a 14-token message, 3 s after the last | 171 ms | 5 pairs ([`prefill_20261130`](../bench/ink2/prefill_20261130/README.md)); it was 499 ms before [`l6_prefill_20261130`](../bench/ink2/l6_prefill_20261130/README.md) |
 
 With DSpark at `auto`, greedy decode is 1.1–1.6x faster on code, corrections, reasoning and a long

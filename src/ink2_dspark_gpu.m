@@ -312,7 +312,7 @@ static void pack_matrices(Ink2DsparkGpu *s, size_t bytes) {
         for (int j = 0; j < SPARK_MATS; j++) {
             Ink2Mat w = {(const char *)mats[j]->w.b.contents + mats[j]->w.off, 30, mats[j]->rows, mats[j]->cols};
             if (!ink2_pack_fits(&w)) continue;
-            mats[j]->pack = (Packed){at, at + pad16(ink2_pack_head_bytes(&w))};
+            mats[j]->pack = (Packed){at, at + pad16(ink2_pack_head_bytes(&w)), false};
             char *base = s->packed.contents;
             ink2_pack(&w, (uint8_t *)base + mats[j]->pack.head, (uint32_t *)(void *)(base + mats[j]->pack.data));
             mats[j]->packed = true;
