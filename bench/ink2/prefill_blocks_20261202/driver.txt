@@ -1,0 +1,8 @@
+block  2048: 16384 tokens in 8 blocks, GPU  30.76 s,  532.7 tok/s; last logits the bits of the first run: True, max diff 0.00e+00
+block  4096: 16384 tokens in 4 blocks, GPU  29.72 s,  551.3 tok/s; last logits the bits of the first run: True, max diff 0.00e+00
+block  4096: 16384 tokens in 4 blocks, GPU  29.76 s,  550.6 tok/s; last logits the bits of the first run: True, max diff 0.00e+00
+block  2048: 16384 tokens in 8 blocks, GPU  30.80 s,  532.0 tok/s; last logits the bits of the first run: True, max diff 0.00e+00
+block  4096: 16384 tokens in 4 blocks, GPU  29.76 s,  550.5 tok/s; last logits the bits of the first run: True, max diff 0.00e+00
+block  8192: 16384 tokens in 2 blocks, GPU  29.74 s,  550.9 tok/s; last logits the bits of the first run: True, max diff 0.00e+00
+block  8192: 16384 tokens in 2 blocks, GPU  29.44 s,  556.6 tok/s; last logits the bits of the first run: True, max diff 0.00e+00
+block  4096: 16384 tokens in 4 blocks, GPU  29.88 s,  548.4 tok/s; last logits the bits of the first run: True, max diff 0.00e+00
