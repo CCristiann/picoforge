@@ -1170,6 +1170,65 @@ MATVEC12_KERNEL(ink2_matvec12_6, 6)
 MATVEC12_KERNEL(ink2_matvec12_7, 7)
 MATVEC12_KERNEL(ink2_matvec12_8, 8)
 
+/* ink2_matvec8 on the 8-bit model's weights (ink2_f8.h): a head byte per block of 32 and a code per
+ * weight, 8.25 bits instead of the 12.25 of ink2_matvec12. A code stands for an exact BF16 number,
+ * and the products and their order are those of ink2_matvec8 on the rounded BF16 weights, so the
+ * results are the same bits. A head of 0 means a block read from those weights (`raw`).
+ * A weight is k 2^(top - 132 - min(d, 2)), with k = 32 + m for d < 3 and m for d = 3: an integer
+ * times a power of two, an exact product; the sign goes on after it, so that -0 stays -0. */
+template <uint N>
+static inline void matvec_f8_impl(device const uchar *head, device const uint2 *codes, device const ushort *raw,
+                                  device const float *x, device float *y, constant MatArgs &a, uint tg, uint tid) {
+    uint lane = tid % 32, row = tg * 4 + tid / 32;
+    if (row >= a.rows) return;
+    device const uchar *h = head + ulong(row) * (a.cols / 32);
+    device const uint2 *d = codes + ulong(row) * (a.cols / 8);
+    float acc[N];
+    for (uint t = 0; t < N; t++) acc[t] = 0;
+    for (uint c = lane * 8; c < a.cols; c += 256) {
+        float4 w0, w1;
+        uint e = h[c / 32];
+        if (e) {
+            uint2 p = d[c / 8];
+            uint4 b0 = uint4(as_type<uchar4>(p.x)), b1 = uint4(as_type<uchar4>(p.y));
+            uint4 d0 = (b0 >> 5) & 3u, d1 = (b1 >> 5) & 3u;
+            uint4 k0 = (b0 & 31u) | (uint4(d0 != 3u) << 5), k1 = (b1 & 31u) | (uint4(d1 != 3u) << 5);
+            float4 p0 = as_type<float4>((e - 5u - min(d0, 2u)) << 23), p1 = as_type<float4>((e - 5u - min(d1, 2u)) << 23);
+            w0 = as_type<float4>(as_type<uint4>(float4(k0) * p0) | ((b0 & 0x80u) << 24));
+            w1 = as_type<float4>(as_type<uint4>(float4(k1) * p1) | ((b1 & 0x80u) << 24));
+        } else {
+            device const ushort4 *r = (device const ushort4 *)(raw + ulong(row) * a.cols + c);
+            w0 = as_type<float4>(uint4(r[0]) << 16);
+            w1 = as_type<float4>(uint4(r[1]) << 16);
+        }
+        for (uint t = 0; t < N; t++) {
+            device const float4 *xt = (device const float4 *)(x + ulong(t) * a.cols + c);
+            float4 x0 = xt[0], x1 = xt[1];
+            acc[t] += w0.x * x0.x + w0.y * x0.y + w0.z * x0.z + w0.w * x0.w
+                    + w1.x * x1.x + w1.y * x1.y + w1.z * x1.z + w1.w * x1.w;
+        }
+    }
+    for (uint t = 0; t < N; t++) {
+        float v = simd_sum(acc[t]);
+        if (lane == 0) y[ulong(t) * a.rows + row] = v;
+    }
+}
+#define MATVEC_F8_KERNEL(name, N)                                                                                   \
+kernel void name(device const uchar *head [[buffer(0)]], device const uint2 *codes [[buffer(1)]],                  \
+                 device const ushort *raw [[buffer(2)]], device const float *x [[buffer(3)]],                      \
+                 device float *y [[buffer(4)]], constant MatArgs &a [[buffer(5)]],                                 \
+                 uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {             \
+    matvec_f8_impl<N>(head, codes, raw, x, y, a, tg, tid);                                                         \
+}
+MATVEC_F8_KERNEL(ink2_matvec_f8, 1)
+MATVEC_F8_KERNEL(ink2_matvec_f8_2, 2)
+MATVEC_F8_KERNEL(ink2_matvec_f8_3, 3)
+MATVEC_F8_KERNEL(ink2_matvec_f8_4, 4)
+MATVEC_F8_KERNEL(ink2_matvec_f8_5, 5)
+MATVEC_F8_KERNEL(ink2_matvec_f8_6, 6)
+MATVEC_F8_KERNEL(ink2_matvec_f8_7, 7)
+MATVEC_F8_KERNEL(ink2_matvec_f8_8, 8)
+
 /* ------------------------------------------------------------------ router */
 
 struct RouterArgs { uint t, experts, k; float scale; };

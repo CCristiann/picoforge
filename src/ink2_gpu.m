@@ -17,11 +17,22 @@
 typedef struct { uint32_t type, rows, cols, k; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertArgs;
 typedef struct { uint32_t type, n, k, experts, tile_rows; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
 
+/* A matrix of the 8-bit model (Ink2Model.rounded) is packed as its codes, 8.25 bits a weight; the
+ * others as ink2_pack.h, 12.25. */
+static bool in_f8(const Ink2Model *m, const Ink2Mat *w) {
+    const char *d = w->data, *lo = (const char *)m->rounded;
+    return lo && d >= lo && d < lo + m->rounded_bytes;
+}
+static size_t head_bytes(const Ink2Mat *w) { return (size_t)w->rows * (w->cols / 32); }
+static size_t data_bytes(const Ink2Model *m, const Ink2Mat *w) {
+    return in_f8(m, w) ? (size_t)w->rows * w->cols : ink2_pack_data_bytes(w);
+}
+
 static size_t packed_bytes(const Ink2Model *m) {
     const Ink2Mat *mats[INK2_DENSE_MAX];
     size_t total = 0;
     for (size_t i = 0, n = ink2_model_dense(m, mats); i < n; i++)
-        if (ink2_pack_fits(mats[i])) total += pad16(ink2_pack_head_bytes(mats[i])) + pad16(ink2_pack_data_bytes(mats[i]));
+        if (ink2_pack_fits(mats[i])) total += pad16(head_bytes(mats[i])) + pad16(data_bytes(m, mats[i]));
     return total;
 }
 
@@ -35,10 +46,12 @@ static void pack_weights(Ink2Gpu *g, size_t bytes) {
     if (!g->pack || !g->pack_at || !packed) return;
     for (size_t i = 0; i < n; i++) {
         if (!ink2_pack_fits(mats[i])) continue;
-        Packed p = {at, at + pad16(ink2_pack_head_bytes(mats[i]))};
-        at = p.data + pad16(ink2_pack_data_bytes(mats[i]));
-        char *base = packed.contents;
-        ink2_pack(mats[i], (uint8_t *)base + p.head, (uint32_t *)(void *)(base + p.data));
+        Packed p = {at, at + pad16(head_bytes(mats[i])), in_f8(g->m, mats[i])};
+        at = p.data + pad16(data_bytes(g->m, mats[i]));
+        uint8_t *base = packed.contents;
+        /* the weights are already rounded: rounding them again changes nothing and gives their codes */
+        if (p.f8) ink2_f8_round(mats[i]->data, head_bytes(mats[i]), base + p.head, base + p.data, NULL);
+        else ink2_pack(mats[i], base + p.head, (uint32_t *)(void *)(base + p.data));
         g->pack[count++] = p;
         g->pack_at[mat_slot(g, mats[i])] = (uint16_t)count;
     }
@@ -590,7 +603,8 @@ static const char *const KERNELS[] = {
     "ink2_gemm16d", "ink2_gather", "ink2_gate_up_direct64", "ink2_gate_up_direct32", "ink2_gate_up_direct16",
     "ink2_gate_up_direct8", "ink2_down_direct64", "ink2_down_direct32", "ink2_down_direct16", "ink2_down_direct8",
     "ink2_matvec12", "ink2_matvec12_2", "ink2_matvec12_3", "ink2_matvec12_4", "ink2_matvec12_5", "ink2_matvec12_6",
-    "ink2_matvec12_7", "ink2_matvec12_8", "ink2_spark_mix", "ink2_spark_heads", "ink2_spark_rows", "ink2_spark_fill",
+    "ink2_matvec12_7", "ink2_matvec12_8", "ink2_matvec_f8", "ink2_matvec_f8_2", "ink2_matvec_f8_3", "ink2_matvec_f8_4",
+    "ink2_matvec_f8_5", "ink2_matvec_f8_6", "ink2_matvec_f8_7", "ink2_matvec_f8_8", "ink2_spark_mix", "ink2_spark_heads", "ink2_spark_rows", "ink2_spark_fill",
     "ink2_spark_attend", "ink2_spark_merge", "ink2_spark_gated", "ink2_spark_concat", "ink2_spark_state",
     "ink2_spark_transpose", "ink2_spark_pick", "ink2_spark_choose"};
 

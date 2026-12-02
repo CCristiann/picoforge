@@ -397,6 +397,15 @@ class RealDense8Tests(unittest.TestCase):
         _, last, _ = run_driver(ROOT / "build/ink2_forward", REAL, ids, 1, block=len(ids))
         err = np.abs(last[0] - ref[-1]).max()
         self.assertLess(err, 1e-3, f"prefill against the rounded reference: {err}")
+        # the 8-bit kernel is a lossless packing of the rounded weights: the bits of the BF16 kernel on them
+        os.environ["PICOFORGE_INK2_NO_PACK"] = "1"
+        self.addCleanup(os.environ.pop, "PICOFORGE_INK2_NO_PACK", None)
+        plain_kernel = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, gpu=True)
+        os.environ.pop("PICOFORGE_INK2_NO_PACK")
+        again = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, gpu=True)
+        for a, b in zip(again, plain_kernel): self.assertTrue(np.array_equal(a, b))
+        rows = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, rows=(3, 8, 5))
+        self.assertTrue(np.array_equal(rows[0], again[0]) and np.array_equal(rows[1], again[1]))
         print(f"dense8 G3: decode {np.abs(logits - ref[-keep:]).max():.2e}, prefill {err:.2e}, "
               f"rounded against original logits {np.abs(ref[-keep:] - plain).max():.2f}", file=sys.stderr)
 
