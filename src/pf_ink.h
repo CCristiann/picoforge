@@ -34,6 +34,8 @@ size_t pf_ink_position(const PfInk *);                 /* tokens the cache holds
 int pf_ink_state_write(PfInk *, FILE *);
 int pf_ink_state_read(PfInk *, FILE *);
 const Gguf *pf_ink_gguf(const PfInk *);
+/* PICOFORGE_INK2_DENSE8 made another model of the file: its saved states are not the file's. */
+bool pf_ink_dense8(const PfInk *);
 /* For one request: what it leaves out (negative) is Thinking Machines' T 1, top-p 1, no top-k. */
 void pf_ink_sampler(PfInk *, float temperature, float top_p, int top_k, float min_p);
 /* Prefill ids[held..upto) and sample nothing; false if stopped (between two blocks) or failed. A

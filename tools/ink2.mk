@@ -94,6 +94,7 @@ test-ink2: build/ink2_f8_round build/ink2/tiny.gguf build/ink2/tiny.dspark build
 
 test-ink2-model: build/ink2_forward build/ink2/ink2.metallib build/test_ink2_gpu_ops build/ink2_forward_asan pf pf-server
 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_forward.py RealG3Tests -v
+	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_forward.py RealDense8Tests -v
 	$(QW4_LOCK) build/test_ink2_gpu_ops models/Inkling-2-Mini/Inkling-2-Mini.gguf build/ink2/ink2.metallib
 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_server.py InklingServerTests -v
 	$(QW4_LOCK) env INK2_REAL=1 $(PYTHON) -I tests/test_ink2_chat.py RealChatTests -v

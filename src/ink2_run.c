@@ -272,6 +272,10 @@ static void chat_summary(void *ctx, FILE *f, bool color) {
              (double)r->m.g.file_size / 1073741824.0, c->layers, c->loop_start, c->loop_end - 1, c->loop_passes,
              r->m.n_steps, c->experts, nv && mx ? "NVFP4/MXFP8" : nv ? "NVFP4" : "MXFP8");
     chat_ui_row(f, color, "model", line);
+    if (r->m.rounded) {                                       /* PICOFORGE_INK2_DENSE8: say that this is another model */
+        snprintf(line, sizeof line, "dense matrices rounded to 8 bits (%.2f G weights): not the original model", (double)r->m.rounded_weights / 1e9);
+        chat_ui_row(f, color, "weights", line);
+    }
     if (r->use_cpu) snprintf(line, sizeof line, "not used (--cpu) · loaded in %.1f s", r->load_s);
     else {
         uint64_t used, budget;

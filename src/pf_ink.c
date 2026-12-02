@@ -552,6 +552,7 @@ int pf_ink_state_read(PfInk *k, FILE *f) {
     return ink2_gpu_state_read(k->gpu, f);
 }
 const Gguf *pf_ink_gguf(const PfInk *k) { return &k->m.g; }
+bool pf_ink_dense8(const PfInk *k) { return k->m.rounded != NULL; }
 
 void pf_ink_sampler(PfInk *k, float temperature, float top_p, int top_k, float min_p) {
     qw4_sampler_init(&k->sampler, temperature < 0 ? 1.0f : temperature, top_k < 0 ? 0 : (uint32_t)top_k,

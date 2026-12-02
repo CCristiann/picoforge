@@ -374,5 +374,31 @@ class RealG3Tests(unittest.TestCase):
         self.check("long_fp64", gpu=True)
 
 
+
+@unittest.skipUnless(os.environ.get("INK2_REAL") and REAL.exists() and (ROOT / "build/ink2_forward").exists(), "INK2_REAL=1 and the real checkpoint")
+class RealDense8Tests(unittest.TestCase):
+    """PICOFORGE_INK2_DENSE8=1 on the real weights: G3 against the reference of the rounded model
+    (the FP32 Python reference with dense8="1"), for the Metal decode and the prefill path."""
+    def test_g3_of_the_rounded_model(self):
+        import torch
+        import reference
+        torch.set_grad_enabled(False)
+        ids = np.load(ORACLE / "code.npz")["ids"].tolist()
+        ref = reference.forward(reference.Weights(REAL, dense8="1"), ids).numpy()
+        plain = np.load(ORACLE / "code.npz")["logits_last"]
+        keep = plain.shape[0]
+        self.assertGreater(np.abs(ref[-keep:] - plain).max(), 1e-2)             # another model
+        os.environ["PICOFORGE_INK2_DENSE8"] = "1"
+        self.addCleanup(os.environ.pop, "PICOFORGE_INK2_DENSE8", None)
+        argmax, logits, _ = run_driver(ROOT / "build/ink2_forward", REAL, ids, keep, gpu=True)
+        err = np.abs(logits - ref[-keep:]).max()
+        self.assertLess(err, 1e-3, f"Metal decode against the rounded reference: {err}")
+        np.testing.assert_array_equal(argmax, ref.argmax(-1))
+        _, last, _ = run_driver(ROOT / "build/ink2_forward", REAL, ids, 1, block=len(ids))
+        err = np.abs(last[0] - ref[-1]).max()
+        self.assertLess(err, 1e-3, f"prefill against the rounded reference: {err}")
+        print(f"dense8 G3: decode {np.abs(logits - ref[-keep:]).max():.2e}, prefill {err:.2e}, "
+              f"rounded against original logits {np.abs(ref[-keep:] - plain).max():.2f}", file=sys.stderr)
+
 if __name__ == "__main__":
     unittest.main()
