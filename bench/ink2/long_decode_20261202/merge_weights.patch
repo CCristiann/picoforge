@@ -1,0 +1,29 @@
+diff --git a/src/ink2.metal b/src/ink2.metal
+index de7d2d2c..93b61e06 100644
+--- a/src/ink2.metal
++++ b/src/ink2.metal
+@@ -1021,13 +1021,17 @@ kernel void ink2_attend_merge(device const float *part [[buffer(0)]], device con
+         float m = ph[s * (a.head_dim + 2)];
+         if (m != -INFINITY) total += ph[s * (a.head_dim + 2) + 1] * exp(m - mx);
+     }
+-    for (uint d = lane; d < a.head_dim; d += 32) {
+-        float o = 0.0f;
+-        for (uint s = 0; s < a.splits; s++) {
+-            float m = ph[s * (a.head_dim + 2)];
+-            if (m != -INFINITY) o += ph[s * (a.head_dim + 2) + 2 + d] * exp(m - mx);
+-        }
+-        float v = o / total;
++    /* a lane's dims are lane, lane + 32, ...: at most 4 (head_dim <= 128). A split's weight is
++     * computed once for them; each dim still adds the splits in order, so the sums are the same. */
++    float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    for (uint s = 0; s < a.splits; s++) {
++        float m = ph[s * (a.head_dim + 2)];
++        if (m == -INFINITY) continue;
++        float w = exp(m - mx);
++        for (uint j = 0, d = lane; d < a.head_dim; j++, d += 32) o[j] += ph[s * (a.head_dim + 2) + 2 + d] * w;
++    }
++    for (uint j = 0, d = lane; d < a.head_dim; j++, d += 32) {
++        float v = o[j] / total;
+         v *= 1.0f / (1.0f + exp(-gate[ulong(h) * a.head_dim + d]));
+         out[ulong(h) * a.head_dim + d] = v;
+     }

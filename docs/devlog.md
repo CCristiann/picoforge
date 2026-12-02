@@ -15,8 +15,12 @@ weights. The generated text I first compared was empty (the reasoning is hidden)
 nothing; the token ids did. One or two runs per size, not the protocol
 (`bench/ink2/long_decode_20261202`).
 
-**Next:** the merge kernel (1.9 ms at 31K, same bits possible); keys and values in 16 bits would
-halve what is left, with other results: the human decides.
+Negative: the merge kernel computed each split's weight once per dimension; computing it once per
+split, with the same bits, changed nothing in two alternating pairs (33.6 and 33.5 ms before, 34.5
+and 33.4 after), so the exponentials were not what its 1.9 ms of the profile are. Dropped, with the
+patch in the evidence.
+
+**Next:** keys and values in 16 bits would halve what is left, with other results: the human decides.
 
 ## Inkling: drafts copied from the context, a simulation (2026-12-02)
 

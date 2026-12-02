@@ -60,8 +60,12 @@ bound by its reads.
 
 ## Left
 
-- `ink2_attend_merge` computes each split's weight again for every dimension: 1.9 ms at 31K, and it
-  grows with the context. Keeping the weights would keep the bits.
+- **Negative: the merge kernel.** `ink2_attend_merge` computed each split's weight again for every
+  dimension, and its stage was 1.9 ms of the profiled token at 31K. With the weight computed once
+  per split (`merge_weights.patch`, the same bits on the real weights) nothing changes: 33.64 and
+  33.52 ms per token before, 34.48 and 33.45 after, in two pairs run in the order old, new, new, old
+  (`merge.txt`). The exponentials were not the cost, and where that stage's time goes is not known.
+  Dropped.
 - The reads are now close to the memory's speed, so what is left is their size. Keys and values in
   16 bits would halve them (about 4.5 ms at 31K, 9 at 61K), and change the results: to measure
   first, and the human's decision.
