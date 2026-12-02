@@ -2,6 +2,16 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: the decode attention's merge with 128 threads per head (2026-12-02)
+
+The merge of the attention's splits was 1.9 ms of a token at 31K tokens, and one weight per split
+instead of one per dimension had not helped. The cost was the shape of the work: 32 threads per head
+walked the splits three times, about 1000 reads in sequence each, and 24 threadgroups are too few
+for the GPU to hide the waits. With 128 threads per head, the splits' maxima and sums loaded once
+into threadgroup memory and a thread per dimension, a token takes 32.7 ms instead of 33.8 (3 of 3
+alternating pairs, 29.2 -> 30.2 tok/s). The sums keep their order, so logits and hidden states are
+identical on the real weights (`bench/ink2/merge_20261202`).
+
 ## Inkling: decode in long contexts, each key read once (2026-12-02)
 
 Decode had never been timed past 11K tokens. After a 31K-token prompt a token took 41.9 ms instead
