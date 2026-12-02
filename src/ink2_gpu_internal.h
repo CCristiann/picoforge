@@ -63,7 +63,7 @@ struct Ink2Gpu {
      * diagnostics. 0: the engine's own choice. PROFILE: GPU time per stage (kernel, and the weight
      * of a dense product) */
     uint32_t dense_tile, expert_tile, scores_min;    /* PICOFORGE_INK2_DENSE_TILE, _EXPERT_TILE, _SCORES_MIN */
-    bool timing, no_preencode;                       /* _TIMING, _NO_PREENCODE */
+    bool timing, no_preencode, no_shared_keys;       /* _TIMING, _NO_PREENCODE, _NO_SHARED_KEYS */
     bool profile;
     const char *weight;                          /* the last W() name, for the stage's label */
     NSMutableDictionary<NSString *, NSMutableArray<id<MTLCommandBuffer>> *> *stages;

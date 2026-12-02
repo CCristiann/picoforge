@@ -936,6 +936,76 @@ kernel void ink2_attend_split(device const float *q [[buffer(0)]], device const 
     }
 }
 
+/* ink2_attend_split for the DGROUP >= heads / kv_heads heads that share a key group: grid (kv_heads,
+ * splits). With one threadgroup per head each key and value row was loaded once per head (3 times
+ * in Inkling 2, where the reads are what a long context costs); here a lane loads a row once and
+ * runs every head's dot product and online softmax on it. Per head the operations and their order
+ * are those of ink2_attend_split, so `part` has the same bits. */
+#define DGROUP 4u
+kernel void ink2_attend_split_g(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
+                                device const float *vc [[buffer(2)]], device const float *rel [[buffer(3)]],
+                                device const ushort *bank [[buffer(4)]], device float *part [[buffer(5)]],
+                                constant AttnDecArgs &a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                                uint2 tid2 [[thread_position_in_threadgroup]]) {
+    threadgroup float sm[4 * DGROUP], sl[4 * DGROUP], so[4 * 128 * DGROUP], rs[16 * DGROUP];
+    uint tid = tid2.x, lane = tid % 32, sg = tid / 32, grp = tg.x, split = tg.y;
+    uint G = a.heads / a.kv_heads, h0 = grp * G, kv = a.kv_heads * a.head_dim;
+    uint lo = a.full ? 0 : (a.pos + 1 > a.window ? a.pos + 1 - a.window : 0);
+    uint k0 = lo + split * DSPLIT, k1 = min(a.pos + 1, k0 + DSPLIT);
+    if (tid < a.rel_dim)
+        for (uint g = 0; g < G; g++) rs[g * 16 + tid] = rel[ulong(h0 + g) * a.rel_dim + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint d = lane * 4;
+    bool have = d < a.head_dim;
+    float inv = 1.0f / sqrt(float(a.head_dim));
+    float4 qv[DGROUP], o[DGROUP];
+    float m[DGROUP], l[DGROUP];
+    for (uint g = 0; g < G; g++) {
+        qv[g] = have ? *(device const float4 *)(q + ulong(h0 + g) * a.head_dim + d) : float4(0.0f);
+        o[g] = float4(0.0f);
+        m[g] = -INFINITY;
+        l[g] = 0.0f;
+    }
+    for (uint p = k0 + sg; p < k1; p += 4) {
+        ulong row = ulong(p % a.cap) * kv + ulong(grp) * a.head_dim;
+        float4 kk = have ? *(device const float4 *)(kc + row + d) : float4(0.0f);
+        float4 vv = have ? *(device const float4 *)(vc + row + d) : float4(0.0f);
+        uint dist = a.pos - p;
+        bool near = dist < a.extent;
+        float bk = near && lane < a.rel_dim ? bf16(bank[ulong(lane) * a.extent + dist]) : 0.0f;
+        for (uint g = 0; g < G; g++) {
+            float s = simd_sum(dot(qv[g], kk)) * inv;
+            if (near) {
+                float b = lane < a.rel_dim ? rs[g * 16 + lane] * bk : 0.0f;
+                s += simd_sum(b);
+            }
+            float mn = max(m[g], s), sc = exp(m[g] - mn), e = exp(s - mn);
+            o[g] = o[g] * sc + e * vv;
+            l[g] = l[g] * sc + e;
+            m[g] = mn;
+        }
+    }
+    for (uint g = 0; g < G; g++) {
+        if (lane == 0) { sm[g * 4 + sg] = m[g]; sl[g * 4 + sg] = l[g]; }
+        if (have) *(threadgroup float4 *)(so + (g * 4 + sg) * 128 + d) = o[g];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    for (uint g = 0; g < G; g++) {                     /* merge the 4 simdgroups of each head */
+        threadgroup float *hm = sm + g * 4, *hl = sl + g * 4;
+        float mm = max(max(hm[0], hm[1]), max(hm[2], hm[3])), ll = 0.0f;
+        float4 oo = float4(0.0f);
+        for (uint i = 0; i < 4; i++) {
+            float w = hm[i] == -INFINITY ? 0.0f : exp(hm[i] - mm);
+            ll += hl[i] * w;
+            if (have) oo += *(threadgroup float4 *)(so + (g * 4 + i) * 128 + d) * w;
+        }
+        device float *dst = part + (ulong(h0 + g) * a.splits + split) * (a.head_dim + 2);
+        if (lane == 0) { dst[0] = mm; dst[1] = ll; }
+        if (have) *(device float4 *)(dst + 2 + d) = oo;
+    }
+}
+
 /* out[h] = the splits' outputs joined with the sink: max over the splits and the sink logit,
  * sum = exp(sink - max) + sum of l * exp(m - max); then times the sigmoid of the output gate (the
  * ink2_mul_sigmoid of the other attention paths). One threadgroup of 32 lanes per head. */

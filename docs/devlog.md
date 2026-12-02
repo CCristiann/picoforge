@@ -2,6 +2,36 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: decode in long contexts, each key read once (2026-12-02)
+
+Decode had never been timed past 11K tokens. After a 31K-token prompt a token took 41.9 ms instead
+of 23.4, and at 61K 58.3: 16.9 tok/s. The profile put all of it in the decode attention, 44% of
+the token at 31K. Its keys and values are 1.97 GB there, about 7 ms of reading, and the kernel took
+18. The cause was in its grid: one threadgroup per head, and the 24 heads share 8 key groups, so
+every row was loaded three times. `ink2_attend_split_g` takes a key group per threadgroup and runs
+its three heads on each row: 24.1 -> 29.0 tok/s at 31K, 16.9 -> 21.5 at 61K, nothing below 4K. The
+operations of each head are the old ones, and logits and hidden states are identical on the real
+weights. The generated text I first compared was empty (the reasoning is hidden), so it proved
+nothing; the token ids did. One or two runs per size, not the protocol
+(`bench/ink2/long_decode_20261202`).
+
+Negative: the merge kernel computed each split's weight once per dimension; computing it once per
+split, with the same bits, changed nothing in two alternating pairs (33.6 and 33.5 ms before, 34.5
+and 33.4 after), so the exponentials were not what its 1.9 ms of the profile are. Dropped, with the
+patch in the evidence.
+
+**Next:** keys and values in 16 bits would halve what is left, with other results: the human decides.
+
+## Inkling: drafts copied from the context, a simulation (2026-12-02)
+
+Would a draft that costs nothing, the tokens that followed the same suffix earlier in the context,
+beat DSpark where the model copies? A replay of the saved generations says: a little. In a copied
+answer almost every draft is kept (412 of 428) and lookup alone runs at 2.0-2.2x plain decoding. But
+DSpark already reaches 70-77 tok/s there, so lookup adds 14-21% on those spans and 1-12% over a whole
+generation. The ceiling is the 8-row pass (94 tok/s), where each row costs its experts. A copy must
+wait for 8 matching tokens, or it takes passes from DSpark (reasoning 57.8 -> 51.4 tok/s). Only four
+long texts, no real opencode session, nothing built (`bench/ink2/lookup_20261202`).
+
 ## Model names per family (2026-12-01)
 
 With Inkling next to the Qwen files, `-m q2` stopped working: the names no longer shared a first word,

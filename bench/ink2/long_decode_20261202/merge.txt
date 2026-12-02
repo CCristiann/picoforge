@@ -1,0 +1,4 @@
+m32_prev1  prompt  30726 tok, prefill  465.9 tok/s (GPU   65.7 s), decode  29.4 tok/s, GPU per token median  33.64 ms (p10 33.50, p90 33.75, n 63)
+m32_new1   prompt  30726 tok, prefill  450.7 tok/s (GPU   67.9 s), decode  28.5 tok/s, GPU per token median  34.48 ms (p10 34.13, p90 35.52, n 63)
+m32_new2   prompt  30726 tok, prefill  428.1 tok/s (GPU   71.5 s), decode  29.4 tok/s, GPU per token median  33.45 ms (p10 33.35, p90 34.02, n 63)
+m32_prev2  prompt  30726 tok, prefill  453.2 tok/s (GPU   67.5 s), decode  29.5 tok/s, GPU per token median  33.52 ms (p10 33.46, p90 33.62, n 63)
