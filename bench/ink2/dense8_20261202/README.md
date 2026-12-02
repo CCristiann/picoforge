@@ -117,5 +117,7 @@ the 63 single-token passes of each run. Alternating runs, not the 20-repetition 
 
 The first measurement has 510 positions from two files; the wider one 6138 from six, all from this
 repository (English prose, C, Python): no other language, no conversation. Sampled generations, long contexts and the agent's tool calls were not looked at. The DSpark drafter
-reads the original unembedding: with the 8-bit model its drafts are still verified, but how many are
-accepted was not measured. Saved states of the 8-bit model are kept apart from the original's.
+reads the original unembedding: with the 8-bit model its drafts are still verified, and the two work
+together (one code prompt, 300 greedy tokens, pf's own figures: 40.6 tok/s plain, 41.2 with drafts,
+45.8 with the 8-bit weights, 46.2 and 47.2 with both), but how many drafts are accepted was not
+counted. Saved states of the 8-bit model are kept apart from the original's.
