@@ -46,6 +46,7 @@ struct Ink2Gpu {
     id<MTLBuffer> packed;
     Packed *pack;
     uint16_t *pack_at;
+    id<MTLBuffer> rounded;                       /* the model's rounded matrices (Ink2Model.rounded), not copied */
     /* keeps the buffers ready for the GPU while in use (start_keepalive) */
     id residency;                                /* id<MTLResidencySet>, or nil */
     dispatch_queue_t keep_queue;
@@ -203,6 +204,9 @@ enum { DECODE_THREADS = 512 };
 /* Y[t] = W X[t] for the block's T rows: matvec when decoding, a Neural Accelerator GEMM for a prefill
  * block. Packed weights are read once for all the tokens; the other matrices (small) once for each. */
 static inline void lin(Enc *e, Buf w, const Ink2Mat *shape, Buf x, Buf y) {
+    const Ink2Model *model = e->g->m;                         /* a matrix of the 8-bit model is not in the file */
+    const char *data = shape->data, *lo = (const char *)model->rounded;
+    if (lo && data >= lo && data < lo + model->rounded_bytes) w = (Buf){e->g->rounded, (size_t)(data - lo)};
     if (decoding(e)) {
         static const char *const packed_kernel[INK2_ROWS] = {"ink2_matvec12", "ink2_matvec12_2", "ink2_matvec12_3",
             "ink2_matvec12_4", "ink2_matvec12_5", "ink2_matvec12_6", "ink2_matvec12_7", "ink2_matvec12_8"};

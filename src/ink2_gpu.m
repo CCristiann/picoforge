@@ -17,33 +17,18 @@
 typedef struct { uint32_t type, rows, cols, k; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertArgs;
 typedef struct { uint32_t type, n, k, experts, tile_rows; uint64_t expert_bytes; float gate_softcap, up_softcap; } ExpertGemmArgs;
 
-/* Every dense matrix of the model, to `out` (room for 22 per layer and the output). */
-static size_t dense_matrices(const Ink2Model *m, const Ink2Mat **out) {
-    size_t n = 0;
-    for (uint32_t i = 0; i < m->c.layers; i++) {
-        const Ink2Layer *y = &m->layer[i];
-        const Ink2Mat *one[] = {&y->q, &y->k, &y->v, &y->o, &y->gate, &y->rel, &y->sink, &y->router, &y->k_conv_proj, &y->v_conv_proj};
-        for (size_t j = 0; j < sizeof one / sizeof *one; j++) out[n++] = one[j];
-        for (int k = 0; k < INK2_CTRL_COUNT; k++) {
-            out[n++] = &y->ctrl_down[k]; out[n++] = &y->ctrl_forget[k]; out[n++] = &y->ctrl_gain[k];
-        }
-    }
-    out[n++] = &m->output;
-    return n;
-}
-
 static size_t packed_bytes(const Ink2Model *m) {
-    const Ink2Mat *mats[INK2_MAX_LAYERS * 22 + 1];
+    const Ink2Mat *mats[INK2_DENSE_MAX];
     size_t total = 0;
-    for (size_t i = 0, n = dense_matrices(m, mats); i < n; i++)
+    for (size_t i = 0, n = ink2_model_dense(m, mats); i < n; i++)
         if (ink2_pack_fits(mats[i])) total += pad16(ink2_pack_head_bytes(mats[i])) + pad16(ink2_pack_data_bytes(mats[i]));
     return total;
 }
 
 /* Fills g->packed; on no memory decode keeps using the BF16 weights. */
 static void pack_weights(Ink2Gpu *g, size_t bytes) {
-    const Ink2Mat *mats[INK2_MAX_LAYERS * 22 + 1];
-    size_t n = dense_matrices(g->m, mats), at = 0, count = 0;
+    const Ink2Mat *mats[INK2_DENSE_MAX];
+    size_t n = ink2_model_dense(g->m, mats), at = 0, count = 0;
     g->pack = calloc(n, sizeof *g->pack);
     g->pack_at = calloc(sizeof *g->m / sizeof(void *), sizeof *g->pack_at);
     id<MTLBuffer> packed = [g->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -627,6 +612,7 @@ static void start_keepalive(Ink2Gpu *g) {
         }
         for (id<MTLBuffer> b in @[g->act, g->kv, g->conv]) [set addAllocation:b];
         if (g->packed) [set addAllocation:g->packed];
+        if (g->rounded) [set addAllocation:g->rounded];
         [set commit];
         [g->queue addResidencySet:set];
         g->residency = set;
@@ -755,6 +741,11 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
             ink2_gpu_close(g);
             return fail(err, cap, "ink2 gpu: buffers");
         }
+        if (m->rounded) {                                 /* the 8-bit model's matrices, where the model keeps them */
+            g->rounded = [g->dev newBufferWithBytesNoCopy:m->rounded length:m->rounded_bytes options:MTLResourceStorageModeShared deallocator:nil];
+            if (!g->rounded) { ink2_gpu_close(g); return fail(err, cap, "ink2 gpu: the 8-bit weights"); }
+            need += (double)m->rounded_bytes;
+        }
         size_t pack = getenv("PICOFORGE_INK2_NO_PACK") ? 0 : packed_bytes(m);
         if (pack && need + (double)pack <= 0.85 * budget) {
             pack_weights(g, pack);
@@ -855,7 +846,7 @@ void ink2_gpu_close(Ink2Gpu *g) {
     free(g->k_off); free(g->v_off);
     for (int j = 0; j < 4; j++) free(g->conv_off[j]);
     g->act = nil; g->kv = nil; g->conv = nil; g->log = nil; g->visits = nil; g->ids = nil; g->tokens = nil; g->group = nil; g->order = nil; g->where = nil;
-    g->packed = nil;
+    g->packed = nil; g->rounded = nil;
     g->stages = nil; g->pipes = nil; g->queue = nil; g->dev = nil; g->next = nil;
     free(g);
 }

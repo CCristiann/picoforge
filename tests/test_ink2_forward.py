@@ -233,6 +233,43 @@ class TinyForwardTests(unittest.TestCase):
                 np.testing.assert_array_equal(again[2], whole[2])
 
 
+
+@unittest.skipUnless(TINY.exists() and (ROOT / "build/ink2_forward_asan").exists() and METALLIB.exists(), "tiny fixture, driver or library missing")
+class TinyDense8Tests(unittest.TestCase):
+    """PICOFORGE_INK2_DENSE8: the dense matrices rounded to 8 bits at load (src/ink2_f8.h), another
+    model. "all" rounds the fixture's small matrices too ("1" takes only those the packing takes,
+    and the fixture has none). Each engine must be as close to the rounded reference as it is to the
+    original one without the variable."""
+    def setUp(self):
+        import torch
+        torch.set_grad_enabled(False)
+        torch.manual_seed(3)
+        self.ids = torch.randint(0, 300, (40,)).tolist()
+        os.environ["PICOFORGE_INK2_DENSE8"] = "all"
+        self.addCleanup(os.environ.pop, "PICOFORGE_INK2_DENSE8", None)
+
+    def test_engines_match_the_rounded_reference(self):
+        import reference
+        ref = reference.forward(reference.Weights(TINY, dense8="all"), self.ids).numpy()
+        plain = reference.forward(reference.Weights(TINY), self.ids).numpy()
+        self.assertGreater(np.abs(ref - plain).max(), 1e-3)                    # the rounding changes the model
+        cpu = run_driver(ROOT / "build/ink2_forward_asan", TINY, self.ids, len(self.ids))
+        self.assertLess(np.abs(cpu[1] - ref).max(), 1e-4)
+        gpu = run_driver(ROOT / "build/ink2_forward_asan", TINY, self.ids, len(self.ids), gpu=True)
+        self.assertLess(np.abs(gpu[1] - cpu[1]).max(), 1e-4)
+        np.testing.assert_array_equal(gpu[0], cpu[0])
+        argmax, logits, _ = run_driver(ROOT / "build/ink2_forward_asan", TINY, self.ids, 1, block=40)
+        self.assertLess(np.abs(logits[0] - cpu[1][-1]).max(), 1e-4)            # the prefill path
+
+    def test_only_what_the_packing_takes(self):
+        """With "1" nothing of the fixture is rounded: the bits of a run without the variable."""
+        os.environ["PICOFORGE_INK2_DENSE8"] = "1"
+        one = run_driver(ROOT / "build/ink2_forward_asan", TINY, self.ids, len(self.ids), gpu=True)
+        os.environ.pop("PICOFORGE_INK2_DENSE8")
+        off = run_driver(ROOT / "build/ink2_forward_asan", TINY, self.ids, len(self.ids), gpu=True)
+        for a, b in zip(one, off): self.assertTrue(np.array_equal(a, b))
+
+
 @unittest.skipUnless(os.environ.get("INK2_REAL") == "1" and REAL.exists() and ORACLE.exists(),
                      "real-weight G3: INK2_REAL=1 under the GPU lock (make test-ink2-model)")
 class RealG3Tests(unittest.TestCase):

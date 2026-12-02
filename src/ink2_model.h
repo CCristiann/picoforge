@@ -33,7 +33,16 @@ typedef struct {
     size_t n_steps;
     float **owned;                                                  /* BF16 vectors widened at load */
     size_t n_owned;
+    /* PICOFORGE_INK2_DENSE8: the dense BF16 matrices rounded to 8 bits (ink2_f8.h), another model.
+     * Their Ink2Mat then point here, at BF16 weights like the file's, so every path reads them. */
+    uint16_t *rounded;                                              /* page-aligned */
+    size_t rounded_bytes;
+    uint64_t rounded_weights;
 } Ink2Model;
+
+enum { INK2_DENSE_MAX = INK2_MAX_LAYERS * 22 + 1 };
+/* Every dense matrix of the model, to `out` (room for INK2_DENSE_MAX). */
+size_t ink2_model_dense(const Ink2Model *m, const Ink2Mat **out);
 
 typedef struct {
     uint32_t n_ctx, pos;
