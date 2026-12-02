@@ -70,3 +70,35 @@ def mxfp8_to_blocks(values: np.ndarray, scale: np.ndarray) -> bytes:
 def mxfp8_blocks_decode(blob: bytes, n: int) -> np.ndarray:
     b = np.frombuffer(blob, dtype=np.uint8).reshape(n // 32, 33)
     return (_E4M3[b[:, 1:]] * np.exp2(b[:, :1].astype(np.float32) - 127)).reshape(n)
+
+
+def f8_value(top: np.ndarray, code: np.ndarray) -> np.ndarray:
+    """The BF16 bits of f5o2 codes in blocks with head `top` (src/ink2_f8.h); uint32 arrays."""
+    sign, d, m = (code >> 7) << 15, (code >> 5) & 3, code & 31
+    p = (m >= 2).astype(np.uint32) + (m >= 4) + (m >= 8) + (m >= 16)          # m = 2^p (1 + ...)
+    low = np.where(m == 0, 0, (top - 7 + p) << 7 | ((m << (7 - p)) & 127))
+    return sign | np.where(d < 3, (top - d) << 7 | m << 2, low)
+
+
+def f8_round(bits: np.ndarray):
+    """src/ink2_f8.c in numpy, with the same integer arithmetic: BF16 bits, a multiple of 32 of
+    them -> (the rounded BF16 bits, one head byte per block, one code per weight)."""
+    b = bits.reshape(-1, 32).astype(np.uint32)
+    sign, e, M = b >> 15, (b >> 7) & 255, 128 | (b & 127)
+    top = e.max(axis=1, keepdims=True)
+    stay = (top < 16) | (top == 255)
+    d = top - e                                                                 # uint32: never negative
+
+    def half_even(x, shift):
+        q, rest, half = x >> shift, x & ((1 << shift) - 1), 1 << (shift - 1)
+        return q + ((rest > half) | ((rest == half) & (q & 1 == 1)))
+
+    k = half_even(M, 2)                                                         # d <= 2: 6 significant bits
+    up = k == 64
+    near = np.where(up & (d > 0), d - 1, d) << 5 | (np.where(up, np.where(d > 0, 32, 63), k) - 32)
+    k = np.where(d < 16, half_even(M, np.clip(d, 3, 15)), 0)                    # the rest: steps of 2^(top - 134)
+    far = np.where(k == 32, 2 << 5, 3 << 5 | k)
+    code = sign << 7 | np.where(e == 0, 3 << 5, np.where(d <= 2, near, far))
+    out = np.where(stay, b, f8_value(top, code))
+    return out.astype(np.uint16).reshape(bits.shape), np.where(stay, 0, top).astype(np.uint8).reshape(-1), code.astype(np.uint8).reshape(bits.shape)
+
