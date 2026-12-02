@@ -1,0 +1,2 @@
+pf_4096    prompt  15342 tok, prefill  551.0 tok/s (GPU   27.7 s), decode  34.5 tok/s, GPU per token median  28.53 ms (p10 28.48, p90 28.59, n 63)
+pf_2048    prompt  15342 tok, prefill  524.1 tok/s (GPU   29.2 s), decode  34.3 tok/s, GPU per token median  28.62 ms (p10 28.54, p90 29.36, n 63)

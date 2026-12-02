@@ -373,14 +373,14 @@ static void convert(Conv *c, int32_t id) {
     else if (c->mode == THINK || c->mode == TEXT) emit(c, (const char *)b, len);
 }
 
-enum { BLOCK = 2048 };      /* one prefill block: a stop takes effect between two */
+/* one prefill block is the engine's largest (2048 tokens by default): a stop takes effect between two */
 
 /* ids[held..total) into the cache; false if stopped or failed (a failed block may have left half
  * its state behind: the cache starts over). *done counts the tokens that went in. */
 static bool prefill(PfInk *k, const int32_t *ids, size_t held, size_t total, float *logits, ProgressFn progress, void *ctx,
                     size_t *done) {
     for (*done = 0; held + *done < total && !qw4_stopped;) {
-        size_t left = total - held - *done, n = left < BLOCK ? left : BLOCK;
+        size_t left = total - held - *done, block = ink2_gpu_chunk(k->gpu), n = left < block ? left : block;
         if (ink2_gpu_forward(k->gpu, ids + held + *done, n, n == left ? logits : NULL, NULL,
                              k->spec ? ink2_spec_progress : NULL, k->spec)) {
             fprintf(stderr, "inkling: the prefill failed\n");

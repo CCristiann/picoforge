@@ -1,0 +1,3 @@
+GPU lock acquired: /Users/cristiancirje/Desktop/Dev/picoforge/.git/qwen4-gpu.lock
+src/ink2_spec.c: 255 positions, KL mean 0.0049, p90 0.0125, max 0.071; the same first token 98.4%; PPL 6.533 -> 6.476
+docs/USAGE.md: 255 positions, KL mean 0.0014, p90 0.0042, max 0.035; the same first token 98.4%; PPL 8.361 -> 8.351

@@ -679,7 +679,9 @@ int ink2_gpu_open(Ink2Gpu **out, const Ink2Model *m, const char *metallib, uint3
         g->n_ctx = n_ctx;
         /* prefill block size: 3668-token prompt, AC (2026-11-29): 256 -> 202 tok/s, 512 -> 246,
          * 1024 -> 285, 2048 -> 306 (more rows per expert tile); ~1 GB of activations and ~1 GB of
-         * sliding rings at 2048 */
+         * sliding rings at 2048. 4096 gives 3.5% more on 16K tokens (551 against 532 tok/s, the same
+         * bits) and 8192 no more than that, for twice the memory and a stop twice as late: not the
+         * default (bench/ink2/prefill_blocks_20261202) */
         const char *chunk = getenv("PICOFORGE_INK2_CHUNK");
         g->t_max = chunk ? (uint32_t)strtoul(chunk, NULL, 10) : 2048;
         if (g->t_max < 1) g->t_max = 1;
@@ -781,6 +783,7 @@ void ink2_gpu_reset(Ink2Gpu *g) {
 
 uint32_t ink2_gpu_position(const Ink2Gpu *g) { return g->pos; }
 uint32_t ink2_gpu_capacity(const Ink2Gpu *g) { return g->n_ctx; }
+uint32_t ink2_gpu_chunk(const Ink2Gpu *g) { return g->t_max; }
 
 /* ------------------------------------------------------------------ saved states */
 

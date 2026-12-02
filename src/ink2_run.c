@@ -31,7 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { BLOCK = 2048 };           /* ink2_gpu's prefill block: Ctrl+C and /power act between blocks */
+/* a prefill block is ink2_gpu's largest (ink2_gpu_chunk): Ctrl+C and /power act between blocks */
 
 typedef struct {
     Ink2Model m;
@@ -169,7 +169,7 @@ static size_t user_turn(Run *r, const char *user) {
 /* ids[held..total) into the cache; false if stopped (held says how far it got). Dies on a GPU error. */
 static bool prefill(Run *r, size_t total) {
     while (r->held < total && !qw4_stopped) {
-        size_t left = total - r->held, n = r->use_cpu ? 1 : left < BLOCK ? left : BLOCK;
+        size_t left = total - r->held, block = r->use_cpu ? 1 : ink2_gpu_chunk(r->gpu), n = left < block ? left : block;
         double t0 = qw4_now();
         if (r->use_cpu ? step(r, r->ids[r->held])
                        : ink2_gpu_forward(r->gpu, r->ids + r->held, n, n == left ? r->logits : NULL, NULL,
@@ -290,7 +290,7 @@ static void chat_summary(void *ctx, FILE *f, bool color) {
     if (r->spec) snprintf(drafts, sizeof drafts, r->draft < 0 ? "auto" : "%d", r->draft);
     snprintf(line, sizeof line, "context %s · DSpark drafts %s · thinking %s (effort %s%s) · power %d%% · prefill fp32, chunk %u",
              count, drafts, r->effort > 0 ? "on" : "off", e, r->show_think ? "" : ", hidden", r->power,
-             r->use_cpu ? 1 : r->n_ctx < BLOCK ? r->n_ctx : (uint32_t)BLOCK);
+             r->use_cpu ? 1 : ink2_gpu_chunk(r->gpu));
     chat_ui_row(f, color, "session", line);
     chat_ui_sampling(f, color, &r->sampler);
     chat_ui_hints(f, color);

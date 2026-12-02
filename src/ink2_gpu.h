@@ -16,6 +16,7 @@ void ink2_gpu_close(Ink2Gpu *g);
 void ink2_gpu_reset(Ink2Gpu *g);
 uint32_t ink2_gpu_position(const Ink2Gpu *g);
 uint32_t ink2_gpu_capacity(const Ink2Gpu *g);             /* the context it was opened with */
+uint32_t ink2_gpu_chunk(const Ink2Gpu *g);                /* the largest prefill block (PICOFORGE_INK2_CHUNK, default 2048) */
 /* The state after the tokens so far (the keys and values later tokens can read, the conv
  * histories), to continue from it later with the same model. The file does not depend on the
  * context or block size; read fails (and leaves an empty cache) if it is damaged or the context too

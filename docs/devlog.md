@@ -2,6 +2,26 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: float16 operands in the prefill, measured before building (2026-12-02)
+
+The largest lever left for the prefill is float16 operands on the Neural Accelerators (1.3 times on
+Qwen). After the float16 keys and values, its cost was measured first, by emulation: the reference
+with every product's activations rounded to float16 is at KL 0.0049 on code and 0.0014 on prose
+from the float32 one, with the same first token 98.4% of the time. That is the size of the cost
+that dropped the keys and values, and the prefill would then disagree with both the reference and
+the decode path. Not built; the human decides if the first read of long prompts is worth it
+(`bench/ink2/prefill_half_20261202`).
+
+## Inkling: prefill blocks of 4096, 3.5% and not the default (2026-12-02)
+
+An expert tile pays for its weights once, so larger blocks should be cheaper per token. They are, a
+little: 16K tokens at 551 tok/s in blocks of 4096 against 532 in blocks of 2048, with the same bits,
+and 8192 gives no more. The default stays 2048, for the memory (about 2.6 GB more, not measured) and
+because a stop acts between blocks. The measurement found a knob that did nothing: `pf` cut prompts
+in its own blocks of 2048 whatever `PICOFORGE_INK2_CHUNK` said, so the engine reserved larger blocks
+and never got one. The commands now ask the engine for its block size
+(`bench/ink2/prefill_blocks_20261202`).
+
 ## Inkling: float16 keys and values, a negative result (2026-12-02)
 
 After the grouped attention kernel, long-context decode reads its keys and values at about the
