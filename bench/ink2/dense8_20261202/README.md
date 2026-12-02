@@ -58,6 +58,25 @@ rows of the unembedding): i8 3.0e-5, **f5o2 5.4e-5**, f6o1 and f7o0 6.5e-5, f4o3
 The same as i8 within what 255 positions can tell. (A squared error 24 times larger gave mxfp8 only
 twice the KL, so KL here is not ruled by the size of the rounding alone.)
 
+## A wider measurement, with the engine (`wide_a.json`, `wide_b.json`)
+
+Once the engine ran both models, `quality_gpu.py` compared them on 6138 positions: the first 1024
+tokens of six files written after the model's release, teacher-forced through the Metal decode, the
+8-bit model against the original.
+
+| file | KL mean | KL p99 | KL max | top-1 | PPL (original -> 8-bit) |
+|---|---:|---:|---:|---:|---:|
+| `docs/USAGE.md` (prose) | 0.0047 | 0.043 | 0.33 | 97.3% | 7.174 -> 7.165 |
+| `bench/ink2/dspark_metal_20261130/README.md` (prose) | 0.0073 | 0.048 | 1.03 | 96.4% | 10.104 -> 10.035 |
+| `src/ink2_spec.c` (C) | 0.0112 | 0.140 | 0.52 | 95.8% | 3.529 -> 3.567 |
+| `src/ink2_dspark.c` (C) | 0.0040 | 0.063 | 0.15 | 98.5% | 1.679 -> 1.676 |
+| `bench/ink2/lookup_20261202/sim_lookup.py` (Python) | 0.0104 | 0.098 | 0.33 | 97.1% | 4.145 -> 4.200 |
+| `tests/test_ink2_f8.py` (Python) | 0.0072 | 0.114 | 0.27 | 97.8% | 2.360 -> 2.361 |
+| **all 6138 positions** | **0.0075** | | | **97.1%** | **4.017 -> 4.027 (+0.25%)** |
+
+The perplexity goes up in three files (by up to 1.3%, on code) and down in three. Over all of them
+it is 0.25% higher. One position in 6138 has a KL over 1.
+
 ## Speed (`speed.txt`, one `.log` per run)
 
 `PICOFORGE_INK2_DENSE8=1` rounds the 1.127 G weights at load; decode then reads their codes
@@ -95,7 +114,7 @@ the 63 single-token passes of each run. Alternating runs, not the 20-repetition 
 
 ## Limits
 
-510 positions from two files: enough to see that the change is small, not to give the perplexity
-change a sign. Sampled generations, long contexts and the agent's tool calls were not looked at. The DSpark drafter
+The first measurement has 510 positions from two files; the wider one 6138 from six, all from this
+repository (English prose, C, Python): no other language, no conversation. Sampled generations, long contexts and the agent's tool calls were not looked at. The DSpark drafter
 reads the original unembedding: with the 8-bit model its drafts are still verified, but how many are
 accepted was not measured. Saved states of the 8-bit model are kept apart from the original's.

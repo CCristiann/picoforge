@@ -20,8 +20,12 @@ the codes with a select was 0.5 ms slower than a product of an integer and a pow
 keeps its speed. It costs 2 GB more memory (the rounded BF16 copy the prefill reads), and its saved
 states are kept apart from the original model's (`bench/ink2/dense8_20261202`).
 
-**Next:** the human decides if and when it becomes more than an opt-in; before that, a wider quality
-measurement (sampled text, long contexts, tool calls). The prefill could read the codes and drop the
+A wider measurement with the engine itself, 6138 positions of six files: KL 0.0075, the same first
+token 97.1% of the time, perplexity 4.017 -> 4.027 (+0.25%; up to +1.3% on a code file, lower on
+three files).
+
+**Next:** the human decides if and when it becomes more than an opt-in (sampled text, long contexts
+and tool calls were not measured). The prefill could read the codes and drop the
 BF16 copy.
 
 ## Inkling: 8-bit dense weights, a first quality measurement (2026-12-02)
