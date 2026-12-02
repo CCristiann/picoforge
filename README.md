@@ -309,6 +309,7 @@ decoding and prompt processing precision.
 | `PICOFORGE_SESSIONS` | Folder for saved agent sessions |
 | `PICOFORGE_KV_CACHE` | Folder for server checkpoints |
 | `PICOFORGE_INK2_DRAFT` | DSpark mode for Inkling: `auto`, or from 0 (off) to 7 draft tokens |
+| `PICOFORGE_INK2_DENSE8` | `1` rounds Inkling's dense weights to 8 bits at load: faster decoding, a slightly different model (experimental) |
 
 Saved sessions and server checkpoints contain conversation data. Treat their folders as private.
 

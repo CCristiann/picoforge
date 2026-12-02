@@ -2,6 +2,28 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: an 8-bit model that the whole engine already runs (2026-12-02)
+
+The quality measurement said 8-bit dense weights cost little. Building them the obvious way, scaled
+int8 blocks, would have needed a new weight type in the reference, the CPU path, the prefill GEMMs
+and the decode matvec, and a mixed engine in between would have had no oracle. The way out was the
+choice of format. In f5o2 a block of 32 weights keeps its largest exponent, and a weight its sign, 2
+bits of exponent distance and 5 mantissa bits: on the real weights it loses 1.8 times what int8
+loses and a thirteenth of float8 E4M3, it measures the same quality as int8 (KL 0.006, the same
+first token 96.5-98%), and every value it can hold is an exact BF16 number. So
+`PICOFORGE_INK2_DENSE8=1` rounds the matrices at load into BF16 weights in memory, and everything
+that existed runs the rounded model unchanged: G3 against the rounded reference is 4.4e-5 in decode
+and 4.2e-5 in prefill. The fast kernel is then only a lossless packing of that model, and was
+checked the way the 12.25-bit one was, bit for bit against the BF16 kernel. Decode: 43.0 -> 49.1
+tok/s at a short context (5 of 5 alternating runs), 30.7 -> 33.7 after 31K tokens; a first decode of
+the codes with a select was 0.5 ms slower than a product of an integer and a power of two. Prefill
+keeps its speed. It costs 2 GB more memory (the rounded BF16 copy the prefill reads), and its saved
+states are kept apart from the original model's (`bench/ink2/dense8_20261202`).
+
+**Next:** the human decides if and when it becomes more than an opt-in; before that, a wider quality
+measurement (sampled text, long contexts, tool calls). The prefill could read the codes and drop the
+BF16 copy.
+
 ## Inkling: 8-bit dense weights, a first quality measurement (2026-12-02)
 
 The dense BF16 matrices are 2.69 of the ~4.5 GB a decoded token reads, and the lossless packing is
