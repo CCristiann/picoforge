@@ -2,6 +2,16 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: 8-bit dense weights, a first quality measurement (2026-12-02)
+
+The dense BF16 matrices are 2.69 of the ~4.5 GB a decoded token reads, and the lossless packing is
+near its end. In 8 bits they would be a third smaller: another model, so first the numbers. With the
+Python reference on the CPU, on 510 positions of text written after the model's release: blocks of
+32 signed bytes with a scale (as Q8_0) give KL 0.007, the same first token 97.5% of the time and a
+perplexity that moves by under 0.5%; float8 E4M3 blocks are a little worse (KL 0.011, 95%). Qwen's Q2
+against Q4 was KL 0.40 and 77%. The estimate is ~3.3 ms less per token, near 50 tok/s; no kernel
+exists yet, and the decision is the human's (`bench/ink2/dense8_20261202`).
+
 ## Inkling: the decode attention's merge with 128 threads per head (2026-12-02)
 
 The merge of the attention's splits was 1.9 ms of a token at 31K tokens, and one weight per split
