@@ -1,0 +1,3 @@
+reference 32 vs reference 16: KL mean 4.61e-03 max 7.42e-02, top-1 0.969, logits max diff 1.24e+01
+reference 16 vs engine 16:    KL mean 2.43e-04 max 4.43e-03, top-1 1.000, logits max diff 3.86e+00
+reference 32 vs engine 16:    KL mean 4.65e-03 max 7.15e-02, top-1 0.969, logits max diff 1.24e+01

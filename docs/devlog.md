@@ -2,6 +2,20 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: float16 keys and values, a negative result (2026-12-02)
+
+After the grouped attention kernel, long-context decode reads its keys and values at about the
+memory's speed, so the next step was to halve them. `PICOFORGE_INK2_KV16` rounded them to float16 on
+entering the cache, kept the float32 cache for the prefill kernels and gave decode a copy half the
+size with the same bits. 30.7 -> 33.0 tok/s after 31K tokens. Dropped all the same. The rounding
+moves the model as much as the 8-bit weights do (KL 0.002-0.008, the same first token 96-99%): the
+queries and keys are clipped at a norm of 22.6, the attention is sharp, and one part in 4000 on a key
+is not small. And it leaves the engine without an oracle: a key that differs in its last float32 bit
+between two engines rounds to different float16 values, so Metal is 1.33e-3 from its own reference
+after 33 tokens and its logits up to 3.9 away after 256. A side measurement worth keeping: the CPU
+path and Metal on the same model are at KL 8e-11, so a KL of 0.0075 is the rounding's own. The code
+is on `perf/ink2-kv16`, the patch and the numbers in `bench/ink2/kv16_20261202`.
+
 ## Inkling: an 8-bit model that the whole engine already runs (2026-12-02)
 
 The quality measurement said 8-bit dense weights cost little. Building them the obvious way, scaled

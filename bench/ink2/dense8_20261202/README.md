@@ -56,7 +56,8 @@ rows of the unembedding): i8 3.0e-5, **f5o2 5.4e-5**, f6o1 and f7o0 6.5e-5, f4o3
 | code | 0.0061 | 0.018 | 0.12 | 96.5% | 6.53 -> 6.57 |
 
 The same as i8 within what 255 positions can tell. (A squared error 24 times larger gave mxfp8 only
-twice the KL, so KL here is not ruled by the size of the rounding alone.)
+twice the KL, so KL here is not ruled by the size of the rounding alone. It is not noise either: two
+engines on the same model are at KL 8e-11, `../kv16_20261202/floor.txt`.)
 
 ## A wider measurement, with the engine (`wide_a.json`, `wide_b.json`)
 

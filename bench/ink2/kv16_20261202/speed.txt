@@ -1,0 +1,3 @@
+k_o32      prompt  30726 tok, prefill  473.1 tok/s (GPU   64.8 s), decode  30.7 tok/s, GPU per token median  32.12 ms (p10 32.07, p90 32.17, n 63)
+k_k32      prompt  30726 tok, prefill  486.1 tok/s (GPU   63.0 s), decode  33.0 tok/s, GPU per token median  29.88 ms (p10 29.86, p90 29.92, n 63)
+k_ks       prompt     24 tok, prefill   69.3 tok/s (GPU    0.2 s), decode  43.0 tok/s, GPU per token median  22.83 ms (p10 22.57, p90 23.07, n 63)
