@@ -64,6 +64,7 @@ struct Ink2Gpu {
      * of a dense product) */
     uint32_t dense_tile, expert_tile, scores_min;    /* PICOFORGE_INK2_DENSE_TILE, _EXPERT_TILE, _SCORES_MIN */
     bool timing, no_preencode, no_shared_keys;       /* _TIMING, _NO_PREENCODE, _NO_SHARED_KEYS */
+    bool no_wide_merge;                              /* _NARROW_MERGE */
     bool profile;
     const char *weight;                          /* the last W() name, for the stage's label */
     NSMutableDictionary<NSString *, NSMutableArray<id<MTLCommandBuffer>> *> *stages;

@@ -1,0 +1,8 @@
+o32_1.log  prompt  30726 tok, prefill  476.8 tok/s (GPU   64.3 s), decode  29.1 tok/s, GPU per token median  33.88 ms (p10 33.78, p90 34.13, n 63)
+n32_1.log  prompt  30726 tok, prefill  471.9 tok/s (GPU   64.9 s), decode  30.2 tok/s, GPU per token median  32.72 ms (p10 32.65, p90 32.80, n 63)
+n32_2.log  prompt  30726 tok, prefill  467.5 tok/s (GPU   65.6 s), decode  30.2 tok/s, GPU per token median  32.68 ms (p10 32.61, p90 33.03, n 63)
+o32_2.log  prompt  30726 tok, prefill  452.1 tok/s (GPU   67.7 s), decode  29.2 tok/s, GPU per token median  33.82 ms (p10 33.66, p90 34.01, n 63)
+o32_3.log  prompt  30726 tok, prefill  452.8 tok/s (GPU   67.7 s), decode  29.2 tok/s, GPU per token median  33.83 ms (p10 33.74, p90 34.09, n 63)
+n32_3.log  prompt  30726 tok, prefill  446.1 tok/s (GPU   68.7 s), decode  30.3 tok/s, GPU per token median  32.60 ms (p10 32.54, p90 32.80, n 63)
+nshort_1.log prompt     24 tok, prefill   71.2 tok/s (GPU    0.2 s), decode  42.3 tok/s, GPU per token median  23.23 ms (p10 22.83, p90 23.60, n 63)
+oshort_1.log prompt     24 tok, prefill   78.9 tok/s (GPU    0.2 s), decode  42.2 tok/s, GPU per token median  23.28 ms (p10 22.93, p90 23.64, n 63)

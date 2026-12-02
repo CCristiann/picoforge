@@ -1033,6 +1033,52 @@ kernel void ink2_attend_merge(device const float *part [[buffer(0)]], device con
     }
 }
 
+/* ink2_attend_merge with 128 threads per head and the splits' maxima, sums and weights in
+ * threadgroup memory, for up to MSPLIT splits. With 32 lanes per head, each lane walked the splits
+ * three times with ~1000 dependent-latency reads at 31K tokens, and 24 threadgroups could not hide
+ * them. Here the splits' (max, sum) are loaded once in parallel; the max is a tree (order-free, the
+ * same value); each split's weight exp(m - max) is computed once; the total and every dim's output
+ * still add the splits in order 0, 1, ..., with the expressions of ink2_attend_merge, so `out` has
+ * the same bits. A thread takes the dims tid, tid + 128, ...: one split's dims are contiguous. */
+#define MSPLIT 1024u
+kernel void ink2_attend_merge_w(device const float *part [[buffer(0)]], device const float *sink [[buffer(1)]],
+                                device float *out [[buffer(2)]], device const float *gate [[buffer(3)]],
+                                constant AttnDecArgs &a [[buffer(4)]],
+                                uint h [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup float sm[MSPLIT], sl[MSPLIT], sw[MSPLIT], red[4];
+    threadgroup float st[1];                        /* the total, from thread 0 */
+    device const float *ph = part + ulong(h) * a.splits * (a.head_dim + 2);
+    float mx = sink[h];
+    for (uint s = tid; s < a.splits; s += 128) {
+        float m = ph[s * (a.head_dim + 2)];
+        sm[s] = m;
+        sl[s] = ph[s * (a.head_dim + 2) + 1];
+        mx = max(mx, m);
+    }
+    mx = simd_max(mx);
+    if (tid % 32 == 0) red[tid / 32] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = max(max(red[0], red[1]), max(red[2], red[3]));
+    for (uint s = tid; s < a.splits; s += 128) sw[s] = exp(sm[s] - mx);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = exp(sink[h] - mx);
+        for (uint s = 0; s < a.splits; s++)
+            if (sm[s] != -INFINITY) total += sl[s] * sw[s];
+        st[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = st[0];
+    for (uint d = tid; d < a.head_dim; d += 128) {
+        float o = 0.0f;
+        for (uint s = 0; s < a.splits; s++)
+            if (sm[s] != -INFINITY) o += ph[s * (a.head_dim + 2) + 2 + d] * sw[s];
+        float v = o / total;
+        v *= 1.0f / (1.0f + exp(-gate[ulong(h) * a.head_dim + d]));
+        out[ulong(h) * a.head_dim + d] = v;
+    }
+}
+
 /* ------------------------------------------------------------------ decode: wide matvec */
 
 /* y[r] = sum_c W[r, c] x[c] with 4 rows per threadgroup (one per simdgroup); each lane takes 8
