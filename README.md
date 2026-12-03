@@ -9,7 +9,7 @@ dependencies. Each supported architecture has its own implementation and Metal k
 against an independent reference. Python is used only for model conversion, tests and development
 tools.
 
-![picoforge at a glance: what it is, the supported models, the features and the performance on an M5 Pro](docs/overview.svg)
+![picoforge at a glance: what it is, the supported models, the features and the performance on an M5 Pro](docs/picoforge-overview.svg)
 
 ## Features
 
