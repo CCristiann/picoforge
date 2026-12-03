@@ -11,26 +11,6 @@ tools.
 
 ![picoforge at a glance: what it is, the supported models, the features and the performance on an M5 Pro](docs/overview.svg)
 
-## Contents
-
-* [Features](#features)
-* [Supported models](#supported-models)
-* [Requirements](#requirements)
-* [Installation](#installation)
-* [Model setup](#model-setup)
-* [Usage](#usage)
-* [Configuration](#configuration)
-* [Performance](#performance)
-* [How it works](#how-it-works)
-* [Correctness and testing](#correctness-and-testing)
-* [Project structure](#project-structure)
-* [Limitations](#limitations)
-* [Troubleshooting](#troubleshooting)
-* [Documentation](#documentation)
-* [Contributing](#contributing)
-* [License](#license)
-* [Credits](#credits)
-
 ## Features
 
 * **Prompt processing on the Neural Accelerators.** Large matrix products run on the M5 GPU Neural
