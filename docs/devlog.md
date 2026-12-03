@@ -2,6 +2,22 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Inkling: DSpark drafts by default, and three decisions (2026-12-03)
+
+Three questions were left to the human after the last round, and are now answered.
+**DSpark is the default.** With `MODEL.dspark` beside the model, `pf`, `pf-agent` and `pf-server`
+draft in the `auto` mode without being asked; `PICOFORGE_INK2_DRAFT=0` (or `--draft 0`) turns it
+off. The reason it can be a default: a draft changes the speed and never the tokens, and `auto`
+drafts only where the measured times say it pays (1.1-1.6x on code and reasoning, 0.97-1.02x in
+chat). It costs 1.5 GiB. Without the file nothing changes and nothing is printed; only someone who
+asked for drafts is told that the file is missing.
+**The 8-bit dense weights stay an option.** They are another model, measured only on this
+repository's text, and the speed without them is enough for now.
+**Float16 operands in the prefill are not built**: no oracle, and a prefill that would disagree with
+the decode path.
+Checked on the fixture with the variable unset, set to 0, and with the file missing; `make
+test-ink2` runs the chat and the server in the default mode too.
+
 ## Inkling: float16 operands in the prefill, measured before building (2026-12-02)
 
 The largest lever left for the prefill is float16 operands on the Neural Accelerators (1.3 times on

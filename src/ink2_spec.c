@@ -186,8 +186,7 @@ int ink2_spec_open_with(Ink2Spec **out, const Ink2Model *m, Ink2Gpu *g, Ink2Draf
 }
 
 int ink2_spec_depth(const char *value) {
-    if (!value || !*value) return 0;
-    if (!strcmp(value, "auto")) return -1;
+    if (!value || !*value || !strcmp(value, "auto")) return -1;
     return value[0] >= '0' && value[0] <= '0' + INK2_SPEC_MAX && !value[1] ? value[0] - '0' : -2;
 }
 

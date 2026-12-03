@@ -9,6 +9,8 @@ dependencies. Each supported architecture has its own implementation and Metal k
 against an independent reference. Python is used only for model conversion, tests and development
 tools.
 
+![How picoforge works: the prompt is read in one pass, then the answer is written one token at a time](docs/overview.svg)
+
 ## Contents
 
 * [Features](#features)
@@ -35,8 +37,8 @@ tools.
   Accelerators through Metal 4 TensorOps.
 * **Models larger than memory.** Qwen's n-gram tables are read from the SSD. Its Q4 version also
   streams expert weights from the SSD.
-* **Speculative decoding.** Qwen uses its built-in multi-token prediction layer. Inkling can use its
-  DSpark draft model. With greedy decoding, the output is identical with and without drafts.
+* **Speculative decoding.** Qwen uses its built-in multi-token prediction layer. Inkling uses its
+  DSpark draft model when it is installed. The output is identical with and without drafts.
 * **Terminal chat.** Conversations with several turns, reasoning controls, and a display of speed
   and context use.
 * **Coding agent.** File, shell and web tools, with approval before it changes a file, runs a
@@ -144,7 +146,8 @@ which also cover Code10. Only picoforge is known to support this file layout.
    tools/venv/bin/python -I tools/ink2/convert.py models/Inkling-2-Mini
    ```
 
-3. Optionally, convert the DSpark draft model, which adds 0.64 GB on disk:
+3. Convert the DSpark draft model, which adds 0.64 GB on disk. This step is optional: without it
+   Inkling runs without drafts.
 
    ```sh
    tools/venv/bin/python -I tools/ink2/convert_dspark.py models/Inkling-2-Mini
@@ -259,14 +262,33 @@ authentication, network access and caching.
 
 ### DSpark for Inkling
 
-DSpark is off by default. After converting it, enable it when you start a program:
+DSpark is Inkling's draft model. It proposes the next few tokens, and Inkling checks them in one
+pass, so the text is the same with it and without. Once converted, it is used automatically: the
+`auto` mode drafts only where drafting saves time. In our tests it sped up decoding for code and
+reasoning and made little difference in chat. It uses about 1.5 GiB more memory.
+
+To turn it off, or to always draft a fixed number of tokens:
 
 ```sh
-PICOFORGE_INK2_DRAFT=auto ./pf -m ink
+PICOFORGE_INK2_DRAFT=0 ./pf -m ink
+PICOFORGE_INK2_DRAFT=3 ./pf -m ink
 ```
 
-The same variable works with `pf-agent` and `pf-server`. In our tests, DSpark sped up decoding for
-code and reasoning and made little difference in chat. It uses about 1.5 GiB more memory.
+The same variable works with `pf-agent` and `pf-server`.
+
+### 8-bit dense weights for Inkling
+
+Inkling's dense weights can be rounded to 8 bits when the model loads:
+
+```sh
+PICOFORGE_INK2_DENSE8=1 ./pf -m ink
+```
+
+Decoding is about 14% faster, because each token reads fewer bytes. This is a slightly different
+model, so it is off by default: on 6138 positions of text it chose the same next token as the
+original 97.1% of the time, and its perplexity was 0.25% higher. It uses about 2 GiB more memory,
+and its saved states are kept apart from the original model's. `pf` shows a `weights` line when it
+is on.
 
 ### Benchmarks
 
@@ -308,8 +330,9 @@ decoding and prompt processing precision.
 | `PICOFORGE_SYSTEM` | System prompt for `pf` |
 | `PICOFORGE_SESSIONS` | Folder for saved agent sessions |
 | `PICOFORGE_KV_CACHE` | Folder for server checkpoints |
-| `PICOFORGE_INK2_DRAFT` | DSpark mode for Inkling: `auto`, or from 0 (off) to 7 draft tokens |
+| `PICOFORGE_INK2_DRAFT` | DSpark mode for Inkling: `auto` (the default when DSpark is installed), or from 0 (off) to 7 draft tokens |
 | `PICOFORGE_INK2_DENSE8` | `1` rounds Inkling's dense weights to 8 bits at load: faster decoding, a slightly different model (experimental) |
+| `PICOFORGE_INK2_CHUNK` | Tokens in one prefill block for Inkling (default 2048). 4096 reads long prompts about 3.5% faster and uses more memory |
 
 Saved sessions and server checkpoints contain conversation data. Treat their folders as private.
 

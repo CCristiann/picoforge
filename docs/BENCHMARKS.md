@@ -154,7 +154,8 @@ The Q2 file against DwarfStar `fc80bd6`, on the same file and machine: paired ru
 
 ### Inkling 2 Mini
 
-Alternating pairs, not the 20-run protocol, which is still to do.
+Alternating pairs, not the 20-run protocol, which is still to do. The rows below are without DSpark
+drafts (`PICOFORGE_INK2_DRAFT=0`).
 
 | | | how it was measured |
 |---|---:|---|
@@ -167,6 +168,7 @@ Alternating pairs, not the 20-run protocol, which is still to do.
 | Decode with 8-bit dense weights (`PICOFORGE_INK2_DENSE8=1`, another model) | 49.1 tok/s short, 33.7 after 31K tokens | 5 and 1 pairs ([`dense8_20261202`](../bench/ink2/dense8_20261202/README.md)); the original in the same runs: 43.0 and 30.7 |
 | Prefill of a 14-token message, 3 s after the last | 171 ms | 5 pairs ([`prefill_20261130`](../bench/ink2/prefill_20261130/README.md)); it was 499 ms before [`l6_prefill_20261130`](../bench/ink2/l6_prefill_20261130/README.md) |
 
-With DSpark at `auto`, greedy decode is 1.1–1.6x faster on code, corrections, reasoning and a long
-prompt, and about the same in chat and a story (0.97–1.02x): 2 pairs
+With DSpark at `auto`, the default since 2026-12-03 when `MODEL.dspark` is installed, greedy decode
+is 1.1–1.6x faster on code, corrections, reasoning and a long prompt, and about the same in chat
+and a story (0.97–1.02x): 2 pairs
 ([`dspark_metal_20261130`](../bench/ink2/dspark_metal_20261130/README.md)).

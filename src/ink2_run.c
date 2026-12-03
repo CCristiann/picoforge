@@ -39,6 +39,7 @@ typedef struct {
     Ink2Gpu *gpu;
     Ink2Spec *spec;              /* speculative decoding with DSpark; NULL: plain */
     int draft;                   /* --draft (ink2_spec_depth); 0: off */
+    bool draft_asked;            /* --draft or PICOFORGE_INK2_DRAFT was given */
     Ink2State cpu;               /* --cpu: the C path instead of Metal */
     int use_cpu;
     const char *metallib, *path, *ids_path;
@@ -71,9 +72,13 @@ static int open_engine(Run *r, uint32_t n_ctx, char *err, size_t cap) {
         ink2_gpu_close(r->gpu);
         r->gpu = NULL;
         if (ink2_gpu_open(&r->gpu, &r->m, r->metallib, n_ctx, err, cap)) return -1;
-        char why[256] = "there is no .dspark file beside the model";
-        if (r->draft && (ink2_spec_open(&r->spec, &r->m, r->gpu, r->path, r->draft, why, sizeof why) || !r->spec))
+        /* drafts are the default when the model has its .dspark file: only one who asked for them is
+         * told that it is missing */
+        char why[256] = "";
+        if (r->draft && ink2_spec_open(&r->spec, &r->m, r->gpu, r->path, r->draft, why, sizeof why))
             fprintf(stderr, "picoforge: no drafts: %s\n", why);
+        else if (r->draft && !r->spec && r->draft_asked)
+            fprintf(stderr, "picoforge: no drafts: there is no .dspark file beside the model\n");
         return 0;
     }
     ink2_state_free(&r->cpu, &r->m);
@@ -423,7 +428,7 @@ int ink2_cli(int argc, char **argv) {
         else if (!strcmp(o, "-h") || !strcmp(o, "--help")) {
             puts("Inkling 2 (inkling2_loop) options: -p TEXT  -c CTX  -n N  --effort 0..0.99  --temp T  --top-p P\n"
                  "  --top-k K  --seed S  --think / --no-think (show or hide the reasoning)  --power 1..100  --cpu\n"
-                 "  --draft auto|0..7 (speculative decoding with MODEL.dspark: the same text; default off)\n"
+                 "  --draft auto|0..7 (speculative decoding with MODEL.dspark: the same text; default auto, 0 turns it off)\n"
                  "  --metallib FILE  --token-ids FILE\n"
                  "Without -p, the chat (/help inside).");
             return 0;
@@ -433,6 +438,7 @@ int ink2_cli(int argc, char **argv) {
     if (!(r.effort >= 0 && r.effort <= 0.99f)) die("pf: --effort must be in 0..0.99");
     if (r.power < 1 || r.power > 100) die("pf: --power must be in 1..100");
     if (r.n_ctx < 64) die("pf: context too small");
+    r.draft_asked = draft && *draft;
     if ((r.draft = ink2_spec_depth(draft)) < -1) die("pf: --draft must be auto or 0..%d", INK2_SPEC_MAX);
     r.on_effort = r.effort > 0 ? r.effort : 0.9f;
     if (prompt && !r.max_new) r.max_new = 8192;             /* the chat: until it stops or the context is full */

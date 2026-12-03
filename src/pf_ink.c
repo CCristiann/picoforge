@@ -81,11 +81,14 @@ PfInk *pf_ink_open(const char *model_path, const char *qwen4_metallib, uint32_t 
     if (ink2_tokenizer_load(&k->m.g, &k->tok, err, sizeof err)) die("%s", err);
     char lib[4096];
     if (ink2_gpu_open(&k->gpu, &k->m, metallib_path(qwen4_metallib, lib, sizeof lib), context, err, sizeof err)) die("%s", err);
-    int draft = ink2_spec_depth(getenv("PICOFORGE_INK2_DRAFT"));
+    const char *asked = getenv("PICOFORGE_INK2_DRAFT");       /* unset: auto, if the model has its .dspark file */
+    int draft = ink2_spec_depth(asked);
     if (draft < -1) die("PICOFORGE_INK2_DRAFT must be auto or 0..%d", INK2_SPEC_MAX);
-    snprintf(err, sizeof err, "there is no .dspark file beside the model");
-    if (draft && (ink2_spec_open(&k->spec, &k->m, k->gpu, model_path, draft, err, sizeof err) || !k->spec))
+    err[0] = 0;
+    if (draft && ink2_spec_open(&k->spec, &k->m, k->gpu, model_path, draft, err, sizeof err))
         fprintf(stderr, "inkling: no drafts: %s\n", err);
+    else if (draft && !k->spec && asked && *asked)
+        fprintf(stderr, "inkling: no drafts: there is no .dspark file beside the model\n");
     /* Thinking Machines' recommendation is T 1, top-p 1, no top-k (the sampler caps it at 256);
      * temperature 0 keeps greedy for tests. */
     qw4_sampler_init(&k->sampler, temperature > 0 ? 1.0f : 0.0f, QW4_SAMPLE_MAX_K, 1.0f, 0.0f, (uint64_t)time(NULL));
