@@ -87,7 +87,7 @@ test-ink2: build/ink2_f8_round build/ink2/tiny.gguf build/ink2/tiny.dspark build
 	@$(PYTHON) -I tests/test_ink2_forward.py
 	@$(QW4_LOCK) build/test_ink2_gpu_ops build/ink2/tiny.gguf build/ink2/ink2.metallib > /dev/null
 	@$(QW4_LOCK) build/test_ink2_spec build/ink2/tiny.gguf build/ink2/ink2.metallib > /dev/null
-	@for d in 0 3 auto; do \
+	@for d in 0 3 auto ""; do \
 		$(QW4_LOCK) env PICOFORGE_INK2_DRAFT=$$d $(PYTHON) -I tests/test_ink2_chat.py && \
 		$(QW4_LOCK) env PICOFORGE_INK2_DRAFT=$$d $(PYTHON) -I tests/test_ink2_server.py || exit 1; \
 	done

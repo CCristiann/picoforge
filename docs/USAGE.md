@@ -44,11 +44,14 @@ Run one process at a time: wired GPU memory takes about 1.5 s to be released aft
 - With the 32K context of `pf` it uses about 23 GiB of GPU memory.
 - Text only. `pf-server` keeps its checkpoints on disk as for Qwen; `pf-agent` has no saved sessions
   or compaction with it yet.
-- **DSpark**, the checkpoint's draft model, is optional and off by default.
-  `tools/ink2/convert_dspark.py` writes it once (0.64 GB), and it takes 1.5 GiB more memory when on.
-  `--draft auto` (or `1` to `7` drafts, always) turns it on in `pf`;
-  `PICOFORGE_INK2_DRAFT=auto` does it in `pf`, `pf-agent` and `pf-server`. The text is the same with
-  it and without. Speeds: [Benchmarks](BENCHMARKS.md#inkling-2-mini).
+- **DSpark**, the checkpoint's draft model, is optional. `tools/ink2/convert_dspark.py` writes it
+  once (0.64 GB). When the file is there it is used, in the `auto` mode, which drafts only where it
+  saves time; it takes 1.5 GiB more memory. `--draft 0` turns it off in `pf` (`1` to `7`: always
+  that many drafts); `PICOFORGE_INK2_DRAFT` does the same in `pf`, `pf-agent` and `pf-server`. The
+  text is the same with it and without. Speeds: [Benchmarks](BENCHMARKS.md#inkling-2-mini).
+- **8-bit dense weights** are an option, off by default: `PICOFORGE_INK2_DENSE8=1` rounds them at
+  load. Decode is about 14% faster and the model is slightly different (the same next token 97.1%
+  of the time, perplexity +0.25%); 2 GiB more memory.
 
 ## Options
 

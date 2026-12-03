@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" width="1200" height="800" role="img" aria-labelledby="t d">
+  <title id="t">How picoforge works</title>
+  <desc id="d">A hand-drawn diagram. A prompt enters a MacBook. The engine reads it in one pass (prefill), then writes the answer one token at a time (decode); each token reads about 4.5 GB of weights, so memory speed sets the limit. Four notes list what makes it fast: compact weights, speculative decoding, efficient GPU kernels and verified results.</desc>
+  <defs>
+    <filter id="wobble" x="-5%" y="-5%" width="110%" height="110%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.018" numOctaves="2" seed="7" result="n"/>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="5"/>
+    </filter>
+    <marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M1 1 L11 6 L1 11" fill="none" stroke="#2b2b2b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      text { font-family: "Bradley Hand", "Segoe Print", "Comic Sans MS", "Chalkboard SE", cursive; fill: #2b2b2b; }
+      .h1 { font-size: 46px; font-weight: 700; }
+      .h2 { font-size: 27px; font-weight: 700; }
+      .p  { font-size: 21px; }
+      .s  { font-size: 18px; fill: #555; }
+      .ink { stroke: #2b2b2b; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+      .ink:not([fill]) { fill: none; }
+      .thin { fill: none; stroke: #2b2b2b; stroke-width: 2; stroke-linecap: round; }
+    </style>
+  </defs>
+
+  <!-- paper -->
+  <rect width="1200" height="800" fill="#fbf7ee"/>
+  <g stroke="#e9e1cf" stroke-width="1">
+    <path d="M0 120H1200M0 200H1200M0 280H1200M0 360H1200M0 440H1200M0 520H1200M0 600H1200M0 680H1200M0 760H1200"/>
+  </g>
+
+  <!-- title -->
+  <text x="60" y="70" class="h1">picoforge</text>
+  <text x="290" y="68" class="p">runs large language models on a single Mac</text>
+  <path class="thin" filter="url(#wobble)" d="M60 86 C 200 96, 420 80, 760 90" stroke="#d9772b" stroke-width="4"/>
+
+  <!-- 1. the prompt -->
+  <g filter="url(#wobble)">
+    <path class="ink" fill="#ffffff" d="M60 170 h190 a16 16 0 0 1 16 16 v74 a16 16 0 0 1 -16 16 h-110 l-34 30 l6 -30 h-52 a16 16 0 0 1 -16 -16 v-74 a16 16 0 0 1 16 -16 z"/>
+  </g>
+  <text x="84" y="212" class="h2">Your prompt</text>
+  <text x="84" y="246" class="s">"Fix this function…"</text>
+
+  <path class="ink" filter="url(#wobble)" d="M282 222 C 310 212, 330 232, 362 222" marker-end="url(#arrow)"/>
+
+  <!-- 2. the laptop -->
+  <g filter="url(#wobble)">
+    <path class="ink" fill="#ffffff" d="M390 140 h520 a14 14 0 0 1 14 14 v296 h-548 v-296 a14 14 0 0 1 14 -14 z"/>
+    <path class="ink" fill="#efe9da" d="M340 450 h620 l-22 34 h-576 z"/>
+    <path class="thin" d="M600 467 h100"/>
+  </g>
+  <text x="408" y="176" class="s">MacBook Pro, M5 Pro, 64 GB · figures for Inkling 2 Mini</text>
+
+  <!-- prefill -->
+  <g filter="url(#wobble)">
+    <rect class="ink" fill="#dcebf7" x="404" y="196" width="232" height="150" rx="14"/>
+  </g>
+  <text x="422" y="232" class="h2">1 · Prefill</text>
+  <text x="422" y="262" class="p">reads the prompt</text>
+  <text x="422" y="288" class="p">in one pass</text>
+  <text x="422" y="326" class="s">about 550 tokens/s</text>
+
+  <path class="ink" filter="url(#wobble)" d="M640 270 L674 270" marker-end="url(#arrow)"/>
+
+  <!-- decode -->
+  <g filter="url(#wobble)">
+    <rect class="ink" fill="#fde7c8" x="680" y="196" width="232" height="150" rx="14"/>
+    <path class="thin" d="M884 214 a22 22 0 1 1 -18 -8" marker-end="url(#arrow)"/>
+  </g>
+  <text x="698" y="232" class="h2">2 · Decode</text>
+  <text x="698" y="262" class="p">writes the answer</text>
+  <text x="698" y="288" class="p">one token at a time</text>
+  <text x="698" y="326" class="s">about 42 tokens/s</text>
+
+  <!-- memory strip -->
+  <g filter="url(#wobble)">
+    <rect class="ink" fill="#e6f2df" x="404" y="368" width="508" height="62" rx="12"/>
+  </g>
+  <text x="422" y="394" class="p">Each token reads about 4.5 GB of weights,</text>
+  <text x="422" y="418" class="s">so memory speed (307 GB/s) sets the limit</text>
+  <path class="thin" filter="url(#wobble)" d="M796 348 C 800 356, 792 360, 796 366" marker-end="url(#arrow)"/>
+
+  <path class="ink" filter="url(#wobble)" d="M940 222 C 962 212, 978 232, 1000 222" marker-end="url(#arrow)"/>
+
+  <!-- 3. the answer -->
+  <g filter="url(#wobble)">
+    <path class="ink" fill="#ffffff" d="M1008 170 h132 a16 16 0 0 1 16 16 v74 a16 16 0 0 1 -16 16 h-40 l6 30 l-34 -30 h-64 a16 16 0 0 1 -16 -16 v-74 a16 16 0 0 1 16 -16 z"/>
+  </g>
+  <text x="1022" y="212" class="h2" style="font-size:22px">The answer</text>
+  <text x="1026" y="246" class="s">token by token</text>
+
+  <!-- the tricks -->
+  <text x="60" y="548" class="h2">What makes it fast</text>
+  <path class="thin" filter="url(#wobble)" d="M60 560 C 130 566, 200 556, 276 562" stroke="#d9772b" stroke-width="3"/>
+
+  <g filter="url(#wobble)">
+    <rect class="ink" fill="#fff3a8" x="60" y="590" width="250" height="150" rx="6" transform="rotate(-1.5 185 665)"/>
+    <rect class="ink" fill="#ffd9d2" x="336" y="590" width="250" height="150" rx="6" transform="rotate(1.2 461 665)"/>
+    <rect class="ink" fill="#d7f0e4" x="612" y="590" width="250" height="150" rx="6" transform="rotate(-0.8 737 665)"/>
+    <rect class="ink" fill="#e4dcf7" x="888" y="590" width="250" height="150" rx="6" transform="rotate(1.6 1013 665)"/>
+  </g>
+
+  <text x="80" y="630" class="p" font-weight="700">Compact weights</text>
+  <text x="80" y="660" class="s">12 bits instead of 16,</text>
+  <text x="80" y="684" class="s">with no loss: fewer bytes</text>
+  <text x="80" y="708" class="s">to read for each token</text>
+
+  <text x="356" y="630" class="p" font-weight="700">Speculative decoding</text>
+  <text x="356" y="660" class="s">a small model proposes</text>
+  <text x="356" y="684" class="s">the next tokens, the main</text>
+  <text x="356" y="708" class="s">model verifies them</text>
+
+  <text x="632" y="630" class="p" font-weight="700">Efficient GPU kernels</text>
+  <text x="632" y="660" class="s">each weight is read once</text>
+  <text x="632" y="684" class="s">per token, and the GPU</text>
+  <text x="632" y="708" class="s">is never left waiting</text>
+
+  <text x="908" y="630" class="p" font-weight="700">Verified results</text>
+  <text x="908" y="660" class="s">every result is tested</text>
+  <text x="908" y="684" class="s">against an exact</text>
+  <text x="908" y="708" class="s">reference implementation</text>
+
+  <text x="60" y="784" class="s">Written in C11 and Metal, with no machine learning framework</text>
+</svg>
