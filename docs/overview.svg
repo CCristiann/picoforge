@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 770" width="1200" height="770" role="img" aria-labelledby="t d">
   <title id="t">picoforge at a glance</title>
-  <desc id="d">picoforge is a local LLM inference engine for Apple Silicon, written in C11 and Metal. Supported models: Qwen3.8 Flash Next (Q2, Q2 Code5 and Q4 files) and Inkling 2 Mini (experimental). Features: terminal chat, coding agent, API server for OpenAI and Anthropic clients, speculative decoding with the same output, prompt caching on disk, models larger than memory. Performance on a MacBook Pro with an M5 Pro and 64 GB: Qwen3.8 Flash Next Q2 decodes 32.2 tokens per second and processes an 8K prompt in 26.9 seconds; Inkling 2 Mini decodes 42.2 tokens per second and processes prompts at 553 tokens per second.</desc>
+  <desc id="d">picoforge is a local LLM inference engine for Apple Silicon, written in C11 and Metal. Supported models: Qwen3.8 Flash Next (Q2, Q2 Code5 and Q4 files) and Inkling 2 Mini (experimental). Features: terminal chat, coding agent, API server for OpenAI and Anthropic clients, speculative decoding with the same output, prompt caching on disk, models larger than memory. Performance on a MacBook Pro M5 Pro with 64 GB, an 18-core CPU and a 20-core GPU: Qwen3.8 Flash Next Q2 decodes 32.2 tokens per second and processes an 8K prompt in 26.9 seconds; Inkling 2 Mini decodes 42.2 tokens per second and processes prompts at 553 tokens per second.</desc>
   <defs>
     <filter id="wobble" x="-5%" y="-5%" width="110%" height="110%">
       <feTurbulence type="fractalNoise" baseFrequency="0.018" numOctaves="2" seed="7" result="n"/>
@@ -59,7 +59,7 @@
   <!-- performance -->
   <rect class="mark" filter="url(#wobble)" x="54" y="508" width="176" height="32" rx="5" transform="rotate(-0.7 142 524)"/>
   <text x="60" y="534" class="h2">Performance</text>
-  <text x="252" y="532" class="s">on a MacBook Pro with an M5 Pro and 64 GB of memory</text>
+  <text x="252" y="532" class="s">MacBook Pro M5 Pro · 64 GB · 18-core CPU · 20-core GPU</text>
 
   <g filter="url(#wobble)">
     <rect class="ink" x="60" y="556" width="1080" height="150" rx="12"/>
