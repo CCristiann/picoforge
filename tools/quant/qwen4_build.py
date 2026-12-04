@@ -139,9 +139,12 @@ def encode(fmt: str, a: np.ndarray, importance=None, mode=qw4q.COMPAT) -> bytes:
 def encode_experts(name, fmt, raw, width, imatrix, pool) -> bytes:
     """Routed experts [experts, rows, columns] (BF16 view), one expert per task; `width` pads the
     columns with zeros of zero importance (Q2_K needs a multiple of 256)."""
+    # the MTP layer is not in a trunk imatrix: its experts are quantized unweighted
+    weighted = imatrix is not None and name + ".in_sum2" in imatrix.tensors
+
     def one(e):
         x = bf16_to_f32(np.asarray(raw[e]))
-        w = imatrix.expert_importance(name, e, x) if imatrix else None
+        w = imatrix.expert_importance(name, e, x) if weighted else None
         if width > x.shape[1]:
             x = np.pad(x, ((0, 0), (0, width - x.shape[1])))
             w = None if w is None else np.pad(w, (0, width - w.shape[0]))
