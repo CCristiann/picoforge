@@ -2,6 +2,11 @@
 weights decoded on demand instead of from a fixture manifest.
 
   qwen4_forward_real.py MODEL.gguf HF_CONFIG.json --tokens ID ... --output OUT.npz [--layers N]
+                        [--bf16 SOURCE_DIR]
+
+With --bf16 the weights are the official checkpoint's, before any quantization (through
+tools/quant/qwen4_hf.py, the converter the GGUF was built with): the quality reference. The
+GGUF then only supplies the n-gram hash constants.
 
 The operators are the same hash-pinned Transformers bodies; quantized tensors go through the
 pinned reference decoder (in pieces of at most 32 MiB), F32/F16/BF16 are read directly. Two
@@ -26,6 +31,7 @@ sys.path[:0] = [str(ROOT / "tools/oracle"), str(ROOT / "tools/quant")]
 import qwen4_forward as fwd  # noqa: E402
 import qwen4_packed as packed  # noqa: E402
 from gguf_header import read_header  # noqa: E402
+from qwen4_hf import Source, bf16_to_f32, ple_shards, tensors as hf_tensors  # noqa: E402
 
 DIRECT = {0: "<f4", 1: "<f2", 30: "<u2"}        # formats NumPy reads itself (30 = BF16)
 TABLE = "per_layer_token_embd.weight"
@@ -77,6 +83,32 @@ class RealWeights(fwd.Weights):
         return TableRows(self)
 
 
+class Bf16Weights(RealWeights):
+    """The same tensors from the official BF16 safetensors, unquantized."""
+
+    def __init__(self, gguf, hf_config, source):
+        super().__init__(gguf, hf_config)
+        self.src = Source(source)
+        self.thunks = dict(hf_tensors(self.src, self.hf))
+        self.shards = [self.src.raw(name) for name in ple_shards(self.hf)[0]]
+
+    def rows(self, name, first, count):
+        assert name == TABLE and count == 1
+        for shard in self.shards:                # shards are consecutive row ranges of the table
+            if first < shard.shape[0]: return bf16_to_f32(np.asarray(shard[first:first + 1]))
+            first -= shard.shape[0]
+        raise IndexError("n-gram row outside the table")
+
+    def physical(self, name):
+        want = self.selected.get(name)
+        if want is None:
+            return bf16_to_f32(np.asarray(a)) if (a := self.thunks[name]()).dtype != np.float32 else a
+        raw = self.thunks[name]()                # routed experts: a BF16 view [experts, out, in]
+        out = np.zeros(raw.shape, np.float32)
+        for e in want: out[e] = bf16_to_f32(np.asarray(raw[e]))
+        return out
+
+
 class TableRows(nn.Module):
     """The n-gram table as an embedding that reads only the rows it is asked for."""
 
@@ -112,9 +144,10 @@ def install():
     fwd.mlp, fwd.linear = lazy_mlp, linear
 
 
-def forward(gguf, hf_config, tokens, layers=None):
+def forward(gguf, hf_config, tokens, layers=None, bf16=None):
     install()
-    return fwd.forward(gguf, tokens, layers=layers, weights=RealWeights(gguf, hf_config))
+    weights = Bf16Weights(gguf, hf_config, bf16) if bf16 else RealWeights(gguf, hf_config)
+    return fwd.forward(gguf, tokens, layers=layers, weights=weights)
 
 
 if __name__ == "__main__":
@@ -123,10 +156,13 @@ if __name__ == "__main__":
     parser.add_argument("hf_config", type=Path)
     parser.add_argument("--tokens", type=int, nargs="+", required=True)
     parser.add_argument("--layers", type=int)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--bf16", type=Path, help="official checkpoint folder: unquantized weights")
+    parser.add_argument("--output", type=Path, required=True, help=".npz trace, or .f32: the logits alone")
     args = parser.parse_args()
     with torch.no_grad():
-        trace = fwd.flatten(forward(args.gguf, args.hf_config, args.tokens, args.layers))
+        trace = fwd.flatten(forward(args.gguf, args.hf_config, args.tokens, args.layers, args.bf16))
+    if args.output.suffix == ".f32":             # rows x vocabulary, as pf --logits writes them
+        trace["logits"].astype("<f4").tofile(args.output); print(args.output); sys.exit(0)
     keep = {k: v for k, v in trace.items() if k in ("logits", "final", "embedding") or k.endswith((".output", ".moe_ids"))}
     np.savez(args.output, tokens=np.asarray(args.tokens, np.int32), **keep)
     print(args.output)
