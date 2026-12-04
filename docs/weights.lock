@@ -24,3 +24,11 @@ b07e7a1f0f2127ff18e6a9d4b856f47830d05fc8122c8f12dbf5508f2f9eff3e  Inkling-2-Mini
 # The same weights as a picoforge GGUF (tools/ink2/convert.py, byte-exact; NVFP4 experts in ggml
 # blocks, MXFP8 experts in picoforge blocks). Only picoforge loads it. 18896885824 bytes.
 733becebd444f70fda2a21da7a3c1b6eb68a4d691758eee652c3d4edc60d2767  Inkling-2-Mini/Inkling-2-Mini.gguf
+# Qwen4-35B-A3B Q4_K_M (imatrix), its imatrix and its MTP sidecar: ggml-org/Qwen4-35B-A3B-GGUF
+# revision 139730111990ae9f6dee8c4660d15a3b7a127c95. Verified 2026-12-04 (full shasum -a 256,
+# matches the Hugging Face LFS oids); 36007915136 bytes. That revision was replaced the same day
+# (the repository now holds a split Q4_K without an imatrix), so these files cannot be fetched
+# again from there: development only, until picoforge's own quants from the official BF16.
+064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea  Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M.gguf
+bd4c409505b8062f87b5262a5d3ea50d31c972548384e7bfe9b758c640868910  Qwen4-35B-A3B-Q4_K_M/imatrix-Qwen4-35B-A3B.gguf
+f77f351497d0f9143b8164a20170468715b77265370f75b5bc06e08c78e54330  Qwen4-35B-A3B-Q4_K_M/mtp-Qwen4-35B-A3B-Q4_K_M.gguf
