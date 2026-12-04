@@ -3,7 +3,7 @@
   qwen4_hf_check.py SOURCE_DIR MAIN.gguf [MTP.gguf]
 
 Every tensor the GGUF stores as F32 or BF16 must be equal bit for bit (the source is BF16, so
-BF16 loses nothing). llama.cpp's merged tensors are split back: [down ; inject], [beta ; alpha].
+BF16 loses nothing); ssm_a may differ by one unit in the last place (exp). llama.cpp's merged tensors are split back: [down ; inject], [beta ; alpha].
 Quantized tensors (Q4_K, Q6_K, ...) are only checked for shape. Tensors whose source shard is
 not on disk yet are skipped, so this runs while the checkpoint downloads.
 """
@@ -73,7 +73,9 @@ def main(argv) -> int:
             continue
         if mine.dtype != np.float32:               # routed experts stay raw BF16 views
             mine = bf16_to_f32(np.asarray(mine))
-        if values.shape != mine.shape or not np.array_equal(values.view("<u4"), mine.view("<u4")):
+        # ssm_a = -exp(A_log): NumPy's exp and PyTorch's differ by one unit in the last place
+        ulps = 1 if name.endswith("ssm_a") else 0
+        if values.shape != mine.shape or np.abs(values.view("<i4").astype(np.int64) - mine.view("<i4")).max() > ulps:
             bad += 1
             close = values.shape == mine.shape and float(np.abs(values - mine).max())
             print(f"DIFFERENT {name}: mine {mine.shape}, GGUF {values.shape}, max abs diff {close}")
