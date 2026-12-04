@@ -29,6 +29,11 @@ b07e7a1f0f2127ff18e6a9d4b856f47830d05fc8122c8f12dbf5508f2f9eff3e  Inkling-2-Mini
 # matches the Hugging Face LFS oids); 36007915136 bytes. That revision was replaced the same day
 # (the repository now holds a split Q4_K without an imatrix), so these files cannot be fetched
 # again from there: development only, until picoforge's own quants from the official BF16.
-064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea  Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M.gguf
+# deleted 2026-12-04 to make room (its first 16 MiB stay as tokenizer-template.gguf, the tokenizer keys
+# qwen4_build.py copies):
+# 064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea  Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M.gguf
 bd4c409505b8062f87b5262a5d3ea50d31c972548384e7bfe9b758c640868910  Qwen4-35B-A3B-Q4_K_M/imatrix-Qwen4-35B-A3B.gguf
 f77f351497d0f9143b8164a20170468715b77265370f75b5bc06e08c78e54330  Qwen4-35B-A3B-Q4_K_M/mtp-Qwen4-35B-A3B-Q4_K_M.gguf
+# Qwen4-35B-A3B official checkpoint (BF16 safetensors, 33 shards), Qwen/Qwen4-35B-A3B revision
+# 849378c8db0d4537b7c6731738147378729d8920 (Apache 2.0), in Qwen4-35B-A3B-BF16/. Every shard verified
+# 2026-12-04 against its Hugging Face LFS oid while downloading; the source of picoforge's own GGUFs.
