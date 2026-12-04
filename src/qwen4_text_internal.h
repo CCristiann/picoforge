@@ -71,6 +71,9 @@ typedef struct {
 
     SpecialToken   specials[64];
     int            n_specials;
+    /* Qwen4 (GGUF pre "qwen4", HF ignore_merges): a pre-token that is itself in the vocabulary
+     * is that one token, whatever the merges would build. */
+    bool           ignore_merges;
 } Tokenizer;
 
 int  tokenizer_find(const Tokenizer *t, const unsigned char *b, int n); /* -1 absent */

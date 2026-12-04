@@ -349,6 +349,14 @@ static int pretoken_len(const char *p, const char *end, unsigned (*category)(uns
 static int bpe_chunk(const Tokenizer *t, const unsigned char *b, int n,
                      int *start, int *len, int *id, int *out, int cap) {
     int m = 0;
+    if (t->ignore_merges) {
+        int whole = tokenizer_find(t, b, n);
+        if (whole >= 0) {
+            if (cap < 1) return -1;
+            out[0] = whole;
+            return 1;
+        }
+    }
     for (int i = 0; i < n; i++) {
         start[m] = i;
         len[m] = 1;
