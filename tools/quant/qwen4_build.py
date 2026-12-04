@@ -37,6 +37,7 @@ from make_qwen4_graph import q4_experts  # noqa: E402
 from qwen4_hf import Source, bf16_to_f32, ple_shards, tensors as hf_tensors  # noqa: E402
 
 ALIGN = 32
+PAGE = 16384        # Apple Silicon page size
 MXFP4_LEVELS = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], "<f4")
 MXFP4_EDGES = (MXFP4_LEVELS[1:] + MXFP4_LEVELS[:-1]) / 2
 
@@ -182,15 +183,23 @@ def build(args) -> str:
     meta = metadata(hf, cfg, src, rows)
     pairs = [kv(k, v) for k, v in meta.items()] + tokenizer_kvs(args.template)
     header = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(plan), len(pairs)) + b"".join(pairs))
+    # A tensor's entry has a fixed size, so the data start is known before the offsets are.
+    entries = sum(len(string(name)) + 4 + 8 * len(shape) + 4 + 8 for name, (shape, _, _) in plan.items())
+    start = (len(header) + entries + ALIGN - 1) // ALIGN * ALIGN
     offset, offsets = 0, {}
     for name, (shape, fmt, _) in plan.items():
         type_id, block, nbytes = ref.FORMATS[fmt]
         size = int(np.prod(shape, dtype=np.int64)) // block * nbytes
         offset = (offset + ALIGN - 1) // ALIGN * ALIGN
+        if name == "per_layer_token_embd.weight":
+            # The engine reads the n-gram table from the SSD and maps the tensors around it into
+            # Metal buffers, which begin and end on pages: the table must do the same in the file.
+            offset += -(start + offset) % PAGE
+            if size % PAGE: raise ValueError("the n-gram table is not a whole number of pages")
         offsets[name] = (offset, size)
         header += string(name) + struct.pack(f"<I{len(shape)}QIQ", len(shape), *shape, type_id, offset)
         offset += size
-    start = (len(header) + ALIGN - 1) // ALIGN * ALIGN
+    assert len(header) + ALIGN > start >= len(header)
     imatrix = Imatrix(args.imatrix, file_sha256(args.imatrix)) if args.imatrix else None
     ds4q().ds4q_quantize_init(8); ds4q().ds4q_quantize_init(12)
     with open(args.out, "wb") as f, cf.ThreadPoolExecutor(args.threads) as pool:

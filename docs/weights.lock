@@ -38,6 +38,6 @@ f77f351497d0f9143b8164a20170468715b77265370f75b5bc06e08c78e54330  Qwen4-35B-A3B-
 # 849378c8db0d4537b7c6731738147378729d8920 (Apache 2.0), in Qwen4-35B-A3B-BF16/. Every shard verified
 # 2026-12-04 against its Hugging Face LFS oid while downloading; the source of picoforge's own GGUFs.
 # picoforge's Qwen4-35B-A3B, Q4 experts: built 2026-12-04 by tools/quant/qwen4_build.py from the BF16
-# checkpoint above with ggml-org's imatrix (hash above) on the trunk experts; 63148650592 bytes.
-# Development build: not yet run by the engine, quality not yet measured.
-7a6d6af6a78f982f2747f862f0484bb45e6403ecc2cca37305ae271f61d81c90  Qwen4-35B-A3B-Q4/Qwen4-35B-A3B-Q4.gguf
+# checkpoint above with ggml-org's imatrix (hash above) on the trunk experts; 63148662272 bytes (the n-gram table starts on a page).
+# Development build: the engine runs it (first answer 2026-12-04); G3 and quality not yet measured.
+0a8d6a6e3022118e54c64472d62e93d966fea3519b375de6d1e5a8283c5a5493  Qwen4-35B-A3B-Q4/Qwen4-35B-A3B-Q4.gguf
