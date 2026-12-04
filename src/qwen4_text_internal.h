@@ -107,9 +107,12 @@ QW4A_INLINE int qw4a_utf8(const uint8_t *p, size_t n, unsigned *cp) {
     *cp = v; return (int)k;
 }
 Qwen4Status qw4a_nfc(Qwen4Bytes, uint8_t **, size_t *, Qwen4Error *);
-bool qw4a_template_matches(Qwen4Bytes);
+/* Which admitted chat template a GGUF carries (qwen4_chat.c); -1 for any other text. */
+enum { QW4A_CHAT_FLASH_NEXT, QW4A_CHAT_QWEN4 };
+int qw4a_template_profile(Qwen4Bytes);
 struct Qwen4Tokenizer {
     Tokenizer bpe;
+    int chat_profile;
     uint32_t vocab_size;
     bool skip[64];
     int32_t eos, pad;

@@ -676,7 +676,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(opt, "--effort")) {
             const char *e = argv[++i];
             sv.effort = !strcmp(e, "low") ? QW4_EFFORT_LOW : !strcmp(e, "medium") ? QW4_EFFORT_MEDIUM :
-                        !strcmp(e, "high") ? QW4_EFFORT_XHIGH : (die("pf-server: --effort is low, medium or high"), QW4_EFFORT_MEDIUM);
+                        !strcmp(e, "high") ? QW4_EFFORT_HIGH : !strcmp(e, "xhigh") ? QW4_EFFORT_XHIGH :
+                        (die("pf-server: --effort is low, medium, high or xhigh"), QW4_EFFORT_MEDIUM);
         }
         else if (!strcmp(opt, "--script")) { FILE *f = fopen(argv[++i], "rb"); Buf b = {0}; char chunk[4096]; size_t got;   /* tests */
             if (!f) die("pf-server: cannot open %s", argv[i]);

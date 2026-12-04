@@ -13,12 +13,15 @@ static Qwen4Status strings(const Gguf *g, const char *key, Qwen4Bytes **out,
     return b.len ? qw4a_error(e, QW4_FORMAT, key, "array trailing bytes") : QW4_OK;
 }
 static bool equal(Qwen4Bytes b, const char *s) { return b.len == strlen(s) && !memcmp(b.data,s,b.len); }
-static Qwen4Status string_profile(const Gguf *g, const char *key, const char *expected, Qwen4Error *e) {
+/* `expected` NULL: the value must be one of the admitted chat templates; *chat_profile says which. */
+static Qwen4Status string_profile(const Gguf *g, const char *key, const char *expected,
+                                  int *chat_profile, Qwen4Error *e) {
     Qwen4Bytes b, value; Qwen4Status s = qw4a_meta(g, key, 8, &b, e);
     if (s) return s;
     if (!qw4a_string(&b, &value) || b.len) return qw4a_error(e, QW4_FORMAT, key, "string extent");
-    if (!(expected ? equal(value,expected) : qw4a_template_matches(value)))
-        return qw4a_error(e, QW4_UNSUPPORTED, key, "unrecognized text profile");
+    int profile = expected ? equal(value,expected)-1 : qw4a_template_profile(value);
+    if (profile < 0) return qw4a_error(e, QW4_UNSUPPORTED, key, "unrecognized text profile");
+    if (chat_profile) *chat_profile = profile;
     return QW4_OK;
 }
 void qwen4_tokenizer_free(Qwen4Tokenizer *t) {
@@ -74,16 +77,17 @@ Qwen4Status qwen4_tokenizer_load(const Gguf *g, const Qwen4Config *c,
                                   Qwen4Tokenizer **out, Qwen4Error *e) {
     if (out) *out = NULL;
     if (!g || !c || !out) return qw4a_error(e, QW4_INVALID_ARGUMENT, "tokenizer", "null argument");
-    Qwen4Status s = string_profile(g,"tokenizer.ggml.model","gpt2",e);
+    Qwen4Status s = string_profile(g,"tokenizer.ggml.model","gpt2",NULL,e);
     bool qwen4 = false;                /* same split pattern and tables as qwen35, plus ignore_merges */
-    if (!s && string_profile(g,"tokenizer.ggml.pre","qwen35",NULL)) {
-        s = string_profile(g,"tokenizer.ggml.pre","qwen4",e); qwen4 = !s;
+    if (!s && string_profile(g,"tokenizer.ggml.pre","qwen35",NULL,NULL)) {
+        s = string_profile(g,"tokenizer.ggml.pre","qwen4",NULL,e); qwen4 = !s;
     }
-    if (!s) s = string_profile(g,"tokenizer.chat_template",NULL,e);
+    int chat_profile = 0;
+    if (!s) s = string_profile(g,"tokenizer.chat_template",NULL,&chat_profile,e);
     if (s) return s;
     Qwen4Tokenizer *t = calloc(1,sizeof *t);
     if (!t) return qw4a_error(e,QW4_OOM,"tokenizer","allocation");
-    t->bpe.ignore_merges = qwen4;
+    t->bpe.ignore_merges = qwen4; t->chat_profile = chat_profile;
     t->vocab_size = c->view.vocab_size;
     s = load_tables(g,t,e);
     const char *keys[] = {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id", "tokenizer.ggml.bos_token_id"};

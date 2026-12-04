@@ -44,8 +44,10 @@ struct Qwen4Json {
     } as;
 };
 typedef enum { QW4_OMITTED, QW4_FALSE, QW4_TRUE } Qwen4Option;
+/* Flash-Next knows low, medium and xhigh (high renders as xhigh); Qwen4 knows low, high and
+ * xhigh (medium renders as high, its default) and calls disabled thinking "off". */
 typedef enum { QW4_EFFORT_OMITTED, QW4_EFFORT_LOW, QW4_EFFORT_MEDIUM,
-    QW4_EFFORT_XHIGH } Qwen4Effort;
+    QW4_EFFORT_XHIGH, QW4_EFFORT_HIGH } Qwen4Effort;
 typedef struct {
     Qwen4Option enable_thinking, preserve_thinking;
     Qwen4Effort reasoning_effort;
