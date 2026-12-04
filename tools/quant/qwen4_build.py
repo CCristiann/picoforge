@@ -13,7 +13,7 @@ n-gram table, MTP layer as the last block) with the routed experts of the trunk 
 
 An imatrix (llama.cpp format, per expert) weights the experts' quantization error by how much
 each input column is used; without it every column counts the same. --layers N keeps the first
-N trunk layers' tensors only (a smoke test: the file does not load).
+N layers' tensors and drops the n-gram table (a smoke test: the file does not load).
 """
 
 import argparse
@@ -149,7 +149,7 @@ def encode_experts(name, fmt, raw, width, imatrix, pool) -> bytes:
     return b"".join(pool.map(one, range(raw.shape[0])))
 
 
-def metadata(hf, cfg, src, rows, profile) -> dict:
+def metadata(hf, cfg, src, rows) -> dict:
     meta = {"general.architecture": "qwen4exp", "general.name": "Qwen4-35B-A3B", "general.alignment": ALIGN,
             **ref.reference_metadata(hf)}
     if cfg.get("ple_layer_ids"):
@@ -157,9 +157,8 @@ def metadata(hf, cfg, src, rows, profile) -> dict:
         meta[ref.PREFIX + "ple.row_count"] = rows
         for key, name in constants.items():
             meta[ref.PREFIX + "ple." + key] = [int(x) for x in src.raw(name)]
-    if profile == "q2":                         # the Q2 profile is recognised by these two keys
-        ff = cfg["moe_intermediate_size"]
-        meta.update({"ds4.qwen4.down.logical_input": ff, "ds4.qwen4.down.physical_input": (ff + 255) // 256 * 256})
+    ff = cfg["moe_intermediate_size"]           # Q2_K pads the down input to 256; Q4 files carry the keys unused
+    meta.update({"ds4.qwen4.down.logical_input": ff, "ds4.qwen4.down.physical_input": (ff + 255) // 256 * 256})
     ref.check_metadata(hf, meta)
     return meta
 
@@ -173,10 +172,11 @@ def build(args) -> str:
     if args.experts == "q4": plan = q4_experts(plan, hf)
     thunks = dict(hf_tensors(src, cfg))
     if args.layers is not None:
-        plan = {n: p for n, p in plan.items() if not n.startswith("blk.") or int(n.split(".")[1]) < args.layers}
+        plan = {n: p for n, p in plan.items() if n != "per_layer_token_embd.weight" and
+                (not n.startswith("blk.") or int(n.split(".")[1]) < args.layers)}
     missing = set(plan) - set(thunks) - {"per_layer_token_embd.weight"}
     if missing: raise ValueError(f"no source for {sorted(missing)[:5]}")
-    meta = metadata(hf, cfg, src, rows, args.experts)
+    meta = metadata(hf, cfg, src, rows)
     pairs = [kv(k, v) for k, v in meta.items()] + tokenizer_kvs(args.template)
     header = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(plan), len(pairs)) + b"".join(pairs))
     offset, offsets = 0, {}
