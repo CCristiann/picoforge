@@ -26,9 +26,10 @@ static void dump_ids(const Chat *ch) {
     if (fclose(f)) die("token IDs write failed");
 }
 /* Bytes of the next user turn, appended to ids[n..). The first turn is the
- * full template; later ones close the previous reply and render one user
- * message with no system block (effort "medium" emits none, the generation
- * prompt is the same). Returns the number of new IDs, 0 if they do not fit. */
+ * full template. A later one closes the previous reply and adds one user
+ * message: it is rendered after a placeholder user message, and what the
+ * template writes up to the end of the placeholder (Qwen4: its opening system
+ * block too) is dropped. Returns the number of new IDs, 0 if they do not fit. */
 static size_t user_turn(Chat *ch, const char *text) {
     QW4Run *r=ch->r; Qwen4Error e; size_t len=0,count=0;
     Qwen4Json role={.kind=QW4_JSON_STRING,.as.string={(const uint8_t *)"user",4}};
@@ -39,17 +40,27 @@ static size_t user_turn(Chat *ch, const char *text) {
     Qwen4Json srole={.kind=QW4_JSON_STRING,.as.string={(const uint8_t *)"system",6}};
     Qwen4Json scontent={.kind=QW4_JSON_STRING,.as.string={(const uint8_t *)sys,strlen(sys)}};
     Qwen4JsonMember sfields[]={{{(const uint8_t *)"role",4},&srole},{{(const uint8_t *)"content",7},&scontent}};
+    Qwen4Json dot={.kind=QW4_JSON_STRING,.as.string={(const uint8_t *)".",1}};
+    Qwen4JsonMember pfields[]={{{(const uint8_t *)"role",4},&role},{{(const uint8_t *)"content",7},&dot}};
     Qwen4Json list[2]={{.kind=QW4_JSON_OBJECT,.as.object={sfields,2}},{.kind=QW4_JSON_OBJECT,.as.object={fields,2}}};
     const bool with_sys=!ch->n && *sys;
-    Qwen4Json messages={.kind=QW4_JSON_ARRAY,.as.array={with_sys ? list : list+1,with_sys ? 2 : 1}};
+    if (ch->n) list[0]=(Qwen4Json){.kind=QW4_JSON_OBJECT,.as.object={pfields,2}};     /* the placeholder */
+    const bool two=with_sys || ch->n;
+    Qwen4Json messages={.kind=QW4_JSON_ARRAY,.as.array={two ? list : list+1,two ? 2 : 1}};
     Qwen4ChatOptions o={.enable_thinking=ch->thinking ? QW4_TRUE : QW4_FALSE,.add_generation_prompt=true,
         .reasoning_effort=ch->n && ch->thinking ? QW4_EFFORT_MEDIUM : QW4_EFFORT_OMITTED};
     const char *close=!ch->n ? "" : ch->ids[ch->n-1]==ch->im_end ? "\n" : "<|im_end|>\n";
-    size_t skip=strlen(close);
+    size_t skip=strlen(close),drop=0;
     if (qwen4_chat_render(r->tok,&messages,NULL,o,NULL,0,&len,&e)) { fprintf(stderr,"picoforge: %s\n",e.detail); return 0; }
+    if (ch->n) {                           /* length of the template's text up to the end of the placeholder */
+        Qwen4Json alone={.kind=QW4_JSON_ARRAY,.as.array={list,1}}; Qwen4ChatOptions po=o; po.add_generation_prompt=false;
+        qw4_check(qwen4_chat_render(r->tok,&alone,NULL,po,NULL,0,&drop,&e),&e);
+        if (drop>len) die("placeholder turn is not a prefix");
+    }
     uint8_t *bytes=malloc(skip+len+1); if (!bytes) die("render allocation");
-    memcpy(bytes,close,skip);
     qw4_check(qwen4_chat_render(r->tok,&messages,NULL,o,bytes+skip,len,&len,&e),&e);
+    memmove(bytes+skip,bytes+skip+drop,len-drop); len-=drop;
+    memcpy(bytes,close,skip);
     Qwen4Status rc=qwen4_encode(r->tok,(Qwen4Bytes){bytes,skip+len},ch->ids+ch->n,r->capacity-ch->n,&count,&e);
     free(bytes);
     if (rc && rc!=QW4_CAPACITY) { fprintf(stderr,"picoforge: cannot encode the message: %s\n",e.detail); return 0; }
