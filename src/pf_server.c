@@ -601,7 +601,7 @@ static void usage(void) {
         "  --api-key KEY     require 'Authorization: Bearer KEY' (or x-api-key)\n"
         "  --alias NAME      the model id clients see (default: the file name)\n"
         "  --no-think        no reasoning unless a request asks for it (--think: the default)\n"
-        "  --effort E        default reasoning effort: low, medium (default) or high\n"
+        "  --effort E        default reasoning effort: low, medium (default), high or xhigh\n"
         "  --temp T --top-p P --top-k K --min-p M   default sampling (0.6, 0.95, 20, 0)\n"
         "  -n N              tokens per reply when the request sets no limit (default %u)\n"
         "  --no-mtp          no speculative decoding\n"
@@ -676,7 +676,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(opt, "--effort")) {
             const char *e = argv[++i];
             sv.effort = !strcmp(e, "low") ? QW4_EFFORT_LOW : !strcmp(e, "medium") ? QW4_EFFORT_MEDIUM :
-                        !strcmp(e, "high") ? QW4_EFFORT_XHIGH : (die("pf-server: --effort is low, medium or high"), QW4_EFFORT_MEDIUM);
+                        !strcmp(e, "high") ? QW4_EFFORT_HIGH : !strcmp(e, "xhigh") ? QW4_EFFORT_XHIGH :
+                        (die("pf-server: --effort is low, medium, high or xhigh"), QW4_EFFORT_MEDIUM);
         }
         else if (!strcmp(opt, "--script")) { FILE *f = fopen(argv[++i], "rb"); Buf b = {0}; char chunk[4096]; size_t got;   /* tests */
             if (!f) die("pf-server: cannot open %s", argv[i]);

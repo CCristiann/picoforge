@@ -95,7 +95,8 @@ static Qwen4Effort effort_of(const Qwen4Json *v, Qwen4Option *thinking) {
     if (pf_json_is(v, "none") || pf_json_is(v, "minimal")) { *thinking = QW4_FALSE; return QW4_EFFORT_OMITTED; }
     if (pf_json_is(v, "low")) return QW4_EFFORT_LOW;
     if (pf_json_is(v, "medium")) return QW4_EFFORT_MEDIUM;
-    if (pf_json_is(v, "high") || pf_json_is(v, "xhigh") || pf_json_is(v, "max")) return QW4_EFFORT_XHIGH;
+    if (pf_json_is(v, "high")) return QW4_EFFORT_HIGH;
+    if (pf_json_is(v, "xhigh") || pf_json_is(v, "max")) return QW4_EFFORT_XHIGH;
     return QW4_EFFORT_OMITTED;
 }
 /* {"id", "type", "function": {"name", "arguments": "<JSON text>"}} -> {"function": {"name", "arguments": {...}}} */

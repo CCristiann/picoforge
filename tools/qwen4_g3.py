@@ -143,7 +143,7 @@ def main():
                                                  '--max-new', 16, '--token-ids', out/'chat-ids.json', '--logits', out/'chat-logits.f32'], ROOT))
     memory = json.loads((out/'launch-chat/process/process.json').read_text())
     metal_memory = [json.loads(line.split(': ', 1)[1]) for line in (out/'launch-chat/process/stderr.log').read_text().splitlines()
-                    if line.startswith('Qwen3.8 memory: ')][-1]
+                    if line.startswith('qwen4 memory: ')][-1]
     report = dict(gate=GATE, tokens=TOKENS, layers=48, checkpoint=str(checkpoint), checkpoint_bytes=checkpoint.stat().st_size,
                   dwarfstar_revision=revision, fp32_reference=ref, hidden_by_layer=errors, hidden_max=max(errors),
                   stock_metal=metal, stock_metal_pass=metal['scaled']<=GATE, pass_fp32=passed,

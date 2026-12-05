@@ -13,12 +13,15 @@ static Qwen4Status strings(const Gguf *g, const char *key, Qwen4Bytes **out,
     return b.len ? qw4a_error(e, QW4_FORMAT, key, "array trailing bytes") : QW4_OK;
 }
 static bool equal(Qwen4Bytes b, const char *s) { return b.len == strlen(s) && !memcmp(b.data,s,b.len); }
-static Qwen4Status string_profile(const Gguf *g, const char *key, const char *expected, Qwen4Error *e) {
+/* `expected` NULL: the value must be one of the admitted chat templates; *chat_profile says which. */
+static Qwen4Status string_profile(const Gguf *g, const char *key, const char *expected,
+                                  int *chat_profile, Qwen4Error *e) {
     Qwen4Bytes b, value; Qwen4Status s = qw4a_meta(g, key, 8, &b, e);
     if (s) return s;
     if (!qw4a_string(&b, &value) || b.len) return qw4a_error(e, QW4_FORMAT, key, "string extent");
-    if (!(expected ? equal(value,expected) : qw4a_template_matches(value)))
-        return qw4a_error(e, QW4_UNSUPPORTED, key, "unrecognized text profile");
+    int profile = expected ? equal(value,expected)-1 : qw4a_template_profile(value);
+    if (profile < 0) return qw4a_error(e, QW4_UNSUPPORTED, key, "unrecognized text profile");
+    if (chat_profile) *chat_profile = profile;
     return QW4_OK;
 }
 void qwen4_tokenizer_free(Qwen4Tokenizer *t) {
@@ -49,7 +52,10 @@ static Qwen4Status load_tables(const Gguf *g, Qwen4Tokenizer *t, Qwen4Error *e) 
         uint64_t kind = qw4a_le(types.data+(base+i)*4,4);
         /* HF says six FIM/repository strings are NOT special despite GGUF CONTROL. */
         bool special = i < 14 || i >= 26;
-        if (!equal(tokens[base+i], added_names[i]) || kind != (special || (i >= 16 && i <= 21) ? 3u : 4u)) {
+        /* Qwen4 marks the tool-call, tool-response and think tags CONTROL too; the flags below go by position. */
+        bool tag = t->bpe.ignore_merges && !special && !(i >= 16 && i <= 21);
+        if (!equal(tokens[base+i], added_names[i]) ||
+            (kind != (special || (i >= 16 && i <= 21) ? 3u : 4u) && !(tag && kind == 3u))) {
             s = qw4a_error(e, QW4_UNSUPPORTED, "tokens", "added-token spelling/type profile"); goto done;
         }
         SpecialToken *a = t->bpe.specials+i;
@@ -71,17 +77,23 @@ Qwen4Status qwen4_tokenizer_load(const Gguf *g, const Qwen4Config *c,
                                   Qwen4Tokenizer **out, Qwen4Error *e) {
     if (out) *out = NULL;
     if (!g || !c || !out) return qw4a_error(e, QW4_INVALID_ARGUMENT, "tokenizer", "null argument");
-    Qwen4Status s = string_profile(g,"tokenizer.ggml.model","gpt2",e);
-    if (!s) s = string_profile(g,"tokenizer.ggml.pre","qwen35",e);
-    if (!s) s = string_profile(g,"tokenizer.chat_template",NULL,e);
+    Qwen4Status s = string_profile(g,"tokenizer.ggml.model","gpt2",NULL,e);
+    bool qwen4 = false;                /* same split pattern and tables as qwen35, plus ignore_merges */
+    if (!s && string_profile(g,"tokenizer.ggml.pre","qwen35",NULL,NULL)) {
+        s = string_profile(g,"tokenizer.ggml.pre","qwen4",NULL,e); qwen4 = !s;
+    }
+    int chat_profile = 0;
+    if (!s) s = string_profile(g,"tokenizer.chat_template",NULL,&chat_profile,e);
     if (s) return s;
     Qwen4Tokenizer *t = calloc(1,sizeof *t);
     if (!t) return qw4a_error(e,QW4_OOM,"tokenizer","allocation");
+    t->bpe.ignore_merges = qwen4; t->chat_profile = chat_profile;
     t->vocab_size = c->view.vocab_size;
     s = load_tables(g,t,e);
     const char *keys[] = {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id", "tokenizer.ggml.bos_token_id"};
     for (size_t i = 0; !s && i < 3; ++i) {
         Qwen4Bytes b; s = qw4a_meta(g,keys[i],4,&b,e);
+        if (s == QW4_MISSING && i == 2) { s = QW4_OK; break; }   /* llama.cpp's Qwen4 files carry no BOS id */
         if (!s && (b.len != 4 || qw4a_le(b.data,4) != (uint32_t)(i ? t->pad : t->eos)))
             s = qw4a_error(e,QW4_FORMAT,keys[i],"token ID profile");
     }
@@ -116,6 +128,11 @@ Qwen4Status qwen4_encode(const Qwen4Tokenizer *t, Qwen4Bytes text,
         uint8_t *norm; size_t n;
         s = qw4a_nfc((Qwen4Bytes){text.data+pos,hit-pos},&norm,&n,e);
         if (s) break;
+        if (t->bpe.ignore_merges) {    /* Qwen4's tokenizer has no normalizer: NFC only validated the UTF-8 */
+            free(norm); n = hit-pos; norm = malloc(n ? n : 1);
+            if (!norm) { s = qw4a_error(e,QW4_OOM,"encode","text scratch"); break; }
+            memcpy(norm,text.data+pos,n);
+        }
         if (n > 2*QW4A_TEXT_LIMIT) { free(norm); s = qw4a_error(e,QW4_RANGE,"encode","normalized scratch budget"); break; }
         int *scratch = malloc((n ? n : 1)*3*sizeof *scratch);
         if (!scratch) { free(norm); s = qw4a_error(e,QW4_OOM,"encode","BPE scratch"); break; }

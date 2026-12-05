@@ -40,8 +40,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 **Reasoning.** Qwen3.8 thinks before it answers. The reasoning comes back separately: as
 `reasoning_content` (OpenAI format) or `thinking` blocks (Anthropic format), never mixed into the
 text. It is on by default at effort `medium`. A request can change it with `reasoning_effort`
-(`none`, `low`, `medium`, `high`), `chat_template_kwargs.enable_thinking`, or Anthropic's
-`thinking: {"type": "disabled"}`; the server default with `--no-think` / `--effort`.
+(`none`, `low`, `medium`, `high`, `xhigh`), `chat_template_kwargs.enable_thinking`, or Anthropic's
+`thinking: {"type": "disabled"}`; the server default with `--no-think` / `--effort`. Qwen4's template
+knows four levels (`off`, `low`, `high`, `xhigh`): `medium` is sent as `high`, its own default.
 
 **Tools.** Tool definitions go into the system prompt in the model's own format; the model's tool
 calls are parsed and returned as `tool_calls` / `tool_use` blocks, the arguments typed by the tool's
@@ -132,7 +133,7 @@ conversations: the file is readable only by you, keep it private.
 | `--host`, `--port` | 127.0.0.1, 8080 | |
 | `--api-key KEY` | none | require `Authorization: Bearer KEY` or `x-api-key: KEY` |
 | `--alias NAME` | the file name | the model id clients see |
-| `--no-think`, `--effort E` | on, medium | reasoning defaults (`low`, `medium`, `high`) |
+| `--no-think`, `--effort E` | on, medium | reasoning defaults (`low`, `medium`, `high`, `xhigh`) |
 | `--temp`, `--top-p`, `--top-k`, `--min-p` | 0.6, 0.95, 20, 0 | sampling defaults (Inkling: 1, 1, none, 0, unless the request sets them) |
 | `-n N` | 32768 | reply limit when the request sets none |
 | `--no-mtp` | MTP on | |

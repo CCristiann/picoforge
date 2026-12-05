@@ -59,9 +59,9 @@ def same_value(actual, expected):
 
 def reference_metadata(hf):
     """Derive dimensions from HF, deliberately never searching nested keys."""
-    require(hf["model_type"] == "qwen4_exp", "HF architecture")
+    require(hf["model_type"] in ("qwen4_exp", "qwen4_moe"), "HF architecture")   # qwen4_moe: Qwen4-35B-A3B
     c = hf["text_config"]
-    require(c["model_type"] == "qwen4_exp_text", "HF text architecture")
+    require(c["model_type"] in ("qwen4_exp_text", "qwen4_moe_text"), "HF text architecture")
     ple = bool(c.get("ple_layer_ids"))
     values = {key: positive(c[field], field) for key, field in {**FIELDS, **(PLE_FIELDS if ple else {})}.items()}
     if "full_attention_interval" in c:       # an explicit layer_types list may come without it

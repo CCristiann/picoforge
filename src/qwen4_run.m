@@ -27,7 +27,7 @@ static char *read_prompt(const char *path) {
     fclose(f); s[n]=0; return s;
 }
 void qw4_check(Qwen4Status rc,const Qwen4Error *e) {
-    if (rc) die("Qwen3.8 status %d %s: %s",rc,e->subject,e->detail);
+    if (rc) die("qwen4 status %d %s: %s",rc,e->subject,e->detail);
 }
 static uint32_t number(const char *s,uint32_t low,uint32_t high,const char *what) {
     char *end; errno=0; unsigned long n=strtoul(s,&end,10);
@@ -507,7 +507,7 @@ int qw4_cli(int argc,char **argv) {
             char *end; errno=0; weight_mb=strtod(value,&end);
             if (errno || end==value || *end || !(weight_mb>0 && weight_mb<1e6)) die("--weight-mb must be a positive number of MB");
         }
-        else die("unknown Qwen3.8 option %s",opt);
+        else die("unknown qwen4 option %s",opt);
     }
     /* No prompt: the interactive chat. It owns its turns, so the measurement
      * and replay options of a one-shot run do not apply. */
@@ -587,7 +587,7 @@ int qw4_cli(int argc,char **argv) {
         qw4_run_gpu(r,argv[2],metallib,capacity); id<MTLDevice> device=(__bridge id<MTLDevice>)r->device;
         if (profile_csv) qw4_check(qw4_profile_create(r->device,profile_csv,&r->profile,&e),&e);
         qw4_run_graph(r,capacity); Qwen4GpuForward *graph=r->graph;
-        if (!terminal) fprintf(stderr,"Qwen3.8: %u layers, %zu prompt tokens, context %u, chunk %u; graph buffers %.1f MiB\n",
+        if (!terminal) fprintf(stderr,"qwen4: %u layers, %zu prompt tokens, context %u, chunk %u; graph buffers %.1f MiB\n",
             c->trunk_blocks,count,capacity,chunk,(double)qwen4_gpu_forward_bytes(graph)/1048576.0);
         double load_s=qw4_now()-entered;
         if (repl) qw4_repl(r,argv[2],load_s,thinking,max_new_given ? max_new : 0,ids_path);
@@ -614,8 +614,8 @@ int qw4_cli(int argc,char **argv) {
             fprintf(out,",\"context\":%u,\"chunk\":%u,\"greedy\":true}\n",capacity,chunk);
             if (fclose(out)) die("token IDs write failed");
         }
-        fprintf(stderr,"Qwen3.8: generated %zu tokens%s\n",got,got && qwen4_token_is_stop(tok,generated[got-1]) ? " (stop)" : "");
-        fprintf(stderr,"Qwen3.8 memory: {\"metal_allocated_bytes\":%zu,\"metal_recommended_bytes\":%zu,\"graph_buffer_bytes\":%zu}\n",
+        fprintf(stderr,"qwen4: generated %zu tokens%s\n",got,got && qwen4_token_is_stop(tok,generated[got-1]) ? " (stop)" : "");
+        fprintf(stderr,"qwen4 memory: {\"metal_allocated_bytes\":%zu,\"metal_recommended_bytes\":%zu,\"graph_buffer_bytes\":%zu}\n",
             (size_t)device.currentAllocatedSize,(size_t)device.recommendedMaxWorkingSetSize,qwen4_gpu_forward_bytes(graph));
         if (bench && repetition>=warmup) bench_rows[bench_n++]=(QW4BenchRow){count,forced ? got : got ? got-1 : 0,
             t.prefill_end-t.prefill_start,t.first_token>0 ? t.end-t.decode_start : 0,

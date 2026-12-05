@@ -1,65 +1,23 @@
-/* Pinned HF template, revision de4b8e4d43b917e7706784d8bb445c9af86a3540.
- * Used only to admit the specialized renderer; never interpreted at runtime. */
+/* Chat rendering: one hand-written renderer per admitted template (qwen4_chat_templates.inc). */
 #include "qwen4_text_internal.h"
+#include "qwen4_chat_templates.inc"
 #include <math.h>
 #include <locale.h>
 #include <xlocale.h>
 #include <inttypes.h>
-static const char *const template_profile[] = {
-    "{%- set image_count = namespace(value=0) %}\n{%- set video_count = namespace(value=0) %}\n{%- macro render_content(content, do_vision_count, is_system_content=false) %}\n    {%- if content is string %}\n ",
-    "       {{- content }}\n    {%- elif content is iterable and content is not mapping %}\n        {%- for item in content %}\n            {%- if 'image' in item or 'image_url' in item or item.type == 'image",
-    "' %}\n                {%- if is_system_content %}\n                    {{- raise_exception('System message cannot contain images.') }}\n                {%- endif %}\n                {%- if do_vision_count",
-    " %}\n                    {%- set image_count.value = image_count.value + 1 %}\n                {%- endif %}\n                {%- if add_vision_id %}\n                    {{- 'Picture ' ~ image_count.value",
-    " ~ ': ' }}\n                {%- endif %}\n                {{- '<|vision_start|><|image_pad|><|vision_end|>' }}\n            {%- elif 'video' in item or item.type == 'video' %}\n                {%- if is_s",
-    "ystem_content %}\n                    {{- raise_exception('System message cannot contain videos.') }}\n                {%- endif %}\n                {%- if do_vision_count %}\n                    {%- set ",
-    "video_count.value = video_count.value + 1 %}\n                {%- endif %}\n                {%- if add_vision_id %}\n                    {{- 'Video ' ~ video_count.value ~ ': ' }}\n                {%- end",
-    "if %}\n                {{- '<|vision_start|><|video_pad|><|vision_end|>' }}\n            {%- elif 'text' in item %}\n                {{- item.text }}\n            {%- else %}\n                {{- raise_exc",
-    "eption('Unexpected item type in content.') }}\n            {%- endif %}\n        {%- endfor %}\n    {%- elif content is none or content is undefined %}\n        {{- '' }}\n    {%- else %}\n        {{- raise",
-    "_exception('Unexpected content type.') }}\n    {%- endif %}\n{%- endmacro %}\n{%- if not messages %}\n    {{- raise_exception('No messages provided.') }}\n{%- endif %}\n{%- set reasoning_instructions = '' %",
-    "}\n{%- if enable_thinking is undefined or enable_thinking is true %}\n    {%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}\n    {%- if resolved_reasoning_effort not in ('xhigh', '",
-    "medium', 'low') %}\n        {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported types are xhigh (default), medium, and low.') }}\n    {%- endif %}\n    {%- if resolved_re",
-    "asoning_effort == 'xhigh' %}\n        {%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternati",
-    "ves, and prioritize correctness, consistency, and clarity in the final answer.' %}\n    {%- elif resolved_reasoning_effort == 'low' %}\n        {%- set reasoning_instructions = 'Reasoning effort is set ",
-    "to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.' %}\n    {%- endif %}\n{%- endif %}\n{%- if tools and tools is iterable and tools is not m",
-    "apping %}\n    {{- '<|im_start|>system\\n' }}\n    {%- if reasoning_instructions %}\n        {{- reasoning_instructions + '\\n\\n' }}\n    {%- endif %}\n    {{- \"# Tools\\n\\nYou have access to the following fu",
-    "nctions:\\n\\n<tools>\" }}\n    {%- for tool in tools %}\n        {{- \"\\n\" }}\n        {{- tool | tojson }}\n    {%- endfor %}\n    {{- \"\\n</tools>\" }}\n    {{- '\\n\\nIf you choose to call a function ONLY reply",
-    " in the following format with NO suffix:\\n\\n<tool_call>\\n<function=example_function_name>\\n<parameter=example_parameter_1>\\nvalue_1\\n</parameter>\\n<parameter=example_parameter_2>\\nThis is the value fo",
-    "r the second parameter\\nthat can span\\nmultiple lines\\n</parameter>\\n</function>\\n</tool_call>\\n\\n<IMPORTANT>\\nReminder:\\n- Function calls MUST follow the specified format: an inner <function=...></fu",
-    "nction> block must be nested within <tool_call></tool_call> XML tags\\n- Required parameters MUST be specified\\n- You may provide optional reasoning for your function call in natural language BEFORE th",
-    "e function call, but NOT after\\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\\n</IMPORTANT>' }}\n  ",
-    "  {%- if messages[0].role == 'system' %}\n        {%- set content = render_content(messages[0].content, false, true)|trim %}\n        {%- if content %}\n            {{- '\\n\\n' + content }}\n        {%- en",
-    "dif %}\n    {%- endif %}\n    {{- '<|im_end|>\\n' }}\n{%- else %}\n    {%- if messages[0].role == 'system' %}\n        {%- set content = render_content(messages[0].content, false, true)|trim %}\n        {%- ",
-    "if content %}\n            {{- '<|im_start|>system\\n' + (reasoning_instructions + '\\n\\n' if reasoning_instructions else '')  + content + '<|im_end|>\\n' }}\n        {%- elif reasoning_instructions %}\n   ",
-    "         {{- '<|im_start|>system\\n' + reasoning_instructions + '<|im_end|>\\n' }}\n        {%- endif %}\n    {%- elif reasoning_instructions %}\n        {{- '<|im_start|>system\\n' + reasoning_instructions",
-    " + '<|im_end|>\\n' }}\n    {%- endif %}\n{%- endif %}\n{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}\n{%- for message in messages[::-1] %}\n    {%- set index = (messa",
-    "ges|length - 1) - loop.index0 %}\n    {%- if ns.multi_step_tool and message.role == \"user\" %}\n        {%- set content = render_content(message.content, false)|trim %}\n        {%- if not(content.startsw",
-    "ith('<tool_response>') and content.endswith('</tool_response>')) %}\n            {%- set ns.multi_step_tool = false %}\n            {%- set ns.last_query_index = index %}\n        {%- endif %}\n    {%- en",
-    "dif %}\n{%- endfor %}\n{%- if ns.multi_step_tool %}\n    {{- raise_exception('No user query found in messages.') }}\n{%- endif %}\n{%- for message in messages %}\n    {%- set content = render_content(messag",
-    "e.content, true)|trim %}\n    {%- if message.role == \"system\" %}\n        {%- if not loop.first %}\n            {{- raise_exception('System message must be at the beginning.') }}\n        {%- endif %}\n   ",
-    " {%- elif message.role == \"user\" %}\n        {{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>' + '\\n' }}\n    {%- elif message.role == \"assistant\" %}\n        {%- set reasoning_content = ",
-    "'' %}\n        {%- if message.reasoning_content is string %}\n            {%- set reasoning_content = message.reasoning_content %}\n        {%- endif %}\n        {%- set reasoning_content = reasoning_cont",
-    "ent|trim %}\n        {%- if preserve_thinking is undefined or preserve_thinking is true or loop.index0 > ns.last_query_index %}\n            {{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning",
-    "_content + '\\n</think>\\n\\n' + content }}\n        {%- else %}\n            {{- '<|im_start|>' + message.role + '\\n' + content }}\n        {%- endif %}\n        {%- if message.tool_calls and message.tool_c",
-    "alls is iterable and message.tool_calls is not mapping %}\n            {%- for tool_call in message.tool_calls %}\n                {%- if tool_call.function is defined %}\n                    {%- set too",
-    "l_call = tool_call.function %}\n                {%- endif %}\n                {%- if loop.first %}\n                    {%- if content|trim %}\n                        {{- '\\n\\n<tool_call>\\n<function=' + ",
-    "tool_call.name + '>\\n' }}\n                    {%- else %}\n                        {{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}\n                    {%- endif %}\n                {%- else %}",
-    "\n                    {{- '\\n<tool_call>\\n<function=' + tool_call.name + '>\\n' }}\n                {%- endif %}\n                {%- if tool_call.arguments is defined and tool_call.arguments != '' %}\n   ",
-    "                 {%- for args_name, args_value in tool_call.arguments|items %}\n                        {{- '<parameter=' + args_name + '>\\n' }}\n                        {%- set args_value = args_value ",
-    "| string if args_value is string else args_value | tojson | safe %}\n                        {{- args_value }}\n                        {{- '\\n</parameter>\\n' }}\n                    {%- endfor %}\n      ",
-    "          {%- endif %}\n                {{- '</function>\\n</tool_call>' }}\n            {%- endfor %}\n        {%- endif %}\n        {{- '<|im_end|>\\n' }}\n    {%- elif message.role == \"tool\" %}\n        {%",
-    "- if loop.previtem and loop.previtem.role != \"tool\" %}\n            {{- '<|im_start|>user' }}\n        {%- endif %}\n        {{- '\\n<tool_response>\\n' }}\n        {{- content }}\n        {{- '\\n</tool_resp",
-    "onse>' }}\n        {%- if not loop.last and loop.nextitem.role != \"tool\" %}\n            {{- '<|im_end|>\\n' }}\n        {%- elif loop.last %}\n            {{- '<|im_end|>\\n' }}\n        {%- endif %}\n    {%",
-    "- else %}\n        {{- raise_exception('Unexpected message role.') }}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is d",
-    "efined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- else %}\n        {{- '<think>\\n' }}\n    {%- endif %}\n{%- endif %}"
-};
-bool qw4a_template_matches(Qwen4Bytes b) {
+static bool same_text(Qwen4Bytes b, const char *const *chunks, size_t count) {
     size_t pos = 0;
-    for (size_t i = 0; i < sizeof template_profile/sizeof *template_profile; ++i) {
-        size_t n = strlen(template_profile[i]);
-        if (n > b.len-pos || memcmp(b.data+pos,template_profile[i],n)) return false;
+    for (size_t i = 0; i < count; ++i) {
+        size_t n = strlen(chunks[i]);
+        if (n > b.len-pos || memcmp(b.data+pos,chunks[i],n)) return false;
         pos += n;
     }
     return pos == b.len;
+}
+int qw4a_template_profile(Qwen4Bytes b) {
+    if (same_text(b,template_flash_next,sizeof template_flash_next/sizeof *template_flash_next)) return QW4A_CHAT_FLASH_NEXT;
+    if (same_text(b,template_qwen4,sizeof template_qwen4/sizeof *template_qwen4)) return QW4A_CHAT_QWEN4;
+    return -1;
 }
 
 /* Specialized renderer of the admitted template, not a Jinja interpreter. */
@@ -244,7 +202,7 @@ static bool fields(Text *b, const Qwen4Json *v, const char *const *allowed) {
     }
     return true;
 }
-static void content(Text *b, const Qwen4Json *v) {
+static void content(Text *b, const Qwen4Json *v, bool qwen4) {
     if (!v || v->kind == QW4_JSON_NULL) return;
     if (v->kind == QW4_JSON_STRING) { put(b,v->as.string); return; }
     if (v->kind != QW4_JSON_ARRAY) { fail(b,QW4_TYPE,"content schema"); return; }
@@ -257,17 +215,23 @@ static void content(Text *b, const Qwen4Json *v) {
         }
         if (!fields(b,item,allowed)) return;
         const Qwen4Json *text = member(item,"text");
-        if (!text || text->kind != QW4_JSON_STRING || (type && !string_is(type,"text"))) {
+        /* Flash-Next: {"text": s}, type optional. Qwen4: {"type": "text"}, text optional. */
+        bool typed = string_is(type,"text"), has_text = text && text->kind == QW4_JSON_STRING;
+        if (qwen4 ? !typed || (text && !has_text) : !has_text || (type && !typed)) {
             fail(b,QW4_TYPE,"text part schema"); return;
         }
-        put(b,text->as.string);
+        if (has_text) put(b,text->as.string);
     }
 }
 enum Role { SYSTEM, USER, ASSISTANT, TOOL };
-typedef struct { Text raw; Qwen4Bytes text, reasoning; const Qwen4Json *calls; enum Role role; } Message;
+typedef struct {
+    Text raw; Qwen4Bytes text, reasoning; const Qwen4Json *calls, *call_id; enum Role role;
+} Message;
 static bool call_schema(Text *b, const Qwen4Json *call) {
+    const Qwen4Json *id = member(call,"id");
+    if (id && id->kind != QW4_JSON_STRING && id->kind != QW4_JSON_NULL) { fail(b,QW4_TYPE,"tool call id"); return false; }
     static const char *const wrapper[] = {"function","id","type",NULL};
-    static const char *const direct[] = {"name","arguments",NULL};
+    static const char *const direct[] = {"name","arguments","id","type",NULL};
     const Qwen4Json *fn = member(call,"function");
     if (fn) { if (!fields(b,call,wrapper)) return false; call = fn; }
     if (!fields(b,call,direct)) return false;
@@ -278,19 +242,27 @@ static bool call_schema(Text *b, const Qwen4Json *call) {
     }
     return true;
 }
-static void message_schema(Text *b, const Qwen4Json *v, Message *m, size_t index) {
+/* Qwen4 differences: a "developer" role (rendered as system), system messages anywhere, only the
+ * assistant's text is trimmed, "reasoning" as a second name of reasoning_content. */
+static void message_schema(Text *b, const Qwen4Json *v, Message *m, size_t index, bool qwen4) {
     static const char *const allowed[] = {"role","content","reasoning_content","tool_calls","name","tool_call_id",NULL};
-    if (!fields(b,v,allowed)) return;
+    static const char *const allowed4[] = {"role","content","reasoning_content","reasoning","tool_calls","name","tool_call_id",NULL};
+    if (!fields(b,v,qwen4 ? allowed4 : allowed)) return;
     const Qwen4Json *role = member(v,"role"), *reason = member(v,"reasoning_content");
-    if (string_is(role,"system")) m->role = SYSTEM;
+    if (qwen4 && !reason) reason = member(v,"reasoning");
+    m->call_id = member(v,"tool_call_id");
+    if (m->call_id && m->call_id->kind == QW4_JSON_NULL) m->call_id = NULL;
+    if (m->call_id && m->call_id->kind != QW4_JSON_STRING) { fail(b,QW4_TYPE,"tool_call_id schema"); return; }
+    if (string_is(role,"system") || (qwen4 && string_is(role,"developer"))) m->role = SYSTEM;
     else if (string_is(role,"user")) m->role = USER;
     else if (string_is(role,"assistant")) m->role = ASSISTANT;
     else if (string_is(role,"tool")) m->role = TOOL;
     else { fail(b,QW4_FORMAT,"message role"); return; }
-    if (m->role == SYSTEM && index) { fail(b,QW4_FORMAT,"system must be first"); return; }
-    m->raw.error = b->error; content(&m->raw,member(v,"content"));
+    if (m->role == SYSTEM && index && !qwen4) { fail(b,QW4_FORMAT,"system must be first"); return; }
+    m->raw.error = b->error; content(&m->raw,member(v,"content"),qwen4);
     if (m->raw.status) { b->status = m->raw.status; return; }
-    m->text = trim((Qwen4Bytes){m->raw.data,m->raw.len});
+    m->text = (Qwen4Bytes){m->raw.data,m->raw.len};
+    if (!qwen4 || m->role == ASSISTANT) m->text = trim(m->text);
     if (reason && reason->kind == QW4_JSON_STRING) m->reasoning = trim(reason->as.string);
     else if (reason && reason->kind != QW4_JSON_NULL) { fail(b,QW4_TYPE,"reasoning_content schema"); return; }
     m->calls = member(v,"tool_calls");
@@ -352,7 +324,7 @@ static void render(Text *b, const Message *m, size_t n, const Qwen4Json *tools,
                    Qwen4ChatOptions options, size_t last_query) {
     const char *reason = "";
     if (options.enable_thinking != QW4_FALSE) {
-        if (options.reasoning_effort == QW4_EFFORT_OMITTED || options.reasoning_effort == QW4_EFFORT_XHIGH)
+        if (options.reasoning_effort == QW4_EFFORT_OMITTED || options.reasoning_effort >= QW4_EFFORT_XHIGH)
             reason = reason_xhigh;
         else if (options.reasoning_effort == QW4_EFFORT_LOW) reason = reason_low;
     }
@@ -398,6 +370,92 @@ static void render(Text *b, const Message *m, size_t n, const Qwen4Json *tools,
         literal(b,options.enable_thinking == QW4_FALSE ? "<think>\n\n</think>\n\n" : "<think>\n");
     }
 }
+
+/* ---- Qwen4 ---- */
+static const char tools_head4[] =
+    "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+static const char tools_tail4[] =
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+
+/* The template sorts each run of consecutive tool results into the order of the calls of the
+ * last assistant message, but only when every result names one of those calls (tool_call_id).
+ * `order` receives the message indices in rendering order. The sort is stable, like Python's. */
+static size_t call_position(const Qwen4Json *calls, const Qwen4Json *id) {
+    size_t position = 0;
+    for (size_t i = 0; calls && id && i < calls->as.array.count; ++i) {
+        const Qwen4Json *call_id = member(calls->as.array.items+i,"id");
+        if (!call_id || call_id->kind != QW4_JSON_STRING) continue;      /* calls without an id do not count */
+        if (call_id->as.string.len == id->as.string.len &&
+            (!id->as.string.len || !memcmp(call_id->as.string.data,id->as.string.data,id->as.string.len))) return position;
+        ++position;
+    }
+    return SIZE_MAX;
+}
+static void tool_order(const Message *m, size_t n, size_t *order, size_t *position) {
+    const Qwen4Json *calls = NULL;
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    for (size_t i = 0; i < n;) {
+        if (m[i].role != TOOL) { if (m[i].role == ASSISTANT) calls = m[i].calls; ++i; continue; }
+        size_t end = i; bool resolved = true;
+        for (; end < n && m[end].role == TOOL; ++end)
+            if ((position[end] = call_position(calls,m[end].call_id)) == SIZE_MAX) resolved = false;
+        for (size_t a = i+1; resolved && a < end; ++a)                   /* insertion sort of the run */
+            for (size_t k = a; k > i && position[order[k-1]] > position[order[k]]; --k) {
+                size_t t = order[k]; order[k] = order[k-1]; order[k-1] = t;
+            }
+        i = end;
+    }
+}
+static void render_calls4(Text *b, const Message *m) {
+    for (size_t i = 0; m->calls && i < m->calls->as.array.count; ++i) {
+        const Qwen4Json *call = m->calls->as.array.items+i, *fn = member(call,"function");
+        if (fn) call = fn;
+        literal(b,"<tool_call>\n<function="); put(b,member(call,"name")->as.string); literal(b,">\n");
+        const Qwen4Json *args = member(call,"arguments");
+        if (args && args->kind == QW4_JSON_OBJECT) for (size_t j = 0; j < args->as.object.count; ++j) {
+            const Qwen4JsonMember *a = args->as.object.items+j;
+            literal(b,"<parameter="); put(b,a->key); literal(b,">\n");
+            if (a->value->kind == QW4_JSON_STRING) put(b,a->value->as.string); else json_value(b,a->value);
+            literal(b,"\n</parameter>\n");
+        }
+        literal(b,"</function>\n</tool_call>");
+    }
+}
+/* Efforts: thinking off is "off" whatever the effort; low and xhigh are themselves; everything
+ * else (omitted, medium, high) is "high", the template's default. Every turn starts with a
+ * system message that states the effort; the thinking block is always opened for the model
+ * (<think>) and, with thinking off, closed at once. */
+static void render_qwen4(Text *b, const Message *m, size_t n, const size_t *order,
+                         const Qwen4Json *tools, Qwen4ChatOptions options) {
+    bool off = options.enable_thinking == QW4_FALSE;
+    literal(b,"<|im_start|>system\nReasoning effort is set to ");
+    literal(b,off ? "off" : options.reasoning_effort == QW4_EFFORT_LOW ? "low" :
+              options.reasoning_effort == QW4_EFFORT_XHIGH ? "xhigh" : "high");
+    literal(b,".");
+    if (tools && tools->kind == QW4_JSON_ARRAY && tools->as.array.count) {
+        literal(b,tools_head4);
+        for (size_t i = 0; i < tools->as.array.count; ++i) { json_value(b,tools->as.array.items+i); literal(b,"\n"); }
+        literal(b,tools_tail4);
+    }
+    literal(b,"<|im_end|>\n");
+    size_t last_user = 0;                 /* with preserve_thinking off, reasoning before it is dropped */
+    for (size_t i = 0; i < n; ++i) if (m[i].role == USER) last_user = i;
+    for (size_t k = 0; k < n; ++k) {
+        const Message *msg = m+order[k];
+        switch (msg->role) {
+        case SYSTEM: case USER:
+            literal(b,msg->role == USER ? "<|im_start|>user\n" : "<|im_start|>system\n");
+            put(b,msg->text); literal(b,"<|im_end|>\n"); break;
+        case ASSISTANT:
+            literal(b,"<|im_start|>assistant\n<think>");
+            if (options.preserve_thinking != QW4_FALSE || k >= last_user) put(b,msg->reasoning);
+            literal(b,"</think>"); put(b,msg->text); render_calls4(b,msg); literal(b,"<|im_end|>\n"); break;
+        case TOOL:
+            literal(b,"<|im_start|>tool\n"); put(b,msg->text); literal(b,"\n<|im_end|>\n"); break;
+        }
+    }
+    if (options.add_generation_prompt) literal(b,off ? "<|im_start|>assistant\n<think></think>" : "<|im_start|>assistant\n<think>");
+}
 Qwen4Status qwen4_chat_render(const Qwen4Tokenizer *tokenizer, const Qwen4Json *messages,
     const Qwen4Json *tools, Qwen4ChatOptions options, uint8_t *out, size_t cap,
     size_t *needed, Qwen4Error *e) {
@@ -407,7 +465,7 @@ Qwen4Status qwen4_chat_render(const Qwen4Tokenizer *tokenizer, const Qwen4Json *
     if (options.enable_thinking < QW4_OMITTED || options.enable_thinking > QW4_TRUE ||
         options.preserve_thinking < QW4_OMITTED || options.preserve_thinking > QW4_TRUE ||
         (options.enable_thinking != QW4_FALSE &&
-         (options.reasoning_effort < QW4_EFFORT_OMITTED || options.reasoning_effort > QW4_EFFORT_XHIGH)))
+         (options.reasoning_effort < QW4_EFFORT_OMITTED || options.reasoning_effort > QW4_EFFORT_HIGH)))
         return qw4a_error(e,QW4_RANGE,"chat","option enum");
     Text b = {.error=e}; TreeCheck check = {0};
     validate_tree(&b,&check,messages,0);
@@ -417,17 +475,24 @@ Qwen4Status qwen4_chat_render(const Qwen4Tokenizer *tokenizer, const Qwen4Json *
         return qw4a_error(e,QW4_FORMAT,"chat","nonempty message array required");
     tools_schema(&b,tools);
     if (b.status) return b.status;
+    bool qwen4 = tokenizer->chat_profile == QW4A_CHAT_QWEN4;
     size_t n = messages->as.array.count, last_query = SIZE_MAX;
     Message *m = calloc(n,sizeof *m);
-    if (!m) return qw4a_error(e,QW4_OOM,"chat","message scratch");
+    size_t *order = calloc(2*n,sizeof *order);     /* Qwen4: rendering order, then the sort keys */
+    if (!m || !order) { free(m); free(order); return qw4a_error(e,QW4_OOM,"chat","message scratch"); }
     for (size_t i = 0; i < n && !b.status; ++i) {
-        message_schema(&b,messages->as.array.items+i,m+i,i);
+        message_schema(&b,messages->as.array.items+i,m+i,i,qwen4);
         if (m[i].role == USER && !tool_response(m[i].text)) last_query = i;
     }
-    if (last_query == SIZE_MAX) fail(&b,QW4_FORMAT,"no user query");
-    if (!b.status) render(&b,m,n,tools,options,last_query);
+    if (qwen4) {
+        tool_order(m,n,order,order+n);
+        if (!b.status) render_qwen4(&b,m,n,order,tools,options);
+    } else {
+        if (last_query == SIZE_MAX) fail(&b,QW4_FORMAT,"no user query");
+        if (!b.status) render(&b,m,n,tools,options,last_query);
+    }
     for (size_t i = 0; i < n; ++i) free(m[i].raw.data);
-    free(m);
+    free(m); free(order);
     if (!b.status) {
         *needed = b.len;
         if (out && cap < b.len) fail(&b,QW4_CAPACITY,"render capacity");

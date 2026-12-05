@@ -130,7 +130,9 @@ def ple(w, layer, tokens, residual):
                   sizes=m["qwen4exp.ple.head_vocab_sizes"], offsets=m["qwen4exp.ple.head_offsets"],
                   rows=m["qwen4exp.ple.row_count"], layer=layer)
     t = lambda n: torch.from_numpy(w.matrix(n))
-    oracle = ngram.PleOracle(config, t("per_layer_token_embd.weight"), t(p + "ple_key.weight"),
+    # A weights object may hand out the table as a module that reads rows on demand (real files).
+    table = w.table() if hasattr(w, "table") else t("per_layer_token_embd.weight")
+    oracle = ngram.PleOracle(config, table, t(p + "ple_key.weight"),
                              t(p + "ple_value.weight"),
                              [torch.from_numpy(w.vector(p + f"ple_norm_{n}.weight")) for n in ("key", "query", "conv")],
                              t(p + "ple_conv1d.weight"), eps=c["rms_norm_eps"])
@@ -192,9 +194,9 @@ def load_refs(source=SOURCE):
     return {"c": rec.load_upstream(source), "d": att.load_reference(Path(source))}
 
 
-def forward(gguf, tokens, refs=None, layers=None):
+def forward(gguf, tokens, refs=None, layers=None, weights=None):
     """Whole-prefix graph over the first `layers` blocks (all by default)."""
-    refs, w = refs or load_refs(), Weights(gguf)
+    refs, w = refs or load_refs(), weights or Weights(gguf)
     c = w.hf
     layers = c["num_hidden_layers"] if layers is None else layers
     embed = w.matrix("token_embd.weight")[np.asarray(tokens)]

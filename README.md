@@ -37,6 +37,7 @@ tools.
 | Qwen3.8 Flash Next Q2 | Mixture of experts, 48 layers | 137 GiB | About 42 GiB of weights | Main model |
 | Qwen3.8 Flash Next Q2 Code5 | Q2 with 5% of its experts at 4 bits | 139 GiB | Slightly more than Q2 | Optional, tuned for code |
 | Qwen3.8 Flash Next Q4 | Same architecture, 4-bit experts | 165 GiB | Experts streamed from the SSD | Supported, slower |
+| Qwen4 35B A3B Q4 | Mixture of experts, 40 layers | 59 GiB | About 21 GiB of weights | Supported, built locally from the official weights |
 | Inkling 2 Mini | Looped transformer, 24 stored layers | 18 GiB | About 23 GiB with a 32K context | Experimental |
 
 **Qwen3.8 Flash Next** (`qwen4exp` in GGUF) combines Gated DeltaNet, sparse attention with an

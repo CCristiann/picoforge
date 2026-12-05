@@ -109,10 +109,12 @@ def text_cases():
     (ROOT / "build/qwen4-a/text_cases.inc").write_text("\n".join(lines)+"\n")
 
 
-def chat_cases():
-    cases = json.loads((ROOT / "tests/fixtures/qwen4/text/text.json").read_text())["templates"]
-    extra = ROOT / "tests/fixtures/qwen4/text/chat_extended.json"
-    if extra.exists(): cases += json.loads(extra.read_text())
+def chat_cases(cases=None, out=None):
+    """Chat fixtures as C initializers; by default Flash-Next's, into build/qwen4-a/chat_cases.inc."""
+    if cases is None:
+        cases = json.loads((ROOT / "tests/fixtures/qwen4/text/text.json").read_text())["templates"]
+        extra = ROOT / "tests/fixtures/qwen4/text/chat_extended.json"
+        if extra.exists(): cases += json.loads(extra.read_text())
     lines, records = [], []
 
     def data(text):
@@ -144,14 +146,14 @@ def chat_cases():
         opts = ["QW4_OMITTED" if k not in opt else "QW4_TRUE" if opt[k] else "QW4_FALSE"
                 for k in ("enable_thinking", "preserve_thinking")]
         opts += [{None:"QW4_EFFORT_OMITTED", "low":"QW4_EFFORT_LOW", "medium":"QW4_EFFORT_MEDIUM",
-                  "xhigh":"QW4_EFFORT_XHIGH"}.get(opt.get("reasoning_effort"), "99"),
+                  "xhigh":"QW4_EFFORT_XHIGH", "high":"QW4_EFFORT_HIGH"}.get(opt.get("reasoning_effort"), "99"),
                  str(opt.get("add_generation_prompt",False)).lower()]
         ids = result.get("ids",[])
         lines.append(f"static const int32_t chat_ids{i}[] = {{"+",".join(map(str,ids or [0]))+"};")
         records.append(f"{{&chat{i},{tools},{{"+",".join(opts)+"},"+data(result.get("rendered",""))+","+
                        str("error_type" in result).lower()+f",chat_ids{i},{len(ids)}}}")
     lines.append("static const ChatCase chats[] = {"+",\n".join(records)+"};")
-    (ROOT / "build/qwen4-a/chat_cases.inc").write_text("\n".join(lines)+"\n")
+    (out or ROOT / "build/qwen4-a/chat_cases.inc").write_text("\n".join(lines)+"\n")
 
 
 def verify(args):
