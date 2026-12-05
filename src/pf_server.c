@@ -601,7 +601,7 @@ static void usage(void) {
         "  --api-key KEY     require 'Authorization: Bearer KEY' (or x-api-key)\n"
         "  --alias NAME      the model id clients see (default: the file name)\n"
         "  --no-think        no reasoning unless a request asks for it (--think: the default)\n"
-        "  --effort E        default reasoning effort: low, medium (default) or high\n"
+        "  --effort E        default reasoning effort: low, medium (default), high or xhigh\n"
         "  --temp T --top-p P --top-k K --min-p M   default sampling (0.6, 0.95, 20, 0)\n"
         "  -n N              tokens per reply when the request sets no limit (default %u)\n"
         "  --no-mtp          no speculative decoding\n"

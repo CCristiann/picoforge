@@ -32,6 +32,19 @@ Run one process at a time: wired GPU memory takes about 1.5 s to be released aft
   synthetic checkpoints (`make test-qwen4-variants`) until open-weight Qwen4 models exist. A dense
   model (the announced 27B) is not supported yet.
 
+### Qwen4-35B-A3B
+
+- The same engine (`src/qwen4_*`) with the model's own shapes: 40 layers, 256 experts of which 8 run
+  per token, a 41 GB n-gram table read from the SSD. The file is 59 GiB and keeps about 21 GiB of
+  weights resident.
+- The file is picoforge's own: `tools/quant/qwen4_build.py` writes it from the official BF16
+  checkpoint (4-bit experts, 8-bit dense weights, 16-bit hyper-connections). Against the official
+  weights the same token comes first at 87.7% of 4088 positions and perplexity goes from 10.30 to
+  10.46 (`bench/qwen4-35b/quality_20261205`).
+- The chat template is the model's own, checked byte for byte against the official one
+  (`make test-qwen4-chat`). It has four reasoning levels: off, low, high and xhigh.
+- `./pf -m qwen4`, `./pf-agent -m qwen4`, `./pf-server -m qwen4`.
+
 ### Inkling 2 Mini (experimental)
 
 - A looped transformer: 24 stored layers, of which layers 6–17 run three times per token. It has its
