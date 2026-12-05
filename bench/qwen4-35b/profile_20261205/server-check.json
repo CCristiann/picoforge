@@ -1,0 +1,236 @@
+[
+ {
+  "name": "models",
+  "ids": [
+   "pf"
+  ]
+ },
+ {
+  "name": "turn1",
+  "seconds": 0.68,
+  "usage": {
+   "prompt_tokens": 40,
+   "completion_tokens": 16,
+   "total_tokens": 56,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "jinja_prompt_tokens": 2,
+  "prompt_match": false,
+  "finish": "stop",
+  "message": {
+   "role": "assistant",
+   "content": "391",
+   "reasoning_content": "17*23 = 391."
+  }
+ },
+ {
+  "name": "turn2",
+  "seconds": 0.48,
+  "usage": {
+   "prompt_tokens": 74,
+   "completion_tokens": 16,
+   "total_tokens": 90,
+   "prompt_tokens_details": {
+    "cached_tokens": 55
+   }
+  },
+  "jinja_prompt_tokens": 2,
+  "prompt_match": false,
+  "finish": "stop",
+  "message": {
+   "role": "assistant",
+   "content": "408",
+   "reasoning_content": "17*24 = 408."
+  }
+ },
+ {
+  "name": "turn3",
+  "seconds": 0.49,
+  "usage": {
+   "prompt_tokens": 106,
+   "completion_tokens": 19,
+   "total_tokens": 125,
+   "prompt_tokens_details": {
+    "cached_tokens": 89
+   }
+  },
+  "jinja_prompt_tokens": 2,
+  "prompt_match": false,
+  "finish": "stop",
+  "message": {
+   "role": "assistant",
+   "content": "799",
+   "reasoning_content": "391 + 408 = 799."
+  }
+ },
+ {
+  "name": "tool-call",
+  "seconds": 3.01,
+  "usage": {
+   "prompt_tokens": 199,
+   "completion_tokens": 99,
+   "total_tokens": 298,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "jinja_prompt_tokens": 2,
+  "prompt_match": false,
+  "finish": "tool_calls",
+  "message": {
+   "role": "assistant",
+   "content": null,
+   "reasoning_content": "The user is asking for the weather in Rome and Milan, in Italian. I'll call both in parallel.",
+   "tool_calls": [
+    {
+     "index": 0,
+     "id": "call_9c32eb94cc9140dc3251c873",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Roma\",\"unit\":\"c\"}"
+     }
+    },
+    {
+     "index": 1,
+     "id": "call_60bd75089c2324d7c61c75e1",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Milano\",\"unit\":\"c\"}"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "tool-result",
+  "seconds": 1.55,
+  "usage": {
+   "prompt_tokens": 358,
+   "completion_tokens": 65,
+   "total_tokens": 423,
+   "prompt_tokens_details": {
+    "cached_tokens": 297
+   }
+  },
+  "jinja_prompt_tokens": 2,
+  "prompt_match": false,
+  "message": {
+   "role": "assistant",
+   "content": "Ecco la situazione attuale:\n\n- **Roma**: 11 °C, cielo sereno ☀️\n- **Milano**: 12 °C, cielo sereno ☀️\n\nIn entrambe le città fa bel tempo, con temperature fresche ma simili tra loro.",
+   "reasoning_content": "Answer in Italian."
+  }
+ },
+ {
+  "name": "no-think",
+  "seconds": 0.31,
+  "usage": {
+   "prompt_tokens": 41,
+   "completion_tokens": 4,
+   "total_tokens": 45,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "jinja_prompt_tokens": 2,
+  "prompt_match": false,
+  "finish": "stop",
+  "message": {
+   "role": "assistant",
+   "content": "391"
+  }
+ },
+ {
+  "name": "effort-low",
+  "seconds": 0.56,
+  "usage": {
+   "prompt_tokens": 40,
+   "completion_tokens": 21,
+   "total_tokens": 61,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "jinja_prompt_tokens": 2,
+  "prompt_match": false,
+  "finish": "stop",
+  "message": {
+   "role": "assistant",
+   "content": "391",
+   "reasoning_content": "391. 17*23 = 391."
+  }
+ },
+ {
+  "name": "system",
+  "seconds": 1.48,
+  "usage": {
+   "prompt_tokens": 38,
+   "completion_tokens": 70,
+   "total_tokens": 108,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "jinja_prompt_tokens": 2,
+  "prompt_match": false,
+  "finish": "stop",
+  "message": {
+   "role": "assistant",
+   "content": "Je m'appelle Qwen. Je suis un grand modèle linguistique développé par Alibaba Group. Comment puis-je vous aider aujourd'hui ?",
+   "reasoning_content": "L'utente mi chiede come mi chiamo, e deve rispondere sempre in francese. Devo rispondere in francese.\n\nIl mio nome è Qwen, un modello linguistico sviluppato da Alibaba Group."
+  }
+ },
+ {
+  "name": "stream",
+  "seconds": 0.48,
+  "delta_kinds": {
+   "role": 1,
+   "content": 4,
+   "reasoning_content": 11
+  },
+  "text": {
+   "reasoning_content": "17*23 = 391.",
+   "content": "391"
+  },
+  "done": true
+ },
+ {
+  "name": "anthropic-tool",
+  "seconds": 2.58,
+  "stop_reason": "tool_use",
+  "usage": {
+   "input_tokens": 199,
+   "cache_read_input_tokens": 0,
+   "cache_creation_input_tokens": 0,
+   "output_tokens": 99
+  },
+  "content": [
+   {
+    "type": "thinking",
+    "thinking": "The user is asking for the weather in Rome and Milan, in Italian. I'll call both in parallel.",
+    "signature": ""
+   },
+   {
+    "type": "tool_use",
+    "id": "call_b08f623a1fafadd6428ec297",
+    "name": "get_weather",
+    "input": {
+     "city": "Roma",
+     "unit": "c"
+    }
+   },
+   {
+    "type": "tool_use",
+    "id": "call_e1a71a9db27674b8e948dbd3",
+    "name": "get_weather",
+    "input": {
+     "city": "Milano",
+     "unit": "c"
+    }
+   }
+  ]
+ }
+]

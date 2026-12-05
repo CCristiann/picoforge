@@ -1,0 +1,20 @@
+{
+  "decode_appends": 95,
+  "groups_per_token": 515.0,
+  "us_per_token": 20106.69688421052,
+  "us_per_token_median": 20050.587,
+  "us_per_token_p10": 19916.8678,
+  "us_per_token_p90": 20291.842,
+  "weight_bytes_per_token": 3406606336.0,
+  "effective_gbps": 169.42645306774162,
+  "bandwidth_floor_us_per_token": 11096.43757654723,
+  "dispatches_per_token": 797.7368421052631,
+  "barriers_per_token": 726.7368421052631,
+  "dispatch_floor_us_per_token": 1116.8315789473684,
+  "gdn_us_per_token": 7034.442136842101,
+  "gdn_share": 0.3498556812862753,
+  "gdn_weight_bytes_per_token": 1338900480.0,
+  "moe_us_per_token": 5739.677147368418,
+  "moe_share": 0.2854609675782052,
+  "moe_weight_bytes_per_token": 773652480.0
+}
