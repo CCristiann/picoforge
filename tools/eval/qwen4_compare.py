@@ -189,6 +189,12 @@ def awake():
                 systemstate=state.strip().split('\n')[0].strip(), **({'allow_battery': True} if allow_battery() else {}))
 
 
+def allow_lid_closed():
+    """True iff the user explicitly allowed runs with the lid shut with QW4_ALLOW_LID_CLOSED=1
+    (user decision 2026-12-05: external displays, AC, under caffeinate). Graphics must still be awake."""
+    return os.environ.get('QW4_ALLOW_LID_CLOSED') == '1'
+
+
 def allow_battery():
     """True iff the user explicitly allowed battery runs with QW4_ALLOW_BATTERY=1 (ruling R38)."""
     return os.environ.get('QW4_ALLOW_BATTERY') == '1'
@@ -203,7 +209,11 @@ def require_awake(state):
     override = allow_battery()
     if override:
         print('warning: QW4_ALLOW_BATTERY=1, running on battery (ruling R38)', file=sys.stderr)
-    failed = [name for name in ('graphics', 'lid_ok', 'ac_power') if not state[name] and not (override and name == 'ac_power')]
+    lid = allow_lid_closed()
+    if lid and not state['lid_ok']:
+        print('warning: QW4_ALLOW_LID_CLOSED=1, running with the lid shut (user decision 2026-12-05)', file=sys.stderr)
+    failed = [name for name in ('graphics', 'lid_ok', 'ac_power')
+              if not state[name] and not (override and name == 'ac_power') and not (lid and name == 'lid_ok')]
     if failed:
         raise RuntimeError(f"{', '.join(failed)} is false: the Mac must be fully awake (Graphics), lid open, or "
                            f"closed with an external display that keeps the Mac awake, on AC "
