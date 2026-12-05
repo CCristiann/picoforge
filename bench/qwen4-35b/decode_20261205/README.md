@@ -25,3 +25,12 @@ Same 128 token ids before and after, with and without MTP. One prompt (44 tokens
 lid shut on AC under caffeinate; not the 20-repetition protocol. "Before" is the parent commit built
 in a separate directory. The speed depends on the prompt: the first quick numbers of 2026-12-04
 (45 and 53 tok/s) were taken on another one.
+
+## Tried and not kept
+
+- **Eight output rows per threadgroup in the down kernel** (four today): 38.6 -> 38.0 µs on the
+  2048x512 MXFP4 shape before the new dot. The kernel was short of arithmetic, not of threads.
+- **A factored Q4_K chunk dot** (`dl * sum(q x) - ml * sum(x)`, which changes rounding) for the
+  fused gate+up: 41.9 -> 39.6 µs on 512x2048 at 8 slots (median of 20, three times). At 239 GB/s
+  that kernel is already near the memory rate; 5% of one operator does not pay for a rounding
+  change and its tolerance. Removed.
