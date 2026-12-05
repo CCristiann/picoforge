@@ -209,7 +209,7 @@ static Qwen4GpuSpan words(Qwen4GpuSpan s, size_t first, size_t count) {
     return (Qwen4GpuSpan){s.buffer, s.offset_bytes+first*4, count*4};
 }
 /* Private dispatch of the selection/copy helpers; spans checked by caller. */
-static void helper(QW4DGpu *g, Qwen4GpuCommand cmd, uint32_t op, const QW4DGpuArgs *a,
+static void helper_open(QW4DGpu *g, Qwen4GpuCommand cmd, uint32_t op, const QW4DGpuArgs *a,
         const Qwen4GpuSpan *v, size_t count, size_t work) {
     id<MTLComputeCommandEncoder> enc=(__bridge id<MTLComputeCommandEncoder>)cmd.compute_encoder;
     id<MTLComputePipelineState> p=(__bridge id<MTLComputePipelineState>)g->pipeline[op];
@@ -219,7 +219,11 @@ static void helper(QW4DGpu *g, Qwen4GpuCommand cmd, uint32_t op, const QW4DGpuAr
     [enc setBytes:a length:sizeof(*a) atIndex:6];
     [enc setBuffer:(__bridge id<MTLBuffer>)cmd.error_word.buffer offset:cmd.error_word.offset_bytes atIndex:7];
     [enc dispatchThreads:MTLSizeMake(work,1,1) threadsPerThreadgroup:MTLSizeMake(MIN(work,p.maxTotalThreadsPerThreadgroup),1,1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+static void helper(QW4DGpu *g, Qwen4GpuCommand cmd, uint32_t op, const QW4DGpuArgs *a,
+        const Qwen4GpuSpan *v, size_t count, size_t work) {
+    helper_open(g,cmd,op,a,v,count,work);
+    [(__bridge id<MTLComputeCommandEncoder>)cmd.compute_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 static Qwen4Status stage(QW4DGpu *g, Qwen4GpuCommand cmd, uint32_t op, QW4DGpuArgs a,
         const Qwen4GpuSpan *v, size_t count, Qwen4Error *e) {
@@ -455,7 +459,8 @@ Qwen4Status qw4d_layer_encode(QW4DGpu *g, QW4CGpu *ops, Qwen4GpuCommand cmd,
     C_OP(RMS,l->iq,l->gamma_iq,l->iqn);
     /* Raw V and raw index keys enter the cache for the whole append. */
     QW4DGpuArgs copy={.n=t*j*d};
-    helper(g,cmd,QW4D_COPY,&copy,(Qwen4GpuSpan[]){l->v.span,row(l->value_cache,pos0,t)},2,copy.n);
+    /* The norms, the gate and the two copies write disjoint buffers: one barrier after the last. */
+    helper_open(g,cmd,QW4D_COPY,&copy,(Qwen4GpuSpan[]){l->v.span,row(l->value_cache,pos0,t)},2,copy.n);
     copy.n=t*di;
     helper(g,cmd,QW4D_COPY,&copy,(Qwen4GpuSpan[]){l->ik.span,row(l->index_cache,pos0,t)},2,copy.n);
     /* R3.3: a prefill append runs the same stages batched over its tokens, same bits. */
@@ -465,9 +470,10 @@ Qwen4Status qw4d_layer_encode(QW4DGpu *g, QW4CGpu *ops, Qwen4GpuCommand cmd,
     for (uint32_t i=0;i<t;++i) {
         uint32_t p=pos0+i, n=(p+1)/r, sel=n<kb ? n : kb;
         QW4DGpuArgs a={.h=h,.d=d,.r=c->rotary_dim,.pos=p,.theta=c->rope_theta};
-        if ((code=stage(g,cmd,QW4D_ROPE,a,(Qwen4GpuSpan[]){row(l->qn,i,1),row(l->qr,i,1)},2,e))) return code;
+        /* Three rotations of three different rows: no barrier between them, one after. */
+        if ((code=qw4d_gpu_encode(g,cmd,QW4D_ROPE,&a,(Qwen4GpuSpan[]){row(l->qn,i,1),row(l->qr,i,1)},2,e))) return code;
         a.h=j;
-        if ((code=stage(g,cmd,QW4D_ROPE,a,(Qwen4GpuSpan[]){row(l->kn,i,1),row(l->key_cache,p,1)},2,e))) return code;
+        if ((code=qw4d_gpu_encode(g,cmd,QW4D_ROPE,&a,(Qwen4GpuSpan[]){row(l->kn,i,1),row(l->key_cache,p,1)},2,e))) return code;
         a.h=hi; a.d=di;
         if ((code=stage(g,cmd,QW4D_ROPE,a,(Qwen4GpuSpan[]){row(l->iqn,i,1),row(l->iqr,i,1)},2,e))) return code;
         if ((p+1)%r==0) {                         /* block b completes at this token */
