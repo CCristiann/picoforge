@@ -159,6 +159,32 @@ static inline float qw4_quant_chunk(device const uchar *row, device const float 
         for (uint i = 0; i < cols; i++) s += w[i] * xb[i];
     return s;
 }
+/* Qwen4 decode: the MXFP4 chunk dot with the block's power of two taken out of the sum.
+ * Every weight of a block is E2M1 magnitude m (a table) times 2^(e-127), so
+ * sum(w x) = 2^(e-127) sum(m x): the same products and additions in the same column order, and a
+ * power of two commutes with FP32 rounding, so the bits are those of the generic chunk whenever
+ * nothing leaves the normal range. Blocks with e in 64..190 (2^-63 .. 2^63) take this form; the
+ * others, and a partial last chunk, the generic one. Per weight: a nibble, a table load, a
+ * multiply and an add instead of building the float's bits (down 2048x512, 8 slots: see
+ * bench/qwen4-35b/decode_20261205). */
+static constant float qw4_e2m1[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                      -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+template <>
+inline float qw4_quant_chunk<QW4Mxfp4>(device const uchar *row, device const float *x, uint k, uint c) {
+    device const uchar *b = row + ulong(c) * 17;
+    device const float *xb = x + c * 32;
+    const uint cols = metal::min(32u, k - c * 32), e = b[0];
+    float s = 0.0f;
+    if (cols == 32 && e >= 64 && e <= 190) {
+        for (uint i = 0; i < 16; i++) s += qw4_e2m1[b[1 + i] & 15u] * xb[i];
+        for (uint i = 0; i < 16; i++) s += qw4_e2m1[b[1 + i] >> 4] * xb[16 + i];
+        return s * as_type<float>(e << 23);
+    }
+    float w[32];
+    QW4Mxfp4::decode(row, c, w);
+    for (uint i = 0; i < cols; i++) s += w[i] * xb[i];
+    return s;
+}
 /* Dot of one packed row with x[0..k). Every lane returns the same total. */
 template <typename F>
 static inline float qw4_quant_row(device const uchar *row, device const float *x, uint k, uint lane) {
@@ -187,10 +213,13 @@ static inline void qw4_quant_rows(device const uchar *row0, ulong row_bytes, uin
     }
     for (uint r = 0; r < R; r++) {
         const uint i = r * tail + lane;
-        float v = 0.0f;
-        for (uint j = 0; j < R; j++) { /* every lane shuffles: uniform control */
-            const float s = metal::simd_shuffle(pooled[j], ushort(i % 32));
-            if (i / 32 == j) v = s;
+        /* Row r's tail sums sit in rounds j0 and j0 + 1 at most (tail < 32): two shuffles
+         * instead of R, the same value selected. Every lane shuffles: uniform control. */
+        const uint j0 = r * tail / 32;
+        float v = metal::simd_shuffle(pooled[j0], ushort(i % 32));
+        if (j0 + 1 < R) {
+            const float s = metal::simd_shuffle(pooled[j0 + 1], ushort(i % 32));
+            if (i / 32 == j0 + 1) v = s;
         }
         if (lane < tail) acc[r] += v;
         out[r] = metal::simd_sum(acc[r]);
