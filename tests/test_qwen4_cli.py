@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -82,6 +83,35 @@ class CliTests(unittest.TestCase):
                 results[tag] = ((path/f'{tag}.f32').read_bytes(), json.loads((path/f'{tag}.json').read_text())['generated_ids'])
             self.assertGreater(len(results['fast'][1]), 4)
             self.assertEqual(results['fast'], results['moe'])
+
+    def test_half_prefill_default_by_model_name(self):
+        """A file named Qwen4-35B-A3B prefills in half unless the flag or the environment says fp32; the
+        same weights under another name keep FP32. The name is added as metadata of exactly one alignment
+        unit, so the tensor data moves by a whole unit and its relative offsets stay valid."""
+        raw, unit = GGUF.read_bytes(), 16384
+        def gs(text): return struct.pack('<Q', len(text)) + text
+        def named(name):
+            kv = gs(b'general.name') + struct.pack('<I', 8) + gs(name) + gs(b'general.zz_pad') + struct.pack('<I', 8)
+            kv += gs(b'x' * (unit - len(kv) - 8))
+            count = struct.unpack_from('<Q', raw, 16)[0]
+            return raw[:16] + struct.pack('<Q', count + 2) + kv + raw[24:]
+        with tempfile.TemporaryDirectory(dir=ROOT/'build/qwen4-g2') as directory:
+            path = Path(directory)
+            base = {k: v for k, v in os.environ.items() if k != 'PICOFORGE_PREFILL_PRECISION'}
+            def logits(model, name, extra=(), env=None):
+                (path/f'{model}.gguf').write_bytes(named(name)); out = path/f'{model}-{len(extra)}-{bool(env)}.f32'
+                done = subprocess.run([str(ROOT/'pf'), '--qwen4', str(path/f'{model}.gguf'), '--tokens',
+                                       ','.join(str((7 * i + 5) % 500) for i in range(40)), '--context', '64', '--chunk', '40',
+                                       '--max-new', '0', '--logits', str(out), *extra], cwd=ROOT, capture_output=True,
+                                      env={**base, **(env or {})})
+                self.assertEqual(done.returncode, 0, done.stderr.decode(errors='replace'))
+                return np.fromfile(out, '<f4').view('<u4')
+            half = logits('q', b'Qwen4-35B-A3B', ['--prefill-precision', 'half'])
+            fp32 = logits('q', b'Qwen4-35B-A3B', ['--prefill-precision', 'fp32'])
+            self.assertFalse(np.array_equal(half, fp32))
+            np.testing.assert_array_equal(logits('q', b'Qwen4-35B-A3B'), half)
+            np.testing.assert_array_equal(logits('q', b'Qwen4-35B-A3B', env={'PICOFORGE_PREFILL_PRECISION': 'fp32'}), fp32)
+            np.testing.assert_array_equal(logits('o', b'Another model'), fp32)
 
     def test_half_prefill_mode(self):
         """R3.5: --prefill-precision half changes a 40-row prefill (GEMM rows) within its reduced-precision

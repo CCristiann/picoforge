@@ -43,6 +43,8 @@ void gguf_inspect(const Gguf *g);
 bool gguf_u32(const Gguf *g, const char *key, uint32_t *out);
 bool gguf_f32(const Gguf *g, const char *key, float *out);
 long gguf_u32s(const Gguf *g, const char *key, uint32_t *out, size_t most);
+/* The bytes of the string `key` (not NUL-terminated, inside the mapped header), or NULL. */
+const char *gguf_text(const Gguf *g, const char *key, size_t *length);
 
 typedef struct { size_t file_offset, bytes; } GgufView;
 typedef struct GgufPlan GgufPlan;

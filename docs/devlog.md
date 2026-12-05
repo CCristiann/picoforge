@@ -2,6 +2,16 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Qwen4-35B-A3B (2026-12-05): half prefill by default, 4-bit dense matrices not kept
+
+Half-precision prefill is now the default for Qwen4-35B-A3B only (matched on `general.name`; the user's
+decision on the numbers below, principle 2). 8K prompt: 15.8-16.0 s -> 11.74 s (516 -> 698 tok/s). Against
+the FP32 prefill over 1278 teacher-forced positions: KL 0.0144, same argmax 96.1%, NLL of the true token
+2.119 -> 2.122 (noise). `--prefill-precision fp32` or the environment variable keeps the reference path,
+which the gates use; Flash-Next stays on FP32. Negative result: the dense matrices in Q4_K instead of
+Q8_0 would give about +6-10% decode but raise KL vs BF16 from 0.076 to 0.125-0.135: not pursued.
+Evidence: `bench/qwen4-35b/dense4_half_20261205`.
+
 ## Inkling: DSpark drafts by default, and three decisions (2026-12-03)
 
 Three questions were left to the human after the last round, and are now answered.

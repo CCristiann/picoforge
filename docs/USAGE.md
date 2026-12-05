@@ -81,7 +81,7 @@ lists those of Inkling. With Qwen:
 | `--no-mtp` | No multi-token prediction. It never changes the output, so this only changes the speed. |
 | `--temp T` | Sampling temperature. |
 | `--power N`, `/power N` | GPU duty cycle 1–100 for a cooler machine; output unchanged. Default 100. |
-| `--prefill-precision half` | `pf`: prefill GEMMs with half operands: faster, slightly different logits. Default `fp32`. |
+| `--prefill-precision fp32\|half` | Prefill GEMMs with FP32 or half operands (also `$PICOFORGE_PREFILL_PRECISION`, read by every command). Half is faster with slightly different logits. Default `half` for Qwen4-35B-A3B (1.3x at 8K, measured neutral), `fp32` for the other models. |
 | `--chunk 2048` | `pf`: larger prefill batches: about 5% faster on long prompts, +1.2 GB. Default 1024. |
 
 The Qwen chat samples (temperature 0.6, top-k 20, top-p 0.95) and drafts with multi-token

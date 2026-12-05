@@ -50,7 +50,8 @@ static void usage(void) {
         "       [--power N] (or $PICOFORGE_POWER; GPU duty cycle 1..100, default 100: pauses between steps\n"
         "        trade speed for a cooler, quieter Mac; not with bench or --teacher-forced)\n"
         "       [--prefill-precision fp32|half] (or $PICOFORGE_PREFILL_PRECISION; half: prefill GEMMs on the\n"
-        "        Neural Accelerators, half operands, FP32 accumulation; decode stays FP32)\n"
+        "        Neural Accelerators, half operands, FP32 accumulation; decode stays FP32.\n"
+        "        Default: half for Qwen4-35B-A3B, fp32 for the other models)\n"
         "       [--temp T] [--top-k K] [--top-p P] [--min-p P] [--seed N] [--no-mtp]\n"
         "Chat (REPL, --chat): sampled (T 0.6, top-k 20, top-p 0.95) with MTP; --temp 0 is greedy.\n"
         "Measurements (bench, --tokens, --logits): greedy, no MTP unless asked.\n"
@@ -387,6 +388,18 @@ static void close_stream(QW4Run *r) {
         (unsigned long long)s.evictions,(double)s.bytes_read/1073741824.0,(double)s.acquire_ns*1e-9);
     qw4_pool_destroy(r->pool); close(r->pool_fd); r->pool=NULL;
 }
+/* The prefill precision of a model when neither the flag nor the environment chose one. Half
+ * operands are the default only where their quality was measured on that model and the human
+ * decided (principle 2): Qwen4-35B-A3B, 1.3x at 8K, KL 0.014 against the FP32 prefill, NLL
+ * unchanged over 1278 positions (bench/qwen4-35b/dense4_half_20261205). Every other model
+ * keeps FP32. The packed context reads the variable when the graph is built. */
+static void prefill_default(const Gguf *g) {
+    static const char half[]="Qwen4-35B-A3B";
+    const char *set=getenv("PICOFORGE_PREFILL_PRECISION"); size_t n;
+    if (set && *set) return;
+    const char *name=gguf_text(g,"general.name",&n);
+    if (name && n>=sizeof half-1 && !memcmp(name,half,sizeof half-1)) setenv("PICOFORGE_PREFILL_PRECISION","half",1);
+}
 /* Model loading shared by the CLI and pf-agent. open: the CPU side (GGUF,
  * config, tokenizer); gpu: device, kernels and weights, with SSD expert
  * streaming when they do not fit. The graph comes later (qw4_run_graph). */
@@ -396,6 +409,7 @@ void qw4_run_open(QW4Run *r,const char *path) {
     qw4_check(qwen4_weights_describe(&r->g,r->config,&r->weights,&e),&e);
     qw4_check(qwen4_tokenizer_load(&r->g,r->config,&r->tok,&e),&e);
     r->c=qwen4_config_view(r->config);
+    prefill_default(&r->g);
 }
 void qw4_run_gpu(QW4Run *r,const char *path,const char *metallib,uint32_t capacity) {
     Qwen4Error e; id<MTLDevice> device=MTLCreateSystemDefaultDevice();
