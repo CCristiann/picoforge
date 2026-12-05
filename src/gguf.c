@@ -128,7 +128,7 @@ static uint32_t le32(const unsigned char *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-/* The bytes of `key` if it has GGUF type `type` (4 uint32, 6 float32, 9 array); gguf_open checked their bounds. */
+/* The bytes of `key` if it has GGUF type `type` (4 uint32, 6 float32, 8 string, 9 array); gguf_open checked their bounds. */
 static const unsigned char *value(const Gguf *g, const char *key, uint32_t type, size_t *bytes) {
     for (size_t i = 0; i < g->metadata_count; i++) {
         const GgufMetadata *m = &g->metadata[i];
@@ -146,6 +146,14 @@ bool gguf_u32(const Gguf *g, const char *key, uint32_t *out) {
     if (!p || n != 4) return false;
     *out = le32(p);
     return true;
+}
+
+const char *gguf_text(const Gguf *g, const char *key, size_t *length) {
+    size_t n;
+    const unsigned char *p = value(g, key, 8, &n);   /* a string: uint64 length, then the bytes */
+    if (!p || n < 8) return NULL;
+    *length = n - 8;
+    return (const char *)p + 8;
 }
 
 bool gguf_f32(const Gguf *g, const char *key, float *out) {

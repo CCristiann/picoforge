@@ -44,4 +44,7 @@ concatenated (1537 ids prefilled, 511 forced).
 The NLL of the true next token does not move (+0.003 nats over 1278 rows, both signs across cases): the
 half prefill perturbs the distribution about a fifth as much as the quantization itself (KL 0.076) without
 a measurable loss of accuracy. Argmax changes are near-ties except one (FP32 margin 1.57 in prose2k).
-The output is not bit-identical to FP32, so the default stays FP32 until the human decides.
+The output is not bit-identical to FP32. The human decided on these numbers (2026-12-05): half is the
+default prefill precision for this model only (matched on `general.name`); `--prefill-precision fp32` or
+`PICOFORGE_PREFILL_PRECISION=fp32` keeps the reference path, and the other models stay on FP32. With the
+new default and no flag (`prefill8k-default.runs.jsonl`): 11.74 s, 698 tok/s, against 15.8-16.0 s.
