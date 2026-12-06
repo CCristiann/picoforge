@@ -1,0 +1,50 @@
+{
+ "what": "Qwen4-35B-A3B, 22 KB prompts never read before (consecutive slices of four source files), one run each, PICOFORGE_NGRAM_ADVISE=0 or 1; the last row reads a prompt again",
+ "runs": [
+  {
+   "prompt": "new-0",
+   "advise": 0,
+   "prompt_tokens": 7626,
+   "prefill_s": 15.834,
+   "ngram_read_s": 4.535,
+   "gpu_s": 11.242,
+   "ngram_calls": 76228
+  },
+  {
+   "prompt": "new-1",
+   "advise": 1,
+   "prompt_tokens": 7520,
+   "prefill_s": 11.474,
+   "ngram_read_s": 0.321,
+   "gpu_s": 11.091,
+   "ngram_calls": 76887
+  },
+  {
+   "prompt": "new-2",
+   "advise": 0,
+   "prompt_tokens": 7472,
+   "prefill_s": 14.986,
+   "ngram_read_s": 3.287,
+   "gpu_s": 11.637,
+   "ngram_calls": 78999
+  },
+  {
+   "prompt": "new-3",
+   "advise": 1,
+   "prompt_tokens": 7479,
+   "prefill_s": 11.94,
+   "ngram_read_s": 0.257,
+   "gpu_s": 11.617,
+   "ngram_calls": 72888
+  },
+  {
+   "prompt": "new-3 again",
+   "advise": 1,
+   "prompt_tokens": 7479,
+   "prefill_s": 11.943,
+   "ngram_read_s": 0.247,
+   "gpu_s": 11.634,
+   "ngram_calls": 72888
+  }
+ ]
+}

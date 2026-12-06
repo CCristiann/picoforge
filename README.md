@@ -57,8 +57,8 @@ connected to power. Speed varies with the prompt, context size and system load.
 |:-|-:|-:|
 | Writing a story | 48 tokens/s | 41 tokens/s |
 | Writing C code, with drafts | 63 tokens/s | 44 tokens/s |
-| Writing after a 22 KB prompt | 47 tokens/s | 36 tokens/s |
-| Reading a 22 KB prompt | 16.6 s | 14.7 s |
+| Writing after a 22 KB prompt | 49 tokens/s | 36 tokens/s |
+| Reading a 22 KB prompt | 11.8 s | 15.6 s |
 | First token of a short prompt | 0.3 s | 0.2 s |
 | Bits per byte on unseen text, lower is better | 1.02 | 0.92 |
 
@@ -67,7 +67,6 @@ connected to power. Speed varies with the prompt, context size and system load.
   Inkling.
 * Drafts are each model's speculative decoding and are on by default. The text is the same with
   and without them.
-* Qwen4 reads the same prompt in 11.4 s once the rows of its n-gram table are in the file cache.
 * Bits per byte says how well a model predicts 13.6 KB of prose and code, in a unit that does not
   depend on the tokenizer. It is not a task benchmark.
 
@@ -349,6 +348,7 @@ decoding and prompt processing precision.
 | `PICOFORGE_SYSTEM` | System prompt for `pf` |
 | `PICOFORGE_SESSIONS` | Folder for saved agent sessions |
 | `PICOFORGE_KV_CACHE` | Folder for server checkpoints |
+| `PICOFORGE_NGRAM_ADVISE` | `0` turns off the read-ahead advice for Qwen's n-gram table (on by default) |
 | `PICOFORGE_INK2_DRAFT` | DSpark mode for Inkling: `auto` (the default when DSpark is installed), or from 0 (off) to 7 draft tokens |
 | `PICOFORGE_INK2_DENSE8` | `1` rounds Inkling's dense weights to 8 bits at load: faster decoding, a slightly different model (experimental) |
 | `PICOFORGE_INK2_CHUNK` | Tokens in one prefill block for Inkling (default 2048). 4096 reads long prompts about 3.5% faster and uses more memory |

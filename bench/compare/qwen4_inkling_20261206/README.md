@@ -3,6 +3,11 @@
 Two open models, one engine, one machine: a MacBook Pro 14" with an M5 Pro (18-core CPU, 20-core
 GPU, 64 GB), macOS 27.2, AC power. Both models run in picoforge at commit `cf7f876f`.
 
+The rows of the 22 KB prompt were measured again the same evening at `bbf91fae`, after a change to
+Qwen4's n-gram reads that this benchmark suggested
+([`qwen4_inkling_ngram_20261206`](../qwen4_inkling_ngram_20261206/README.md)). The tables and the
+chart show the second measurement for those rows, and the notes give the first.
+
 ![Writing speed, the time to read a 22 KB prompt and bits per byte for the two models](chart.png)
 
 | | Qwen4-35B-A3B Q4 | Inkling 2 Mini |
@@ -21,24 +26,26 @@ text for the two models, so the table also gives characters per second.
 | A story, with drafts | 48.7 [46.2, 48.9] | 40.0 [39.7, 40.6] | 217 | 158 |
 | C code | 48.2 [48.2, 48.4] | 40.3 [40.3, 40.4] | 142 | 138 |
 | C code, with drafts | 63.2 [58.9, 63.4] | 43.7 [42.2, 44.4] | 186 | 150 |
-| A summary, after a 22 KB prompt | 47.3 [47.2, 47.4] | 36.2 [36.0, 36.3] | 185 | 155 |
+| A summary, after a 22 KB prompt | 49.4 [43.6, 50.2] | 35.9 [32.1, 36.2] | 193 | 154 |
 
 | Reading (prefill) | Qwen4 | Inkling |
 |---|---:|---:|
 | The 22 KB prompt, in tokens | 7,405 | 7,992 |
-| Time to read it | 16.6 s [16.5, 16.6] | 14.7 s [14.5, 14.9] |
-| The same, in tokens per second | 446 | 546 |
+| Time to read it | 11.8 s [11.5, 12.3] | 15.6 s [14.7, 18.3] |
+| The same, in tokens per second | 628 | 512 |
 | Time to the first token of a short prompt, with drafts (the default) | 0.28 s (story), 0.40 s (code) | 0.19 s (story), 0.27 s (code) |
 
 - **Drafts** are each model's own draft head: multi-token prediction for Qwen4, DSpark for Inkling.
   They are on by default. The text written was identical with and without them in every run. They
   pay on code (1.31x for Qwen4, 1.08x for Inkling) and not on the story (1.01x and 0.98x).
-- **Qwen4's n-gram table.** Of the 16.6 s that Qwen4 takes on the long prompt, 5.2 s are 80,614
-  small reads of its n-gram embedding table from the SSD, one after the other on the CPU. They are
+- **The first measurement of the long prompt** gave 16.6 s [16.5, 16.6] for Qwen4 and 14.7 s
+  [14.5, 14.9] for Inkling, with 47.3 and 36.2 tok/s of decode after it. Of Qwen4's 16.6 s, 5.2 s
+  were 80,614 small reads of its n-gram embedding table from the SSD, one after the other. They are
   that slow when the rows are not in the file cache, which is the case for a text read for the first
-  time and for every run here, because the other model ran in between. Read twice in a row, the same
-  prompt takes 11.4 s (650 tok/s; [`ngram_back_to_back.json`](ngram_back_to_back.json)). The engine
-  could spread these reads over several threads; it does not yet.
+  time and for every run here, because the other model ran in between
+  ([`ngram_back_to_back.json`](ngram_back_to_back.json)). The engine now asks the kernel to read
+  them ahead, and they take 0.35 s. The second session was noisier and Inkling's code did not
+  change: its 14.7 s stands.
 - **Prefill precision.** Qwen4 reads prompts with half-precision operands (its default since
   2026-12-05, [`dense4_half_20261205`](../../qwen4-35b/dense4_half_20261205/README.md)); Inkling
   reads them in FP32.
@@ -70,7 +77,8 @@ questions or uses tools, and 13.6 KB is a small sample. No task benchmark was ru
 
 `tools/eval/compare_models.py` runs `pf` once per sample, under the GPU lock and the guarded
 launcher ([`docs/BENCHMARKS.md`](../../../docs/BENCHMARKS.md)): 3 warm-up and 20 measured runs for
-each of the 10 cells, 230 processes between 19:47 and 20:55. The two models alternate, and the one
+each of the 10 cells, 230 processes between 19:47 and 20:55 (and 46 more for the second measurement
+of the long prompt, 21:22 to 21:42). The two models alternate, and the one
 that goes first changes every round. Greedy decoding (`--temp 0`), 16,384 tokens of context, a pause
 of 5 s after every run. No thermal warning was recorded, and swap did not grow.
 
@@ -86,8 +94,8 @@ of 5 s after every run. No thermal warning was recorded, and swap did not grow.
   logits of 2026-12-05. Inkling's comes from its FP32 Python reference, which the engine matches
   within 1e-4 on short prompts with the real weights. Each model scores every token of a window but its first.
 
-Files: [`runs.csv`](runs.csv) (every run), [`summary.json`](summary.json), [`chart.svg`](chart.svg)
-(`tools/eval/compare_chart.py`). The per-process evidence stays in `build/compare/`, outside git.
+Files: [`runs.csv`](runs.csv) (every run of the first measurement), [`summary.json`](summary.json),
+[`chart.svg`](chart.svg) (`tools/eval/compare_chart.py`, with the second measurement's long cells). The per-process evidence stays in `build/compare/`, outside git.
 
 ```sh
 python -B tools/qwen4_gpu_lock.py -- caffeinate -i -s -d \

@@ -37,10 +37,10 @@
 <path d="M190.0,374.0 h269.5 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-269.5 z" fill="#f47230"/>
 <text x="469.5" y="387.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">43.7</text>
 <text x="178.0" y="438.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">After a 22 KB prompt</text>
-<path d="M190.0,414.0 h292.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-292.0 z" fill="#257de0"/>
-<text x="492.0" y="427.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">47.3</text>
-<path d="M190.0,434.0 h222.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-222.7 z" fill="#f47230"/>
-<text x="422.7" y="447.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">36.2</text>
+<path d="M190.0,414.0 h305.1 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-305.1 z" fill="#257de0"/>
+<text x="505.1" y="427.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">49.4</text>
+<path d="M190.0,434.0 h220.9 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-220.9 z" fill="#f47230"/>
+<text x="420.9" y="447.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">35.9</text>
 <line x1="190" y1="166" x2="190" y2="460" stroke="#666666"/>
 <text x="740.0" y="122.0" font-size="17" fill="#191919" text-anchor="start" font-weight="600">Reading a 22 KB prompt</text>
 <text x="740.0" y="142.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">seconds, lower is better</text>
@@ -55,10 +55,10 @@
 <line x1="1108.0" y1="166" x2="1108.0" y2="220" stroke="#e6e6e6"/>
 <text x="1108.0" y="238.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">20</text>
 <text x="740.0" y="198.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400"></text>
-<path d="M752.0,174.0 h291.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-291.2 z" fill="#257de0"/>
-<text x="1053.2" y="187.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">16.6 s</text>
-<path d="M752.0,194.0 h256.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-256.8 z" fill="#f47230"/>
-<text x="1018.8" y="207.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">14.7 s</text>
+<path d="M752.0,174.0 h205.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-205.8 z" fill="#257de0"/>
+<text x="967.8" y="187.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">11.8 s</text>
+<path d="M752.0,194.0 h273.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-273.8 z" fill="#f47230"/>
+<text x="1035.8" y="207.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">15.6 s</text>
 <line x1="752" y1="166" x2="752" y2="220" stroke="#666666"/>
 <text x="740.0" y="300.0" font-size="17" fill="#191919" text-anchor="start" font-weight="600">Predicting unseen text</text>
 <text x="740.0" y="320.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">bits per byte, lower is better (prose and code, 13 KB)</text>
@@ -78,7 +78,5 @@
 <line x1="752" y1="344" x2="752" y2="398" stroke="#666666"/>
 <text x="740.0" y="468.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">Drafts: each model’s own draft head (multi-token prediction, DSpark).</text>
 <text x="740.0" y="486.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">The text written is the same with and without them.</text>
-<text x="740.0" y="512.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">Qwen4 reads the prompt in 11.4 s when its n-gram rows</text>
-<text x="740.0" y="530.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">are already in the file cache.</text>
 <text x="40.0" y="606.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">Median of 20 runs after 3 warm-ups, one process per run, greedy decoding, 16K context, AC power. Data and method: github.com/CCristiann/picoforge</text>
 </svg>

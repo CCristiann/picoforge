@@ -1,0 +1,1 @@
+Write a C function that parses a decimal IPv4 address such as "192.168.1.20" into a uint32_t and rejects malformed input, then a main() with test cases.

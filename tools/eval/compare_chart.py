@@ -1,6 +1,7 @@
-"""compare_chart.py OUT — OUT/chart.svg from OUT/summary.json and OUT/quality/bits.json
+"""compare_chart.py OUT [LATER] — OUT/chart.svg from OUT/summary.json and OUT/quality/bits.json
 (tools/eval/compare_models.py and compare_bits.py). Three panels, one unit each; the colour follows
-the model. No dependency: the SVG is written by hand.
+the model. The cells that LATER/summary.json measured again replace OUT's. No dependency: the SVG
+is written by hand.
 """
 import json
 from pathlib import Path
@@ -42,8 +43,9 @@ def panel(x, y, width, title, unit, rows, top, ticks, fmt, label_width):
     return out
 
 
-def main(out):
-    cells = {(c['workload'], c['mode'], c['model']): c for c in json.loads((out / 'summary.json').read_text())['cells']}
+def main(out, later):
+    cells = {(c['workload'], c['mode'], c['model']): c for d in (out, later) if d
+             for c in json.loads((d / 'summary.json').read_text())['cells']}
     bits = json.loads((out / 'quality/bits.json').read_text())
     both = lambda f: {m: f(m) for m, _, _ in MODELS}
     decode = lambda w, mode: both(lambda m: cells[w, mode, m]['decode_tok_s']['median'])
@@ -65,12 +67,10 @@ def main(out):
                  [('', both(lambda m: bits[m]['all']['bits_per_byte']))], 1.2, (0, 0.4, 0.8, 1.2), '{:.2f}', 12)
     svg += [text(740, 468, 'Drafts: each model’s own draft head (multi-token prediction, DSpark).', 12.5, MUTED),
             text(740, 486, 'The text written is the same with and without them.', 12.5, MUTED),
-            text(740, 512, 'Qwen4 reads the prompt in 11.4 s when its n-gram rows', 12.5, MUTED),
-            text(740, 530, 'are already in the file cache.', 12.5, MUTED),
             text(40, 606, 'Median of 20 runs after 3 warm-ups, one process per run, greedy decoding, 16K context, AC power. '
                  'Data and method: github.com/CCristiann/picoforge', 12.5, MUTED), '</svg>']
     (out / 'chart.svg').write_text('\n'.join(svg) + '\n')
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) > 2 else None)
