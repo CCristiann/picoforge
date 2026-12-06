@@ -1,0 +1,10 @@
+The user asks for a C function parsing decimal IPv4 into uint32_t and rejecting malformed input, plus main with test cases. This is benign. Need provide code. Need ensure correctness: reject leading zeros? IPv4 can have leading zeros ambiguous; many parsers reject. Need handle octets 0-255, exactly four parts, digits only, no empty, no extra chars, no leading '+', maybe reject leading zeros to avoid octal ambiguity. Use strtol with endptr, check errno, range. Store in network byte order? They say into uint32_t; define host order with octets shifted (a<<24|b<<16|c<<8|d). Mention if need network byte order use htonl. Provide main tests.
+
+Need final only code and brief notes. Ensure no unsafe. Let's craft concise.
+
+Implementation:
+static int parse_ipv4(const char *s, uint32_t *out) {
+ if (!s || !out) return -1;
+ uint32_t addr=0;
+ const char *p=s;
+ for (int i=0;i<4;i++)
