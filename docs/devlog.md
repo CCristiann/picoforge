@@ -2,6 +2,16 @@
 
 Two lines per session: what was done, what comes next. Newest entry first.
 
+## Qwen4-35B-A3B and Inkling 2 Mini on the same prompts (2026-12-06)
+
+The first 20-run protocol bench for both models: one process per sample, the models alternating, three
+prompts frozen in the bench folder (`tools/eval/compare_models.py`; Inkling's `pf -p` got `--runs-jsonl`).
+Decode 48.1 against 40.8 tok/s on a story, 63.2 against 43.7 on code with drafts; a 22 KB prompt read in
+16.6 against 14.7 s. Found on the way: 5.2 s of Qwen4's 16.6 are 80,614 serial reads of n-gram rows from the
+SSD when they are not in the file cache (11.4 s when they are). Quality in bits per byte on the R7 windows
+(`tools/eval/compare_bits.py`): 1.020 against 0.916, Inkling lower on all 8. Next: n-gram reads on several
+threads; a task benchmark was not run. Evidence: `bench/compare/qwen4_inkling_20261206`.
+
 ## Qwen4-35B-A3B (2026-12-05): half prefill by default, 4-bit dense matrices not kept
 
 Half-precision prefill is now the default for Qwen4-35B-A3B only (matched on `general.name`; the user's

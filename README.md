@@ -46,6 +46,34 @@ attention layers. These variants have been checked only on synthetic checkpoints
 **Inkling 2 Mini** runs layers 6 to 17 three times for each token. picoforge uses the official
 weights without quantizing them again: NVFP4 and MXFP8 for the experts, mostly BF16 for the rest.
 
+## Performance
+
+Measured on a MacBook Pro 14" with an M5 Pro and 64 GB of memory, on AC power. Each figure is the
+median of 20 runs after 3 warm-ups, with the same prompts for both models.
+
+| | Qwen4 35B A3B Q4 | Inkling 2 Mini |
+|:-|-:|-:|
+| Writing a story | 48 tokens/s | 41 tokens/s |
+| Writing C code, with drafts | 63 tokens/s | 44 tokens/s |
+| Writing after a 22 KB prompt | 47 tokens/s | 36 tokens/s |
+| Reading a 22 KB prompt | 16.6 s | 14.7 s |
+| First token of a short prompt | 0.3 s | 0.2 s |
+| Bits per byte on unseen text, lower is better | 1.02 | 0.92 |
+
+* A token is not the same amount of text for the two models: the 22 KB prompt is 7,405 tokens for
+  Qwen4 and 7,992 for Inkling. In characters per second Qwen4 writes 1.0 to 1.4 times as fast as
+  Inkling.
+* Drafts are each model's speculative decoding and are on by default. The text is the same with
+  and without them.
+* Qwen4 reads the same prompt in 11.4 s once the rows of its n-gram table are in the file cache.
+* Bits per byte says how well a model predicts 13.6 KB of prose and code, in a unit that does not
+  depend on the tokenizer. It is not a task benchmark.
+
+The [results page](bench/compare/qwen4_inkling_20261206/README.md) has the chart, the spread of
+every figure, the method and the raw data. Qwen3.8 Flash Next Q2 was measured against DwarfStar on
+the same file: 32 tokens/s, 0.97 times DwarfStar's speed. All protocols and results are in
+[BENCHMARKS.md](docs/BENCHMARKS.md).
+
 ## Requirements
 
 * A Mac with an M5 family chip and 64 GB of unified memory
