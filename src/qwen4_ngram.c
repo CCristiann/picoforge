@@ -209,6 +209,34 @@ static Qwen4Status read_exact(QW4eReader *r, uint64_t offset, size_t bytes,
     return QW4_OK;
 }
 
+/* macOS's read-ahead advice. _POSIX_C_SOURCE above hides it: this is <sys/fcntl.h>'s definition. */
+#if defined(__APPLE__) && !defined(F_RDADVISE)
+#define F_RDADVISE 44
+struct radvisory { off_t ra_offset; int ra_count; };
+#endif
+
+/* Ask the kernel to start reading every requested row now, without waiting for it. The rows of a
+ * new text are scattered over a table of tens of GiB and are not in the file cache: read one after
+ * the other, each costs an SSD round trip (~65 us, 5.2 s for a 7.4K-token prompt of Qwen4-35B). With
+ * the advice the SSD works on many of them at once, and the pread calls below, unchanged, find the
+ * pages in the cache. PICOFORGE_NGRAM_ADVISE=0 turns it off. */
+static void advise(const QW4eReader *r, size_t count) {
+#ifdef F_RDADVISE
+    const char *env=getenv("PICOFORGE_NGRAM_ADVISE");
+    if (env && !strcmp(env,"0")) return;
+    uint64_t last=UINT64_MAX;
+    for (size_t i=0; i<count; i++) {
+        uint64_t row=r->requests[i].row;
+        if (row == last) continue;
+        last=row;
+        struct radvisory a={.ra_offset=(off_t)(r->base+row*r->row_bytes),.ra_count=(int)r->row_bytes};
+        (void)fcntl(r->fd,F_RDADVISE,&a);
+    }
+#else
+    (void)r; (void)count;
+#endif
+}
+
 static Qwen4Status reader_read_impl(QW4eReader *r, const uint64_t *rows, size_t count,
     QW4ePread fn, void *context, QW4eLease *lease) {
     if (lease) *lease=(QW4eLease){0};
@@ -225,7 +253,7 @@ static Qwen4Status reader_read_impl(QW4eReader *r, const uint64_t *rows, size_t 
     if (status != QW4_OK) { if (status == QW4_IO) r->stats.os_errno=errno; return status; }
     for (size_t i=0; i<count; i++) r->requests[i]=(Request){rows[i],i};
     qsort(r->requests,count,sizeof(Request),request_order);
-    if (!fn) fn=file_read;
+    if (!fn) { fn=file_read; advise(r,count); }   /* an injected reader (tests) has no file to advise */
     for (size_t begin=0; begin<count;) {
         size_t end=begin+1;
         uint64_t first=r->requests[begin].row, last=first;
