@@ -48,8 +48,10 @@ weights without quantizing them again: NVFP4 and MXFP8 for the experts, mostly B
 
 ## Performance
 
-Measured on a MacBook Pro 14" with an M5 Pro and 64 GB of memory, on AC power. Each figure is the
-median of 20 runs after 3 warm-ups, with the same prompts for both models.
+Measured on a 14-inch MacBook Pro with an M5 Pro, 64 GB of memory and 307 GB/s of memory bandwidth,
+connected to power. Speed varies with the prompt, context size and system load.
+
+**Qwen4 and Inkling on the same prompts.** Each figure is the median of 20 runs after 3 warm-ups.
 
 | | Qwen4 35B A3B Q4 | Inkling 2 Mini |
 |:-|-:|-:|
@@ -70,9 +72,19 @@ median of 20 runs after 3 warm-ups, with the same prompts for both models.
   depend on the tokenizer. It is not a task benchmark.
 
 The [results page](bench/compare/qwen4_inkling_20261206/README.md) has the chart, the spread of
-every figure, the method and the raw data. Qwen3.8 Flash Next Q2 was measured against DwarfStar on
-the same file: 32 tokens/s, 0.97 times DwarfStar's speed. All protocols and results are in
-[BENCHMARKS.md](docs/BENCHMARKS.md).
+every figure, the method and the raw data.
+
+**Qwen3.8 Flash Next Q2.** 20 measured runs, without speculative decoding, under a different
+protocol from the table above.
+
+| Test | Result |
+|:-|-:|
+| Decoding after a short prompt | 32.2 tokens/s |
+| Decoding with an 8K context | 29.0 tokens/s |
+| Processing an 8K prompt | 26.9 s |
+
+[Benchmarks](docs/BENCHMARKS.md#results) has the complete results, and [`bench/`](bench/README.md)
+has the measurement data.
 
 ## Requirements
 
@@ -342,28 +354,6 @@ decoding and prompt processing precision.
 | `PICOFORGE_INK2_CHUNK` | Tokens in one prefill block for Inkling (default 2048). 4096 reads long prompts about 3.5% faster and uses more memory |
 
 Saved sessions and server checkpoints contain conversation data. Treat their folders as private.
-
-## Performance
-
-These results were measured on a 14-inch MacBook Pro with an M5 Pro, 64 GB of memory and 307 GB/s of
-memory bandwidth, connected to power. Speed varies with the prompt, context size and system load.
-
-| Model | Test | Result |
-|:-|:-|:-|
-| Qwen Q2 | Decoding after a short prompt | 32.2 tokens/s |
-| Qwen Q2 | Decoding with an 8K context | 29.0 tokens/s |
-| Qwen Q2 | Processing an 8K prompt | 26.9 s |
-| Inkling 2 Mini | Decoding after a short prompt | 42.2 tokens/s |
-| Inkling 2 Mini | Decoding after a 3,668-token prompt | 38.3 tokens/s |
-| Inkling 2 Mini | Processing a 3,668-token prompt | 553 tokens/s |
-
-These figures do not include speculative decoding. The Qwen results use 20 measured runs. The
-Inkling results come from alternating pairs of runs and have not yet been confirmed with the 20-run
-protocol. The two models were tested under different conditions, so this table does not compare
-them. Output quality has not been compared either.
-
-[Benchmarks](docs/BENCHMARKS.md#results) has the complete results, and [`bench/`](bench/README.md)
-has the measurement data.
 
 ## How it works
 
