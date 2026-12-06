@@ -1,0 +1,19 @@
+ dal percorso critico | Già, poi R5 |
+| Cache esperti con politica di sostituzione, `pread` parallele, `F_NOCACHE`, prefetch, I/O sovrapposto al calcolo | Q4K in 64 GiB | R5 |
+| Thread di I/O con QoS adeguata | 18 core CPU liberi durante il decode | R5 |
+| Limite wired `iogpu.wired_limit_mb` | Solo spiegato: decide e lancia l'utente | R5 |
+| Attivazioni half / KV FP16 | Solo modalità opzionale con gate proprio | R3, R6 |
+| Pesi mmap no-copy | Zero copie in memoria unificata | Già |
+| Termica: `powermetrics`, ordine alternato, GPU mai ferma dentro un token | Misure oneste | Tutte |
+
+## Tappe
+
+| Tappa | Contenuto | Uscita |
+|---|---|---|
+| **R0** Misura | Probe delle capacità, profilo per op, byte per token reali, harness di confronto con DwarfStar, baseline | Tabella "op → µs, GB/s" e baseline in `bench/` |
+| **R1** Decode Q2 | Matvec cooperativi per formato, MoE fuso, grafo snellito | Decode ≥ 0,95 × DwarfStar, gate verdi |
+| **R2** Terminale | `./picoforge` interattivo come `./ds4`: chat multi-turno in streaming, `/help`, `/read FILE`, `/ctx N`, `/quit`, Ctrl+C, `-p`, `--mtp`, comando bench | Uso quotidiano dal terminale; UI web secondaria |
+| **R3** Prefill | GEMM simdgroup poi TensorOps, esperti raggruppati, GDN a chunk, attention a blocchi | Prefill 8K ≥ 0,95 × DwarfStar |
+| **R4** MTP | Profondità adattiva, verifica multi-riga | Confronto con `ds4 --mtp` sugli stessi prompt |
+| **R5** Streaming SSD | Banda SSD misurata, cache esperti, prefetch, overlap; Flash-Next Q4K | Q4K gira su 64 GiB, numeri misurati, nessuno swap |
+| **R4.5** Pulizia | Fatta 2

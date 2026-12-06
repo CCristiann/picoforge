@@ -1,0 +1,22 @@
+
+    for (size_t j=0;j<2;j++) { G2Weight w; TRY(bind_weight(f,i,roles[j],&w,e)); l->eb[j]=w.binding; l->el[j]=w.layout; }
+    Qwen38GpuF32 *gains[]={&l->ew.gamma_key,&l->ew.gamma_query,&l->ew.gamma_conv,&l->ew.taps};
+    for (size_t j=0;j<4;j++) TRY(constant(f,i,roles[j+2],gains[j],2,(size_t[]){j<3 ? h : h*d,j<3 ? d : c->conv_kernel},e));
+    ALLOC(l->ew.rows,false,f->max_tokens,(size_t)c->head_count*c->head_dim);
+    ALLOC(l->ew.history,true,(c->conv_kernel-1)*c->order,h*d);
+    TRY(qwen38_ngram_open(f->gguf,c,f->max_tokens,32u<<20,&l->es,e));
+    TRY(qwen38_ngram_state_create(l->es,(Qwen38StateKey){f->config,i,1},&l->estate,e));
+    TRY(q38e_ngram_gpu_bind(l->estate,f->session,e));
+    if (!f->ew.key.span.buffer) {
+        size_t t=f->max_tokens;
+        ALLOC(f->ew.key,false,t,h,d); ALLOC(f->ew.query,false,t,h,d);
+        ALLOC(f->ew.value,false,t,d); ALLOC(f->ew.gate,false,t,h);
+        ALLOC(f->ew.u,false,t,h,d); ALLOC(f->ew.z,false,t,h,d);
+        ALLOC(f->ew.conv,false,t,h,d); ALLOC(f->ew.delta,false,t,h,d);
+    }
+    return Q38_OK;
+}
+static Qwen38Status scratch(Qwen38GpuForward *f,Qwen38Error *e) {
+    size_t t=f->max_tokens,h=f->c.hc.streams,d=f->c.hidden_size,rank=f->c.hc.low_rank;
+    ALLOC(f->r,false,t,h,d); ALLOC(f->normed,false,t,h,d); ALLOC(f->gate,false,t,h,d);
+    ALLOC(f->low,false,t,rank

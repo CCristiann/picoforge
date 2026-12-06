@@ -1,0 +1,21 @@
+{
+ "what": "the long prompt read by Qwen4 twice in a row, no other model in between (a: after an Inkling run; b: right after a)",
+ "runs": {
+  "a": {
+   "prefill_s": 14.870187,
+   "prompt_tokens": 7405,
+   "prepare_s": 3.505684,
+   "gpu_s": 11.31253625,
+   "ngram_calls": 80614,
+   "ngram_bytes": 20637440
+  },
+  "b": {
+   "prefill_s": 11.399067,
+   "prompt_tokens": 7405,
+   "prepare_s": 0.059901,
+   "gpu_s": 11.28583625,
+   "ngram_calls": 80614,
+   "ngram_bytes": 20637440
+  }
+ }
+}

@@ -1,0 +1,26 @@
+30 KB); tabella n-gram 95,4 GiB su disco; il resto 6,3 GiB. File 137,1 GiB.
+- Q4K (roadmap, da verificare sul file): ~62 GiB di esperti, ~2,6 MB l'uno; ~8 GiB non-esperti;
+  file 165 GiB; ~1,3 GB di esperti letti per token (48 layer × 10 esperti).
+- Costo per token = `m × 1,3 GB`, con m il tasso di miss della cache; il tempo dipende dalla banda
+  dell'SSD e dalla parte dello stallo che non si riesce a nascondere.
+
+## Obiettivi, non-obiettivi, anti-obiettivi
+
+Obiettivi: Q4K che gira su 64 GiB senza swap; logits **identici bit per bit** tra esecuzione
+residente e in streaming a ogni dimensione di cache; numeri col protocollo di `docs/BENCHMARKS.md`.
+
+Non-obiettivi: velocità pari al residente Q2; contesti oltre 8K; più sessioni; ottimizzare il
+prefill in streaming oltre quello che serve a usare il modello.
+
+Anti-obiettivi: un risultato più veloce ma con deriva numerica non spiegata; kernel copiati da
+DwarfStar; numeri senza protocollo; leggere i pesi con `mmap` del file intero (l'RSS e le pagine
+wired devono restare entro il budget).
+
+## Fasi e gate
+
+**R5.0 — Misure, senza scaricare nulla.** (a) Banda e latenza dell'SSD con letture casuali da
+256 KB / 1,4 MB / 2,6 MB, 1-16 thread, sulla regione n-gram del Q2 (fredda), con `F_NOCACHE`;
+lettura sequenziale per il picco. (b) Tracce di routing reali (`Q38_ROUTE_LOG`) su testi di più
+tipi, e un simulatore di politiche di cache (LRU globale, LRU per layer, statica per frequenza,
+LFU) che dà il tasso di miss in funzione della cache. (c) tok/s previsto = f(miss, banda).
+**Gate:** se la previsione migliore con la cache da ~36 GiB sta sotto i

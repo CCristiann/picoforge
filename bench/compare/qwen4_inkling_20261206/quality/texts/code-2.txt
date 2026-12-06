@@ -1,0 +1,24 @@
+],cmd.error_word,4)) return fail(e,Q38_INVALID_ARGUMENT,"error alias");
+        for (size_t j=0;j<i;j++) if (i>=6 && overlap(v[i].span,bytes[i],v[j].span,bytes[j]))
+            return fail(e,Q38_INVALID_ARGUMENT,"PLE alias");
+    }
+    for (size_t i=0;i<2;i++) if (layouts[i].n_experts!=1 || layouts[i].k_logical!=width ||
+        layouts[i].n_out!=(i ? d : ch)) return fail(e,Q38_SHAPE,"projection layout");
+    /* Validate both live packed bindings before recording either product,
+     * and protect every writable stage/history from resident weight aliases. */
+    for (size_t i=0;i<2;i++) {
+        Qwen38GpuF32 x=w->rows,y=i ? w->value : flat(w->key);
+        x.dim[0]=y.dim[0]=0; x.span.bytes=y.span.bytes=0;
+        code=q38_packed_encode(b,&cmd,store,bindings[i],layouts+i,0,x,y,e);
+        if (code) return code;
+        Qwen38GpuSpan weight={gpu_weights_buffer(store,bindings[i]),bindings[i]->offset,layouts[i].tensor_bytes};
+        for (size_t j=6;j<15;j++) if (overlap(weight,weight.bytes,v[j].span,bytes[j]))
+            return fail(e,Q38_INVALID_ARGUMENT,"PLE view aliases weights");
+    }
+    if (!t) return fail(e,Q38_OK,NULL);
+    code=q38_packed_encode(b,&cmd,store,bindings[0],&layouts[0],0,w->rows,flat(w->key),e);
+    if (!code) code=q38_packed_encode(b,&cmd,store,bindings[1],&layouts[1],0,w->rows,w->value,e);
+    if (code) return code;
+    [(__bridge id<MTLComputeCommandEncoder>)cmd.compute_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    Q38CGpuSpec spec={.eps=c->rms_eps,.conv={ch,c->conv_kernel,c->order,true}};
+#define OP(op,...) do { Qwen38GpuF32 vv[]={__VA_ARGS__

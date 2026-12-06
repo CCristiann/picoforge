@@ -1,0 +1,31 @@
+# G1 — grafo ordinario Qwen3.8 su CPU
+
+2026-10-13 · coordinatore · branch `coord/qwen38-g1-cpu`, worktree
+`../picoforge-g1-cpu`, base G0 `245ef41` (contiene BASE_INTEGRATA_V2 `a84c249`).
+Nessun merge/push su `main`. Formule, ABI dei componenti, precisione e
+ownership di `integration.md` §2–7 restano invariati.
+
+## Cosa fa
+
+`src/qwen38_forward.c` compone soltanto operatori esistenti, nell'ordine di
+`Qwen4ExpTextModel.forward` e `Qwen4ExpTextDecoderLayer.forward` (sorgente
+upstream fissato, SHA-256 `f94401c1…`):
+
+```text
+embedding (B decode_row) → ripetizione su H flussi
+per ciascun layer del catalogo A (GDN o QSA, has_ple):
+  [PLE: E prepare/read/ple_cpu → R += Delta una sola volta]
+  GDN: q38c_block_cpu di C (HC-attn, proiezioni B, conv, scan, norma, Wout, inject)
+  QSA: HC-attn (primitive C) → proiezioni B → D begin/attention_cpu → Wout B → hc_add
+  HC-ffn (primitive C) → MoE F (router F32, esperti/condiviso via B) → hc_add
+mixer HC finale senza inject → LM head non tied (B), solo sulle righe richieste
+```
+
+Nessun ruolo cercato per nome a runtime, nessuna costante hardcoded al posto
+del catalogo, MTP escluso. La sessione possiede `next_pos`: avanza solo dopo il
+successo di **tutti** i layer. D `finish` ed E `commit` sono rimandati alla
+fine dell'append; qualunque errore dopo una mutazione abortisce i job E,
+chiude i ticket D come falliti e invalida la sessione fino a `reset`. I
+rifiuti di preflight (token fuori vocabolario, chunk/contesto superati, logits
+malformati) avvengono prima di ogni mutazione e lasciano la sessione valida.
+`layers < trunk_blocks` esegue un
