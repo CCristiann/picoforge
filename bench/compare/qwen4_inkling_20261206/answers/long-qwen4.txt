@@ -1,0 +1,4 @@
+Here is a five-bullet summary of the project history and source file:
+
+*   **Project Evolution:** The project transitioned from a custom Qwen3 engine (Phases 0–4, July–October 2026) to a native engine for the larger Qwen3.8-Flash-Next model (125B parameters), driven by the need to run significantly larger models on a 64 GiB Mac.
+*   **Qwen3 Engine Achievements:** The earlier engine successfully implemented CPU and Metal GPU acceleration, quantization (Q8/Q4), and speculative decoding for Mixture

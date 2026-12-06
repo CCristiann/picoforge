@@ -1,0 +1,41 @@
+ including disconnect.
+        if not isinstance(prompt,str) or not prompt.strip() or len(prompt.encode())>65536:
+            raise ValueError('Scrivi un messaggio da 1 a 65536 byte.')
+        if not isinstance(max_new,int) or isinstance(max_new,bool) or not 1<=max_new<=min(2048,self.context):
+            raise ValueError('Limite di risposta non valido.')
+        messages=self.history+[{'role':'user','content':prompt}]
+        if len(messages)>127:
+            raise ValueError('Troppi turni. Avvia una nuova conversazione.')
+        header=f'G {max_new} {len(messages)}\n'
+        body=''.join(('U' if m['role']=='user' else 'A')+' '+m['content'].encode().hex()+'\n' for m in messages)
+        with self.control:
+            self.active=True; self.started=False; self.cancel=False
+        # A token limit or cooperative stop can split a UTF-8 character.
+        # Publish a replacement for an incomplete final character, just as
+        # TextDecoder does, and replay exactly this visible text next turn.
+        decoder=codecs.getincrementaldecoder('utf-8')('replace'); answer=''
+        try:
+            self.process.stdin.write((header+body).encode()); self.process.stdin.flush()
+            while True:
+                event=self.events.get()
+                kind=event['event']
+                if kind=='started':
+                    with self.control:
+                        self.started=True
+                        if self.cancel: self.process.send_signal(signal.SIGUSR1)
+                elif kind=='token':
+                    text=decoder.decode(bytes.fromhex(event.pop('hex')))
+                    answer+=text; event['text']=text
+                elif kind=='done':
+                    tail=decoder.decode(b'',final=True)
+                    if tail: answer+=tail; yield {'event':'token','text':tail}
+                    # Keep exactly the assistant text seen by the user, including a stopped prefix.
+                    # Cancelling before any output leaves the previous conversation intact.
+                    with self.control:
+                        if answer: self.history=messages+[{'role':'assistant','content':answer}]
+                        self.metrics=event
+                    yield event; return
+                elif kind=='error':
+                    yield event; return
+                yield event
+        except Exception as error:

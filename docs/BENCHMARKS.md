@@ -111,6 +111,12 @@ comes from prefill. The ratio is median against median.
 inside one process and prints prefill tok/s, decode tok/s and TTFT as median
 and p10/p90. `--bench-csv FILE` keeps the raw rows.
 
+**Two models on the same prompts.** `tools/eval/compare_models.py` runs `pf` once per sample for
+each model, 3 warm-ups and 20 measured samples per cell. The models alternate and the first one
+changes every round. Their tokenizers differ, so every speed is also reported per character.
+`tools/eval/compare_bits.py` scores the same text with both models in bits per byte, a quality
+number that does not depend on the tokenizer.
+
 **Profiles.** `--profile FILE.csv` splits the command buffer into one encoder per
 operation. That changes the cost, so per-operation rows locate the bottleneck,
 and the unsplit total remains the baseline.
@@ -152,10 +158,31 @@ The Q2 file against DwarfStar `fc80bd6`, on the same file and machine: paired ru
 - Q4 with experts streamed from the SSD: ~18–19 tok/s (it does not fit in 64 GB otherwise).
 - Q2 against Q4 on an unseen corpus: KL 0.40, top-1 agreement 77%, perplexity +8%.
 
+### Qwen4-35B-A3B and Inkling 2 Mini on the same prompts
+
+One process per sample, 3 warm-ups and 20 measured per cell, the two models alternating, greedy
+decoding, 16,384 tokens of context
+([`qwen4_inkling_20261206`](../bench/compare/qwen4_inkling_20261206/README.md)). Median [p10, p90].
+
+| | Qwen4-35B-A3B Q4 | Inkling 2 Mini |
+|---|---:|---:|
+| Decode, a story | 48.1 [47.7, 48.2] tok/s, 214 chars/s | 40.8 [40.8, 40.8] tok/s, 161 chars/s |
+| Decode, a story, with drafts | 48.7 [46.2, 48.9] tok/s | 40.0 [39.7, 40.6] tok/s |
+| Decode, C code | 48.2 [48.2, 48.4] tok/s, 142 chars/s | 40.3 [40.3, 40.4] tok/s, 138 chars/s |
+| Decode, C code, with drafts | 63.2 [58.9, 63.4] tok/s | 43.7 [42.2, 44.4] tok/s |
+| Decode, after a 22 KB prompt | 47.3 [47.2, 47.4] tok/s, 185 chars/s | 36.2 [36.0, 36.3] tok/s, 155 chars/s |
+| Prefill, the 22 KB prompt | 16.6 s [16.5, 16.6], 7,405 tokens, 446 tok/s | 14.7 s [14.5, 14.9], 7,992 tokens, 546 tok/s |
+| Bits per byte, 13.6 KB of prose and code | 1.020 | 0.916 |
+
+- Qwen4's prefill includes 5.2 s of n-gram rows read from the SSD, which were never in the file
+  cache because the other model ran in between. Read twice in a row, the prompt takes 11.4 s
+  (650 tok/s).
+- The text was identical with and without drafts in every run.
+
 ### Inkling 2 Mini
 
-Alternating pairs, not the 20-run protocol, which is still to do. The rows below are without DSpark
-drafts (`PICOFORGE_INK2_DRAFT=0`).
+Alternating pairs from the optimization steps, not the 20-run protocol; the section above has the
+protocol figures. The rows below are without DSpark drafts (`PICOFORGE_INK2_DRAFT=0`).
 
 | | | how it was measured |
 |---|---:|---|

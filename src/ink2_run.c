@@ -42,7 +42,7 @@ typedef struct {
     bool draft_asked;            /* --draft or PICOFORGE_INK2_DRAFT was given */
     Ink2State cpu;               /* --cpu: the C path instead of Metal */
     int use_cpu;
-    const char *metallib, *path, *ids_path;
+    const char *metallib, *path, *ids_path, *runs_path;
     double load_s;
     uint32_t n_ctx, max_new;
     float effort, on_effort;     /* on_effort: what /think goes back to */
@@ -394,6 +394,18 @@ static const char *default_metallib(const char *argv0) {
     return path;
 }
 
+/* --runs-jsonl: one line with the field names of qwen4's (src/qwen4_run.m), so that one benchmark
+ * script reads both engines. decode_s starts after the first token, which the prefill produces. */
+static void write_run(const Run *r, const ChatStats *s) {
+    FILE *f = fopen(r->runs_path, "a");
+    if (!f) die("cannot open %s", r->runs_path);
+    fprintf(f, "{\"event\":\"done\",\"load_s\":%.9f,\"prefill_s\":%.9f,\"decode_s\":%.9f,\"prompt_tokens\":%zu,"
+               "\"generated_tokens\":%zu,\"decode_tokens\":%zu,\"context\":%u,\"draft\":%d,\"draft_accepted\":%.4f}\n",
+            r->load_s, s->prefill_s, s->decode_s, s->prefilled, s->generated, s->generated ? s->generated - 1 : 0,
+            r->n_ctx, r->draft, s->accepted);
+    if (fclose(f)) die("cannot write %s", r->runs_path);
+}
+
 int ink2_cli(int argc, char **argv) {
     if (argc < 3) die("pf: missing model path");
     Run r = {0};
@@ -420,6 +432,7 @@ int ink2_cli(int argc, char **argv) {
         else if (!strcmp(o, "--seed")) seed = strtoull(VALUE(), NULL, 10);
         else if (!strcmp(o, "--power")) r.power = atoi(VALUE());
         else if (!strcmp(o, "--token-ids")) r.ids_path = VALUE();
+        else if (!strcmp(o, "--runs-jsonl")) r.runs_path = VALUE();
         else if (!strcmp(o, "--metallib")) r.metallib = VALUE();
         else if (!strcmp(o, "--think")) r.show_think = 1;
         else if (!strcmp(o, "--no-think")) r.show_think = 0;
@@ -429,7 +442,7 @@ int ink2_cli(int argc, char **argv) {
             puts("Inkling 2 (inkling2_loop) options: -p TEXT  -c CTX  -n N  --effort 0..0.99  --temp T  --top-p P\n"
                  "  --top-k K  --seed S  --think / --no-think (show or hide the reasoning)  --power 1..100  --cpu\n"
                  "  --draft auto|0..7 (speculative decoding with MODEL.dspark: the same text; default auto, 0 turns it off)\n"
-                 "  --metallib FILE  --token-ids FILE\n"
+                 "  --metallib FILE  --token-ids FILE  --runs-jsonl FILE (with -p: the timings of the answer)\n"
                  "Without -p, the chat (/help inside).");
             return 0;
         } else die("pf: option %s is not supported for Inkling 2 models (pf -m ink -h)", o);
@@ -471,6 +484,7 @@ int ink2_cli(int argc, char **argv) {
             fprintf(stderr, "[prompt %zu tokens %.1f tok/s, answer %zu tokens %.1f tok/s]\n", s.prefilled,
                     (double)s.prefilled / s.prefill_s, s.generated,
                     s.generated > 1 ? (double)(s.generated - 1) / s.decode_s : 0.0);
+            if (r.runs_path) write_run(&r, &s);
         } else rc = 1;
     } else {
         chat_loop(&(ChatEngine){.ctx = &r, .min_context = 64, .max_context = r.m.c.context, .power = &r.power,

@@ -1,0 +1,27 @@
+`), annotazione
+  termica, `caffeinate -i` per le run lunghe. `powermetrics` richiede sudo con
+  password: si annota `pmset -g therm` + `NSProcessInfo.thermalState` e lo si
+  dichiara. La baseline lenta usa le ripetizioni possibili, dichiarate.
+- Evidenze in `bench/qwen38_r0_<AAAAMMGG>/` e `bench/qwen38_r1_<AAAAMMGG>/`
+  (data della run). Mai sovrascrivere evidenze; ogni run in una cartella nuova.
+- Nessun download, dipendenza nuova o modifica di sistema. Nessun push/PR.
+  Non toccare altri worktree né `../ds4-qwen38-baseline` (solo lettura/esecuzione).
+- Nei file committati niente percorsi assoluti personali.
+- DwarfStar è riferimento di tecniche, non sorgente: nessun kernel copiato.
+  Un'idea adattata si cita nel commento (`ds4 fc80bd6, MIT, file:funzione`).
+- Ogni task ≤ ~150 righe nuove (se serve di più, si divide e si avvisa
+  l'orchestratore). Test verdi prima di ogni commit, un commit per modifica
+  logica, messaggio inglese all'imperativo, trailer
+  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Ogni task aggiunge in `docs/devlog.md`, sezione **R0/R1** in cima, una nota
+  di 5–15 righe: concetto (cos'è, perché, matematica se serve), cosa è
+  cambiato, numero misurato.
+- Non iniziare R2.
+
+## Review Focus
+
+1. **Forme non multiple della tile**: `n_out` ∈ {1, 3, 33, 512, 248320},
+   `K` ∈ {32, 640, 2560}, blocchi Q8_0 parziali in coda. Ci si aspetta lo stesso
+   risultato dell'oracolo entro tolleranza e nessuna scrittura fuori da `y`.
+   Test: `test_shapes_not_multiple_of_tile` (Task 7, riusato da 9, 11).
+2. **`k_logical
