@@ -1,0 +1,94 @@
+{
+ "cells": [
+  {
+   "workload": "long",
+   "mode": "plain",
+   "model": "qwen4",
+   "runs": 20,
+   "prompt_bytes": 22043,
+   "prompt_tokens": 7405,
+   "generated_tokens": 128,
+   "prefill_s": {
+    "median": 11.78926,
+    "p10": 11.491976,
+    "p90": 12.268665
+   },
+   "prefill_tok_s": {
+    "median": 628.1140634756374,
+    "p10": 603.5701520907123,
+    "p90": 644.3626405067328
+   },
+   "prefill_bytes_s": {
+    "median": 1869.7526402692065,
+    "p10": 1796.691001017633,
+    "p90": 1918.1209567440796
+   },
+   "decode_tok_s": {
+    "median": 49.39226955073576,
+    "p10": 43.640092255842276,
+    "p90": 50.21876797940635
+   },
+   "answer_chars_per_token": 3.90625,
+   "decode_chars_s": {
+    "median": 192.93855293256155,
+    "p10": 170.4691103743839,
+    "p90": 196.16706241955606
+   },
+   "load_s": {
+    "median": 0.656853,
+    "p10": 0.467896,
+    "p90": 1.654527
+   },
+   "one_text_in_every_run": true,
+   "thermal_warnings": 0,
+   "swap_growth_bytes": 0
+  },
+  {
+   "workload": "long",
+   "mode": "plain",
+   "model": "inkling",
+   "runs": 20,
+   "prompt_bytes": 22043,
+   "prompt_tokens": 7992,
+   "generated_tokens": 128,
+   "prefill_s": {
+    "median": 15.6090685,
+    "p10": 14.725398,
+    "p90": 18.322511
+   },
+   "prefill_tok_s": {
+    "median": 512.0385963411084,
+    "p10": 436.1847565543828,
+    "p90": 542.7357549181353
+   },
+   "prefill_bytes_s": {
+    "median": 1412.2706180113928,
+    "p10": 1203.0556292202527,
+    "p90": 1496.9374681757329
+   },
+   "decode_tok_s": {
+    "median": 35.948880846099115,
+    "p10": 32.14284177648172,
+    "p90": 36.182325873981235
+   },
+   "answer_chars_per_token": 4.28125,
+   "decode_chars_s": {
+    "median": 153.90614612236186,
+    "p10": 137.61154135556234,
+    "p90": 154.90558264798216
+   },
+   "load_s": {
+    "median": 0.3939005,
+    "p10": 0.382359,
+    "p90": 0.404326
+   },
+   "one_text_in_every_run": true,
+   "thermal_warnings": 0,
+   "swap_growth_bytes": 0
+  }
+ ],
+ "same_text_plain_and_draft": {
+  "long-qwen4": true,
+  "long-inkling": true
+ }
+}

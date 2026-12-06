@@ -163,6 +163,8 @@ The Q2 file against DwarfStar `fc80bd6`, on the same file and machine: paired ru
 One process per sample, 3 warm-ups and 20 measured per cell, the two models alternating, greedy
 decoding, 16,384 tokens of context
 ([`qwen4_inkling_20261206`](../bench/compare/qwen4_inkling_20261206/README.md)). Median [p10, p90].
+The rows of the 22 KB prompt are a second measurement of the same evening, after Qwen4's n-gram rows
+began to be read ahead ([`qwen4_inkling_ngram_20261206`](../bench/compare/qwen4_inkling_ngram_20261206/README.md)).
 
 | | Qwen4-35B-A3B Q4 | Inkling 2 Mini |
 |---|---:|---:|
@@ -170,13 +172,14 @@ decoding, 16,384 tokens of context
 | Decode, a story, with drafts | 48.7 [46.2, 48.9] tok/s | 40.0 [39.7, 40.6] tok/s |
 | Decode, C code | 48.2 [48.2, 48.4] tok/s, 142 chars/s | 40.3 [40.3, 40.4] tok/s, 138 chars/s |
 | Decode, C code, with drafts | 63.2 [58.9, 63.4] tok/s | 43.7 [42.2, 44.4] tok/s |
-| Decode, after a 22 KB prompt | 47.3 [47.2, 47.4] tok/s, 185 chars/s | 36.2 [36.0, 36.3] tok/s, 155 chars/s |
-| Prefill, the 22 KB prompt | 16.6 s [16.5, 16.6], 7,405 tokens, 446 tok/s | 14.7 s [14.5, 14.9], 7,992 tokens, 546 tok/s |
+| Decode, after a 22 KB prompt | 49.4 [43.6, 50.2] tok/s, 193 chars/s | 35.9 [32.1, 36.2] tok/s, 154 chars/s |
+| Prefill, the 22 KB prompt | 11.8 s [11.5, 12.3], 7,405 tokens, 628 tok/s | 15.6 s [14.7, 18.3], 7,992 tokens, 512 tok/s |
 | Bits per byte, 13.6 KB of prose and code | 1.020 | 0.916 |
 
-- Qwen4's prefill includes 5.2 s of n-gram rows read from the SSD, which were never in the file
-  cache because the other model ran in between. Read twice in a row, the prompt takes 11.4 s
-  (650 tok/s).
+- In the first measurement the prefill took 16.6 s [16.5, 16.6] for Qwen4 and 14.7 s [14.5, 14.9]
+  for Inkling. 5.2 s of Qwen4's were n-gram rows read from the SSD one after the other; read ahead
+  (`F_RDADVISE`), they take 0.35 s. The second session was noisier, and Inkling's code did not
+  change between the two.
 - The text was identical with and without drafts in every run.
 
 ### Inkling 2 Mini

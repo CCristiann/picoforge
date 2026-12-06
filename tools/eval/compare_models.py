@@ -91,7 +91,7 @@ def one(launch, raw_dir, text, workload, mode, model):
                 prefill_prepare_s=run.get('prefill_profile', {}).get('prepare_s', '')), got   # Qwen4: n-gram rows from the SSD
 
 
-def run(out, budget, cooldown):
+def run(out, budget, cooldown, only):
     from qwen4_compare import Launcher
     assert 'PICOFORGE_GPU_LOCK_FD' in os.environ, 'run under tools/qwen4_gpu_lock.py'
     texts, path, started = prompts(out), out / 'runs.csv', time.monotonic()
@@ -105,10 +105,10 @@ def run(out, budget, cooldown):
             w.writeheader()
         for round_ in range(WARMUP + REPEAT):
             for workload, mode, model in cells(round_):
-                if (round_, workload, mode, model) in done:
+                if (round_, workload, mode, model) in done or (only and workload != only):
                     continue
                 if time.monotonic() - started > budget:
-                    return print(f'budget reached: {len(done)} of {(WARMUP + REPEAT) * len(cells(0))} runs', flush=True)
+                    return print(f'budget reached: {len(done)} runs done', flush=True)
                 if subprocess.run(['pgrep', '-lx', 'pf|pf-server|pf-agent|ds4|ds4-server|ds4-bench']).returncode == 0:
                     raise RuntimeError('another engine process is running: stop')
                 row, got = one(Launcher(), raw_dir, texts[workload], workload, mode, model)
@@ -169,9 +169,10 @@ def main():
     ap.add_argument('out', type=Path)
     ap.add_argument('--budget', type=float, default=480, help='seconds after which no new run starts')
     ap.add_argument('--cooldown', type=float, default=5, help='seconds of pause after every run')
+    ap.add_argument('--only', choices=tuple(WORKLOADS), help='run this workload alone (a later measurement of one cell)')
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    report(a.out) if a.what == 'report' else run(a.out.resolve(), a.budget, a.cooldown)
+    report(a.out) if a.what == 'report' else run(a.out.resolve(), a.budget, a.cooldown, a.only)
 
 
 if __name__ == '__main__':
