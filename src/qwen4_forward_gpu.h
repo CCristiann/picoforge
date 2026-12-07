@@ -79,8 +79,15 @@ size_t qwen4_gpu_checkpoint_bytes(const Qwen4GpuForward *);
  * Read needs a graph created with the same model, capacity, chunk and MTP
  * setting (checked against the buffer sizes, not the weights); it replaces
  * the current state, and on failure leaves the graph reset. Continuing after a
- * read equals continuing the graph that wrote the file, bit for bit. */
+ * read equals continuing the graph that wrote the file, bit for bit.
+ *
+ * `bases` (NULL, or a NULL-terminated list of at most QW4_STATE_BASES files,
+ * each at the start of a state written for this graph shape): the state the
+ * new one is written against, then that state's own base, and so on. Blocks
+ * equal to the first base's are not written again; reading needs the same
+ * list. The bases are read forward and left wherever the read ended. */
 #include <stdio.h>
-Qwen4Status qwen4_gpu_state_write(Qwen4GpuForward *,FILE *,Qwen4Error *);
-Qwen4Status qwen4_gpu_state_read(Qwen4GpuForward *,FILE *,Qwen4Error *);
+enum { QW4_STATE_BASES=16 };
+Qwen4Status qwen4_gpu_state_write(Qwen4GpuForward *,FILE *,FILE *const *bases,Qwen4Error *);
+Qwen4Status qwen4_gpu_state_read(Qwen4GpuForward *,FILE *,FILE *const *bases,Qwen4Error *);
 #endif

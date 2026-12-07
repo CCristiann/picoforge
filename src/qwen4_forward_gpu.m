@@ -1319,22 +1319,43 @@ static bool state_io(FILE *file,void *data,size_t n,bool read) {
 /* The state buffers are sized for the whole context and zeroed at reset, so a
  * short conversation leaves most of them zero: a 64 KiB block of zeros is
  * written as one flag byte 0, any other block as 1 and its bytes. Exact, and
- * the file grows with the conversation, not with the context size. */
+ * the file grows with the conversation, not with the context size.
+ *
+ * Keys and values are only appended, so a state saved later in the same
+ * conversation repeats most blocks of an earlier one. With `bases` (the
+ * parent's file, then the parent's parent, ...) a block equal to the parent's
+ * is written as flag 2 and no bytes. Equal is checked on the bytes, so the
+ * result never depends on where the two states came from. */
 enum { STATE_BLOCK=65536 };
-static bool state_buffer(FILE *file,uint8_t *p,size_t n,bool read) {
-    static const uint8_t zero[STATE_BLOCK];
-    for (size_t at=0;at<n;at+=STATE_BLOCK) {
-        size_t len=MIN((size_t)STATE_BLOCK,n-at); uint8_t flag=1;
-        if (!read) flag=memcmp(p+at,zero,len)!=0;
-        if (!state_io(file,&flag,1,read) || flag>1) return false;
-        if (flag && !state_io(file,p+at,len,read)) return false;
-        if (!flag && read) memset(p+at,0,len);
-    }
-    return true;
+/* The next block of chain[0] into `to` (NULL: skipped). A flag-2 block is the
+ * parent's; every ancestor moves one block forward either way. */
+static bool state_next(FILE *const *chain,uint8_t *to,size_t len) {
+    uint8_t flag;
+    if (!chain[0] || !state_io(chain[0],&flag,1,true) || flag>2) return false;
+    if (flag==2) return state_next(chain+1,to,len);
+    if (flag && !(to ? state_io(chain[0],to,len,true) : !fseeko(chain[0],(off_t)len,SEEK_CUR))) return false;
+    if (!flag && to) memset(to,0,len);
+    return !chain[1] || state_next(chain+1,NULL,len);
 }
-static bool state_bytes(Qwen4GpuForward *f,FILE *file,bool read) {
+static bool state_put(FILE *file,const uint8_t *p,size_t len,FILE *const *bases) {
+    static const uint8_t zero[STATE_BLOCK]; static uint8_t theirs[STATE_BLOCK];
+    uint8_t flag=memcmp(p,zero,len)!=0;
+    if (bases[0]) {
+        if (!state_next(bases,theirs,len)) return false;
+        if (flag && !memcmp(p,theirs,len)) flag=2;
+    }
+    return state_io(file,&flag,1,false) && (flag!=1 || state_io(file,(void *)p,len,false));
+}
+/* Read: chain = the file and its bases. Write: chain = the bases. */
+static bool state_bytes(Qwen4GpuForward *f,FILE *file,FILE *const *chain,bool read) {
     bool ok=true;
-    for (id<MTLBuffer> b in (__bridge NSArray *)f->histories) ok=ok && state_buffer(file,b.contents,b.length,read);
+    for (id<MTLBuffer> b in (__bridge NSArray *)f->histories) {
+        uint8_t *p=b.contents;
+        for (size_t at=0,n=b.length;ok && at<n;at+=STATE_BLOCK) {
+            size_t len=MIN((size_t)STATE_BLOCK,n-at);
+            ok=read ? state_next(chain,p+at,len) : state_put(file,p+at,len,chain);
+        }
+    }
     ok=ok && state_io(file,contents(f->r),f->r.span.bytes,read);
     if (f->mtp_enabled) ok=ok && state_io(file,contents(f->mtp_r),f->mtp_r.span.bytes,read);
     for (uint32_t i=0;i<f->c.trunk_blocks;i++) if (f->layer[i].estate) {
@@ -1343,35 +1364,53 @@ static bool state_bytes(Qwen4GpuForward *f,FILE *file,bool read) {
     }
     return ok;
 }
-Qwen4Status qwen4_gpu_state_write(Qwen4GpuForward *f,FILE *out,Qwen4Error *e) {
-    if (!f || !out) return fail(e,QW4_INVALID_ARGUMENT,"state arguments");
-    Qwen4StateInfo info=qwen4_gpu_forward_info(f);
-    if (info.busy) return fail(e,QW4_BUSY,"graph busy");
-    if (!info.valid || f->verify_rows) return fail(e,QW4_BAD_STATE,"state save needs a valid graph and no pending verify");
+/* The header and buffer lengths of a saved state, checked against this graph. */
+static Qwen4Status state_open(Qwen4GpuForward *f,FILE *in,StateHeader *h,Qwen4Error *e) {
     NSArray *histories=(__bridge NSArray *)f->histories;
-    StateHeader h={.magic="QW4STAT",.version=2,.buffers=(uint32_t)histories.count,.mtp=f->mtp_enabled,
-        .next_pos=f->next_pos,.mtp_pos=qwen4_gpu_mtp_info(f).next_pos,.last_start=f->last_start,
-        .last_count=f->last_count,.mtp_last_rows=f->mtp_last_rows};
-    bool ok=state_io(out,&h,sizeof h,false);
-    for (id<MTLBuffer> b in histories) { uint64_t n=b.length; ok=ok && state_io(out,&n,sizeof n,false); }
-    ok=ok && state_bytes(f,out,false);
-    return ok ? fail(e,QW4_OK,NULL) : fail(e,QW4_IO,"state write failed");
-}
-Qwen4Status qwen4_gpu_state_read(Qwen4GpuForward *f,FILE *in,Qwen4Error *e) {
-    if (!f || !in) return fail(e,QW4_INVALID_ARGUMENT,"state arguments");
-    NSArray *histories=(__bridge NSArray *)f->histories;
-    StateHeader h;
-    if (!state_io(in,&h,sizeof h,true) || memcmp(h.magic,"QW4STAT",8) || h.version!=2) return fail(e,QW4_FORMAT,"not a picoforge state file");
-    if (h.buffers!=histories.count || h.mtp!=f->mtp_enabled || h.next_pos>f->capacity || h.mtp_pos>h.next_pos ||
-        h.last_count>f->max_tokens || h.last_start+h.last_count>h.next_pos || h.mtp_last_rows>f->max_tokens)
+    if (!state_io(in,h,sizeof *h,true) || memcmp(h->magic,"QW4STAT",8) || h->version<2 || h->version>3)
+        return fail(e,QW4_FORMAT,"not a picoforge state file");
+    if (h->buffers!=histories.count || h->mtp!=f->mtp_enabled || h->next_pos>f->capacity || h->mtp_pos>h->next_pos ||
+        h->last_count>f->max_tokens || h->last_start+h->last_count>h->next_pos || h->mtp_last_rows>f->max_tokens)
         return fail(e,QW4_SHAPE,"the state was saved with another context size, chunk or MTP setting");
     for (id<MTLBuffer> b in histories) {
         uint64_t n;
         if (!state_io(in,&n,sizeof n,true)) return fail(e,QW4_EOF,"state file truncated");
         if (n!=b.length) return fail(e,QW4_SHAPE,"the state was saved with another context size, chunk or MTP setting");
     }
+    return QW4_OK;
+}
+/* in (or NULL), then the bases, each moved past its header: NULL-terminated. */
+static Qwen4Status state_chain(Qwen4GpuForward *f,FILE *in,FILE *const *bases,FILE *chain[QW4_STATE_BASES+2],Qwen4Error *e) {
+    uint32_t n=0; StateHeader h;
+    if (in) chain[n++]=in;
+    for (uint32_t i=0;bases && bases[i];i++) {
+        if (i==QW4_STATE_BASES) return fail(e,QW4_INVALID_ARGUMENT,"too many base states");
+        TRY(state_open(f,bases[i],&h,e)); chain[n++]=bases[i];
+    }
+    chain[n]=NULL; return QW4_OK;
+}
+Qwen4Status qwen4_gpu_state_write(Qwen4GpuForward *f,FILE *out,FILE *const *bases,Qwen4Error *e) {
+    if (!f || !out) return fail(e,QW4_INVALID_ARGUMENT,"state arguments");
+    Qwen4StateInfo info=qwen4_gpu_forward_info(f);
+    if (info.busy) return fail(e,QW4_BUSY,"graph busy");
+    if (!info.valid || f->verify_rows) return fail(e,QW4_BAD_STATE,"state save needs a valid graph and no pending verify");
+    FILE *chain[QW4_STATE_BASES+2]; TRY(state_chain(f,NULL,bases,chain,e));
+    NSArray *histories=(__bridge NSArray *)f->histories;
+    StateHeader h={.magic="QW4STAT",.version=chain[0] ? 3 : 2,.buffers=(uint32_t)histories.count,.mtp=f->mtp_enabled,
+        .next_pos=f->next_pos,.mtp_pos=qwen4_gpu_mtp_info(f).next_pos,.last_start=f->last_start,
+        .last_count=f->last_count,.mtp_last_rows=f->mtp_last_rows};
+    bool ok=state_io(out,&h,sizeof h,false);
+    for (id<MTLBuffer> b in histories) { uint64_t n=b.length; ok=ok && state_io(out,&n,sizeof n,false); }
+    ok=ok && state_bytes(f,out,chain,false);
+    return ok ? fail(e,QW4_OK,NULL) : fail(e,QW4_IO,"state write failed");
+}
+Qwen4Status qwen4_gpu_state_read(Qwen4GpuForward *f,FILE *in,FILE *const *bases,Qwen4Error *e) {
+    if (!f || !in) return fail(e,QW4_INVALID_ARGUMENT,"state arguments");
+    StateHeader h; FILE *chain[QW4_STATE_BASES+2];
+    TRY(state_open(f,in,&h,e));
+    TRY(state_chain(f,in,bases,chain,e));
     TRY(qwen4_gpu_forward_reset(f,e));               /* fresh ledgers and epoch, zeroed buffers */
-    if (!state_bytes(f,in,true)) { qwen4_gpu_forward_reset(f,NULL); return fail(e,QW4_EOF,"state file truncated"); }
+    if (!state_bytes(f,in,chain,true)) { qwen4_gpu_forward_reset(f,NULL); return fail(e,QW4_EOF,"state file truncated, or a base state is missing"); }
     f->valid=false;
     Qwen4Status rc=qw4g_session_seek(f->session,f->config,h.next_pos,e);
     if (!rc && f->mtp_enabled) rc=qw4g_session_seek(f->mtp_session,f->config,h.mtp_pos,e);
