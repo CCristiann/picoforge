@@ -1,133 +1,166 @@
 # Design
 
-picoforge is a single-model LLM inference engine for Apple Silicon, written in
-C11 and Metal. It is deliberately narrow, one model family at a time with no ML
-framework inside the engine, and small enough to be read end to end. Its
-target is **Qwen3.8-Flash-Next** (a 48-layer mixture-of-experts model with a
-Gated DeltaNet / gated-attention layout and multi-token prediction), run from
-its quantised GGUF file.
+picoforge is an LLM inference engine for Apple Silicon in C11 and Metal. It has one implementation
+per model architecture and no machine learning framework. This page describes the current structure
+and the decisions behind it. Completed and open work is in the [Roadmap](ROADMAP.md); terms are in
+the [Glossary](GLOSSARY.md).
 
-The stages, with what is done and what is next, are listed below. An earlier
-Qwen3 dense/MoE engine (Qwen3-0.6B and Qwen3-30B-A3B) was removed from the
-tree and lives at the git tag `archive/pre-qwen38-focus`; its story is in
-[`history.md`](history.md).
+## Scope
+
+* Two engines: `qwen4` for the `qwen4exp` architecture (Qwen3.8 Flash Next, Qwen4 35B A3B) and
+  `ink2` for `inkling2_loop` (Inkling 2 Mini). [Models](MODELS.md) describes each model.
+* One process loads one model and serves one conversation at a time.
+* One target machine family: Apple M5 with 64 GB.
+* Not goals: image or audio input, batched sessions, GPU backends other than Metal, arbitrary GGUF
+  files.
 
 ## Principles
 
-Code comments refer to these by number.
+Source comments cite these by number.
 
-1. **Correctness before speed.** A faster path with unexplained drift in
-   attention, the K/V cache or the logits is not accepted. Every numerical
-   component is validated against a reference before it is optimised.
-2. **Chain of oracles.** An independent FP32 reference (`tools/oracle/`) is
-   the reference for the C CPU path; the CPU path is the reference for the
-   Metal kernels. A divergence is a bug until it is explained and documented.
-   Fast kernels change the order of floating-point sums, so each gets a
-   tolerance fixed from the measured error distribution.
-3. **Small and readable.** Plain C11, Metal Shading Language for kernels,
-   Objective-C only where Metal requires it. Few files, short functions,
-   comments that explain why. No external dependencies in the engine; Python
-   (NumPy, PyTorch, transformers) is used only under `tools/` and `tests/`.
-4. **Every number is measured, never guessed.** Benchmarks follow
-   [`BENCHMARKS.md`](BENCHMARKS.md): warm-up by time, 25 repetitions, median
-   with p10/p90, thermal state recorded, raw CSV and plotting script committed
-   under `bench/`. Test tolerances are calibrated on measured values.
-5. **Read the model's metadata, never hardcode.** Every model dimension is
-   parsed from the GGUF metadata at load time and printed as an architecture
-   summary. A kernel specialised for today's shapes takes them as parameters
-   and asserts them at load, so a sibling model with the same architecture
-   needs a new configuration, not a rewrite.
+1. **Correctness before speed.** A faster path with unexplained drift in attention, the K/V cache,
+   the recurrent state or the logits is not accepted. Every numerical component is validated against
+   a reference before it is optimized.
+2. **Chain of references.** An independent FP32 reference in Python checks the C path on the CPU,
+   and the CPU path checks the Metal kernels. A difference is a bug until it is explained. A fast
+   kernel may reorder FP32 sums within a tolerance measured on real logits. The end-to-end gate
+   (logits within 1e-3 of the reference) is never widened. Speculative paths emit exactly the
+   tokens of greedy decoding. A change to the weights is a model change and is measured as one.
+   [Testing](TESTING.md) has the details.
+3. **Small and readable.** C11, Metal Shading Language for kernels, Objective-C only where Metal
+   requires it. Short functions, comments that say why. No external dependency in the engine.
+   Python is used only under `tools/` and `tests/`.
+4. **Every number is measured.** Benchmarks follow [the protocol](BENCHMARKS.md): warm-up, at least
+   20 measured runs, median with p10 and p90, power and thermal state recorded, raw data under
+   `bench/`. A negative result is committed with its measurement before the code is removed.
+5. **Read the metadata, never hardcode.** Every model dimension is read from the GGUF file at load.
+   A kernel specialized for a shape takes the shape as a parameter and asserts it at load.
 
-## Stages
+## Layers
 
-Each stage has a measurable exit and closes with its evidence under
-`bench/qwen38/` and an entry in [`devlog.md`](devlog.md). The speed reference
-is DwarfStar `fc80bd6` on the same file and machine.
+```text
+pf   pf-bench   pf-agent   pf-server        commands            src/pf*.c
+        |           |          |
+      chat      pf_session, pf_tools,       conversation,       src/chat*, src/pf_*
+                pf_api, pf_cache            tools, API, cache
+        |           |          |
+     qwen4 engine          ink2 engine      one per             src/qwen4_*, src/ink2_*
+                                            architecture
+        |                      |
+   gguf reader, gpu_weights, common         file and GPU        src/gguf*, src/gpu_weights.m
+                                            mapping
+```
 
-| Stage | Content | State |
-|---|---|---|
-| R0 Measure | Capability probe, per-op GPU profile, bytes and dispatches per token, paired harness with DwarfStar | Done |
-| R1 Decode | Cooperative quantised matvecs, fused MoE, leaner graph | Done: 0.62x short, 0.37x at 8K |
-| R2 Terminal | `./picoforge` as a daily multi-turn chat with KV reuse; decode closer to DwarfStar | Done: 0.75x short, 0.72x at 8K |
-| R3 Prefill | GEMM on simdgroup matrices and TensorOps, grouped experts, batched QSA | Done: 8K prompt 215 s -> 61.0 s (FP32), 37.6 s (half) |
-| R4 MTP | Adaptive, cost-aware draft depth; multi-row verify | Done: 1.09-1.65x over plain decode, exact greedy |
-| Decode II | Token split over 4 command buffers, fused shared-expert activation | Done: 0.78x (target 0.95x not met) |
-| Decode III | Reordered-sum kernels under measured tolerances (router, HC tail, IQ2 gate+up, Q2_K down), shared expert overlapped | Done: 0.86x short, 0.86x at 8K |
-| Decode IV | Q8_0 matvec lane map, RMS and HC_ADD folded into neighbouring kernels, one-dispatch GDN conv | Done: 0.92x short, 0.92x at 8K |
-| Decode V | GDN prepare folded into the scan, router top-k with per-lane cache | Done: 33.09 -> 32.68 ms/token (A/B) |
-| Decode VI | Doubling command-buffer cuts, HC tail with 16 simdgroups | Done: ~-0.8 ms/token (A/B); paired bench pending |
-| Decode VII | MoE gate+up two rows per simdgroup, parallel down epilogue | Done: ~-0.7 ms/token (A/B) |
-| R5 SSD streaming | Expert pool with parallel reads and event gates; the Q4 file on 64 GiB | Done: Q4 at ~18-19 tok/s with a warm pool |
-| P3-P5 Long prefill | Chat-path overheads, GDN scan addressing, MoE tiles, split attention | Done: 8K prompt 46.2 s (FP32), 24.9 s (half) |
-| R7 Quality | Q2 against Q4 on a frozen corpus | Done: KL 0.40, top-1 77%, PPL +8% |
-| R6 Next generation | Qwen4 open weights (a 27B dense and smaller MoE models announced) | Prepared: the engine is named after the architecture (`qwen4_*`); no PLE, SiLU GDN gate and any layer order pass the oracle on synthetic checkpoints (CPU, GPU, CLI) and G3 on Q2 is unchanged. Qwen4-35B-A3B (2026-12-04; 40 layers, 256 experts top-8, `qwen4exp`): picoforge's own GGUF built from the official BF16 checkpoint in the layout the engine already runs (`tools/quant/qwen4_build.py`; converter equal bit for bit to llama.cpp's on 668 unquantized tensors; Q4 experts weighted by an imatrix, 63 GB), tokenizer profile (whole pre-tokens first, no NFC) equal to `tokenizers` on 619 texts, chat template rendered as Jinja does on 79 cases. The engine runs the file unchanged and passes G3 against an FP32 reference on the real weights (1.9e-6; `bench/qwen4-35b/g3_20261204`). First quick numbers (3 runs, not the protocol): decode 45 tok/s, 53 with MTP (same tokens), 8K prefill 16.2 s. Against the official BF16 weights (4088 positions): KL 0.076, same top-1 87.7%, perplexity 10.30 -> 10.46 (`bench/qwen4-35b/quality_20261205`). Chat, `pf-agent` and `pf-server` checked on the real file; the decode profile shows no operator slowed by the new shapes (169 GB/s, `bench/qwen4-35b/profile_20261205`). Protocol bench with Inkling 2 Mini on the same prompts (2026-12-06, `bench/compare/qwen4_inkling_20261206`): decode 48.1 tok/s, 63.2 on code with MTP, a 22 KB prompt read in 16.6 s, then 11.8 s with the n-gram rows read ahead (`bench/compare/qwen4_inkling_ngram_20261206`), 1.020 bits per byte against Inkling's 0.916. Dense 27B not started |
-| Prefill gap | GDN prefill kernels restored, vector staging, FP32 GEMMs and attention on the Neural Accelerators (FP32 operands), grouped MoE occupancy, `--power` | Done: 8K prompt FP32 46.2 -> 26.9 s; decode 0.969x short, 0.935x at 8K |
-| Agent and server | `pf-agent` in the terminal; `pf-server` with the OpenAI and Anthropic APIs for opencode, Claude Code, Pi ([SERVER.md](SERVER.md)) | Done on synthetic checkpoints: exact replay of the model's reply, graph checkpoints on disk; real opencode sessions on Q2 and on Inkling (2026-11-30, `bench/ink2/server_20261130`) |
-| M1-M4 Own quants | Byte-identical IQ2_XXS/Q2_K encoders, an output-error lab, then code-ranked Q4 experts inside the Q2 (picoforge-only mixed layout, fast decode and grouped prefill paths, `tools/quant/build_mixed.py`) | Done: KL to Q4 on unseen code 0.288 -> 0.217 (5% of experts) / 0.167 (10%); decode -4% / -5..-8%; published as a patch on Hugging Face |
-| R8 Closure | Final protocol benchmarks, the per-technique ladder, writeup | Next |
-| L0-L1 Looped models (experimental) | Inkling 2 Mini (`inkling2_loop`: 24 layers, 6-17 run three times): byte-exact converter of the official NVFP4/MXFP8/BF16 weights, `loop_schedule` (layer applications, passes, cache slots), config, tokenizer, FP32 reference checked against Transformers | Done: reference within 1.9e-5 of Transformers on a tiny fixture (whole and cached); on the real weights "The capital of France is" -> " Paris", 81% next-token top-1 on a source file; tokenizer identical to tokenizers. L2 C CPU forward (token by token, a cache per layer application) matches the reference within 3.2e-5 on the fixture and passes G3 on the real weights (9.3e-5). L3 Metal decode passes G3 on the real weights (short goldens 4-9e-5; 1100 tokens 6.5e-4 against an FP64 golden, the FP32 reference drifts past the window). L4: pf, pf-agent and pf-server run Inkling (prompts equal to Transformers' template, tool calls, cache reuse; 17.5 tok/s decode before optimization). L5 prefill: 353 tok/s on 3.7K tokens (protocol bench), from ~16. L5 decode: 34.8 tok/s short, 32.2 after 3.7K tokens (bound from bandwidth: ~56 / ~51); the prefill G3 checks four positions. L6: a 14-token chat message after a pause prefills in 172 ms instead of 499 (GPU kept ready, smaller tiles); decode 36.7 -> 42.2 tok/s short in alternating A/B pairs, with the same bits (BF16 weights packed in 12.25 bits without loss, fewer stages in sequence), 20-run bench to do. L7 prefill: 365 -> 509 tok/s on 3.7K tokens, 1.36x at 24K, in alternating runs and with the same bits (attention scores formed once, operands read in place, expert tiles of mixed sizes, parallel convs; `bench/ink2/prefill_20261130`). L8 long contexts: 408 -> 487 tok/s at 24K, 519 -> 553 at 3.7K, with the same bits (values read in place, scores kept for as many keys as fit; `bench/ink2/long_context_20261130`). L9 DSpark on Metal: as many accepted drafts as the FP32 reference at all 4510 saved positions; speculation inside the decode step, with the same tokens: 1.10-1.56x decode on code, corrections, reasoning and an 11K-token prompt, 0.97-1.02x in chat and a story (greedy, 2 alternating pairs, the long prompt 1; the default since 2026-12-03 when the draft model is installed; `bench/ink2/dspark_metal_20261130`). L10 long-context decode: each key read once for the heads that share it and a wider merge, with the same bits: 24.1 -> 30.2 tok/s after 31K tokens, 16.9 -> 21.5 after 61K (`bench/ink2/long_decode_20261202`, `merge_20261202`). L11 8-bit dense weights, opt-in and another model (`PICOFORGE_INK2_DENSE8=1`): a rounding whose values stay BF16, so every engine runs the rounded model and G3 holds against its reference (4.4e-5); KL 0.0075, the same first token 97.1%, perplexity +0.25% on 6138 positions; decode 43.0 -> 49.1 tok/s (`bench/ink2/dense8_20261202`). Negative: drafts copied from the context (little over DSpark), a two-stage unembedding, float16 keys and values. Next: comparison with Qwen3.8 |
+A command never calls a kernel. An engine never parses a command line or an HTTP request. `pf.c`
+reads the architecture name from the GGUF header and starts the matching engine.
 
-**Not goals:** vision, batched sessions, other
-GPU backends. **Failures even if fast:** output outside the correctness gate,
-unexplained drift, kernels copied from DwarfStar (it is the speed reference;
-an adapted idea is cited with its pinned commit), numbers without the
-protocol.
+## Pipeline
 
-## Fresh APIs
+1. **Load.** The configuration and the tokenizer are read from the GGUF metadata. The weights are
+   mapped into memory and wrapped as Metal buffers without a copy. Metal limits one buffer to
+   38.9 GiB on the reference machine, so larger files are mapped in several buffers.
+2. **Format.** The conversation and any tool definitions are rendered with the model's chat
+   template and tokenized.
+3. **Prefill.** The prompt is processed in blocks (1024 tokens for Qwen, 2048 for Inkling). The
+   large matrix products run on the Neural Accelerators through Metal 4 TensorOps.
+4. **Decode.** One token per step. Kernels specialized for each weight format read the packed
+   weights directly.
+5. **Speculate.** A draft layer (Qwen's MTP) or a draft model (Inkling's DSpark) proposes several
+   tokens. The main model verifies them in one pass.
+6. **Reuse.** K/V caches and recurrent states stay in memory between turns. The agent saves
+   sessions to disk. The server saves checkpoints, found again by token prefix.
 
-The M5 Neural Accelerators are reached through Metal 4 tensor operations
-(`MetalPerformancePrimitives`, TensorOps), which require an M5-family GPU and
-macOS 26.2 or later. The API is young and its headers have been wrong in
-detail; every assumption about it is compiled into a probe
-(`tools/probe/`) and checked on the device before code depends on it. The
-findings are recorded in the kernel comments and in [`devlog.md`](devlog.md).
+Data read from the SSD during inference: Qwen's n-gram table always, and the routed experts of the
+Q4 file, which are kept in a pool of recently used experts.
+
+## Qwen4 engine
+
+Source comments name the parts by letter. Each part has one owner. The graphs compose the parts and
+never implement an operator again.
+
+| Part | Content | Files |
+|:-|:-|:-|
+| A | Text: tokenizer, chat template, configuration, weight roles | `qwen4_text.h`, `qwen4_tokenizer.c`, `qwen4_bpe.c`, `qwen4_chat.c`, `qwen4_config.c`, `qwen4_weights.c` |
+| B | Packed (quantized) matrix products, CPU and GPU | `qwen4_packed*`, `qwen4_matvec.metal` |
+| C | CPU primitives: norms, activations, convolution, Gated DeltaNet, hyper-connections | `qwen4_ops.h`, `qwen4_base.c`, `qwen4_conv.c`, `qwen4_gdn.c`, `qwen4_recurrent*` |
+| D | Sparse attention with its indexer and K/V cache | `qwen4_attention*` |
+| E | N-gram table read from the SSD | `qwen4_ngram*`, `qwen4_ple*` |
+| F | Mixture of experts: router, routed and shared experts, the streamed expert pool | `qwen4_moe*`, `qwen4_expert_pool*` |
+| G0 | GPU session: one command, one completion | `qwen4_gpu.h`, `qwen4_gpu.m` |
+| G1 | The whole graph on the CPU, the reference path | `qwen4_forward.c` |
+| G2 | The whole graph on the GPU | `qwen4_forward_gpu.m` |
+| Run | Driver, sampling, benchmark loop, terminal chat backend | `qwen4_run.m`, `qwen4_sample.c`, `qwen4_bench.c`, `qwen4_repl.c` |
+
+## Ink2 engine
+
+| Content | Files |
+|:-|:-|
+| Configuration read from the GGUF | `ink2_config.*` |
+| Tokenizer | `ink2_tokenizer.*`, `ink2_unicode.*` |
+| Order of layer applications in a looped model | `loop_schedule.*` |
+| CPU math and CPU forward, the reference path | `ink2_ops.*`, `ink2_cpu.c`, `ink2_model.h` |
+| Metal prefill and decode | `ink2_gpu.*`, `ink2_gpu_internal.h`, `ink2.metal` |
+| Lossless 12.25-bit packing of BF16 weights | `ink2_pack.*` |
+| 8-bit dense weights (opt-in model change) | `ink2_f8.*` |
+| DSpark draft model, CPU and Metal | `ink2_dspark.*`, `ink2_dspark_gpu.*` |
+| Speculation inside the decode step | `ink2_spec.*` |
+| `pf` entry and terminal chat backend | `ink2_run.*` |
+
+## Shared modules
+
+| Content | Files |
+|:-|:-|
+| GGUF decoding and load plan | `gguf.*`, `gguf_reader.c`, `gguf_plan.c` |
+| Weights as Metal buffers | `gpu_weights.m` |
+| Terminal chat, the same for every engine | `chat.h`, `chat_loop.c`, `chat_ui.c` |
+| Model lookup by name | `pf_models.*` |
+| One model and one conversation for the agent and the server | `pf_session.*`, `pf_ink.*` |
+| Tools, web backend, terminal layout of the agent | `pf_tools.*`, `pf_web.*`, `pf_term.*` |
+| HTTP, JSON, API formats, checkpoints of the server | `pf_http.*`, `pf_json.*`, `pf_api.*`, `pf_cache.*` |
+
+## Decisions
+
+| Decision | Reason |
+|:-|:-|
+| One implementation per architecture | Kernels are specialized for the weight formats and shapes of one model. A general runtime would hide the cost of each operation. |
+| No framework in the engine | The purpose is to control and understand every operation. A framework is used only in the Python references. |
+| Weights mapped, not copied | The model files are larger than memory. Mapping lets the system page in only what is read. |
+| FP32 prefill by default for Qwen3.8 | Half precision changes the logits. It is the default only where it was measured neutral (Qwen4 35B). |
+| Speculation must be exact | A draft changes the speed, never the tokens. This makes speculation safe to enable by default. |
+| The server keeps one graph and saves checkpoints | Recurrent states cannot be rewound. A request that does not extend the current tokens restarts from the nearest saved state. |
+| Saved states are keyed by a hash of the GGUF header | A state is valid only for the exact model file that produced it. |
+| Run-time switches for exact kernels | A logit difference must be attributable to one kernel without rebuilding. |
+
+## Metal 4 TensorOps
+
+The Neural Accelerators are reached through Metal 4 tensor operations
+(`MetalPerformancePrimitives`), which require an M5-family GPU and macOS 26.2 or later. The API is
+recent and its headers have been wrong in detail. Every assumption about it is compiled into a
+standalone probe (`tools/probe/`) and checked on the device before engine code depends on it. The
+findings are recorded in the kernel comments and in the [development log](devlog.md).
 
 ## Reference machine
 
-All published numbers come from one machine: MacBook Pro 14", Apple M5 Pro,
-18-core CPU, 20-core GPU with a Neural Accelerator per core, 64 GB unified
-memory, 307 GB/s memory bandwidth. Decode throughput is reported against that
-bandwidth ceiling. Metal caps a single buffer at 41.75 GB on this machine,
-which is why checkpoints larger than that run quantised.
+MacBook Pro 14", Apple M5 Pro: 18-core CPU, 20-core GPU with one Neural Accelerator per core,
+64 GB of unified memory, 307 GB/s of memory bandwidth. Decode speed is reported against that
+bandwidth. All published numbers come from this machine.
 
 ## Repository layout
 
-| path | contents |
-|---|---|
-| `src/` | the engine: `qwen4_*` (the model: CPU ops, Metal glue and `.metal` kernels, the run driver `qwen4_run.m` and its terminal chat `qwen4_repl.c`), `gguf*` and `gpu_weights.m` (the file and its GPU mapping), `common.c` |
-| `src/pf*` | the commands around it: `pf.c` (pf, pf-bench), `pf_agent.c`, `pf_server.c`, and the modules they share (`pf_models`, `pf_session`, `pf_tools`, `pf_api`, ...) |
-| `tools/oracle/` | independent reference implementations of the Qwen3.8 operators |
-| `tools/synth/` | synthetic GGUF checkpoints for tests |
-| `tools/eval/` | benchmark runners, grading and reports |
-| `tools/probe/` | standalone Metal 4 API probes |
-| `tools/microbench/` | the model-agnostic matmul and dispatch-cost benchmark |
-| `tests/` | correctness harnesses (`make test-all`, `make test-qwen4`) |
-| `bench/` | measured data by stage (`qwen38/`), microbenchmark CSVs, the Qwen3 archive |
-| `docs/` | this file, the benchmark protocol, the development log, the project history, weight and corpus locks |
-
-### Engine components
-
-Comments in `src/` name the parts of the engine by letter. Each part has one owner; the graphs
-compose them and never re-implement an operator.
-
-| letter | part | files |
-|---|---|---|
-| A | text: tokenizer, chat template, GGUF config and weight roles | `qwen4_text.h`, `qwen4_tokenizer.c`, `qwen4_bpe.c`, `qwen4_chat.c`, `qwen4_config.c`, `qwen4_weights.c` |
-| B | packed (quantized) matrix products, CPU and GPU | `qwen4_packed.h`, `qwen4_packed*.c/.m/.metal`, `qwen4_matvec.metal` |
-| C | CPU primitives: norms, activations, conv, Gated DeltaNet, hyper-connections | `qwen4_ops.h`, `qwen4_base.c`, `qwen4_conv.c`, `qwen4_gdn.c`, `qwen4_recurrent*` |
-| D | sparse attention with its indexer and K/V cache | `qwen4_attention*` |
-| E | the n-gram (PLE) table read from the SSD | `qwen4_ngram*`, `qwen4_ple*` |
-| F | MoE: routing, routed and shared experts | `qwen4_moe*` |
-| G0 | the GPU session: one command, one completion, the ledger | `qwen4_gpu.h`, `qwen4_gpu.m` |
-| G1 | the whole graph on the CPU (the reference path) | `qwen4_forward.h`, `qwen4_forward.c` |
-| G2 | the whole graph on the GPU | `qwen4_forward_gpu.h`, `qwen4_forward_gpu.m` |
+| Path | Content |
+|:-|:-|
+| `src/` | Engines, shared modules and commands, as listed above |
+| `tools/oracle/`, `tools/ink2/` | Reference implementations and the Inkling converters |
+| `tools/quant/` | Quantization encoders and model builders |
+| `tools/synth/` | Synthetic GGUF checkpoints for tests |
+| `tools/eval/` | Benchmark runners and reports |
+| `tools/probe/`, `tools/microbench/` | Metal API probes and the kernel microbenchmark |
+| `tests/` | Test harnesses and fixtures |
+| `bench/` | Measured data, one folder per model and run ([index](../bench/README.md)) |
+| `docs/` | Documentation and the lock files for weights and corpus |
 
 ## Conventions
 
-- Small commits, imperative subject lines, one logical change each.
-- Model weights are never committed; their SHA256 sums are recorded in
-  [`weights.lock`](weights.lock).
-- Specs, plans and handoff notes live in the gitignored `notes/` folder and are
-  not published; the public record is the devlog, this file and `bench/`.
-- A negative result is committed with its measurement before the code is
-  removed, so the comparison stays reproducible from history.
+* Small commits with imperative subjects, one logical change each.
+* Model weights are never committed. Their SHA-256 sums are in [`weights.lock`](weights.lock).
+* Benchmark evidence is committed under `bench/` with the script that reduces it.
