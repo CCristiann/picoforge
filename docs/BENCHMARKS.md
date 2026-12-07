@@ -1,7 +1,8 @@
-# Benchmark protocol
+# Benchmarks
 
 Every number in this repository is measured on one machine. This file defines
-how. Kernel timings and complete generation runs answer different questions,
+how, and its [Results](#results) section is the reference for the current figures:
+other documents copy from it. Terms are in the [Glossary](GLOSSARY.md). Kernel timings and complete generation runs answer different questions,
 so their timing boundaries are kept separate. Where the files live is
 described in [`bench/README.md`](../bench/README.md). The protocols of the
 removed Qwen3 engine are in [`history.md`](history.md).
@@ -90,9 +91,9 @@ make microbench
 ./tools/venv/bin/python tools/plot_bench.py bench/microbench/matmul_m5pro.csv
 ```
 
-## Qwen3.8 generation
+## Generation
 
-**Settings.** The same GGUF file for every engine, 8,192 tokens of context,
+**Settings for Qwen3.8.** The same GGUF file for every engine, 8,192 tokens of context,
 1,024-token prefill chunks, greedy decoding, FP32 activations unless a
 reduced-precision mode is named explicitly.
 
@@ -137,7 +138,14 @@ decoding, warm-ups included. A mismatch aborts the run and keeps the evidence.
 
 ## Results
 
-All on the machine described above, on AC power.
+All on the machine described above, on AC power. Each table names its method. A figure from
+alternating pairs is not a protocol figure and is labelled.
+
+| Model | Decode | Prefill | Method |
+|:-|-:|-:|:-|
+| Qwen3.8 Flash Next Q2 | 32.2 tok/s short, 29.0 at 8K | 8K prompt in 26.9 s (FP32) | protocol, no drafts |
+| Qwen4 35B A3B Q4 | 48.1 tok/s, 63.2 on code with drafts | 7,405 tokens in 11.8 s | protocol |
+| Inkling 2 Mini | 40.8 tok/s, 43.7 on code with drafts | 7,992 tokens in 15.6 s | protocol |
 
 ### Qwen3.8-Flash-Next
 
