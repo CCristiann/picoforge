@@ -48,6 +48,7 @@ Not goals: image or audio input, batched sessions, GPU backends other than Metal
 |:-|:-|:-|:-|:-|
 | 2026-11-19 | `pf-agent` | Coding agent in the terminal, saved sessions, file, shell and web tools | Works on Q2, Code5 and Qwen4 35B | devlog |
 | 2026-11-25 | `pf-server` | OpenAI and Anthropic APIs, prompt cache, checkpoints on disk | Exact replay of the model's reply; real opencode sessions on Q2 and Inkling | `bench/ink2/server_20261130`, [Server](SERVER.md) |
+| 2026-12-08 | `pf-server` | Qwen checkpoints written against an earlier one of the same conversation | Same tokens after a reload; 8 real checkpoints: about 13.1 GiB to 5.8 GiB (estimate) | `bench/pf-server/kv_delta_20261208` |
 
 ## Qwen4 35B A3B
 

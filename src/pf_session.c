@@ -270,7 +270,7 @@ static bool write_file(PfSession *s, const char *path, const char *title, bool w
     setvbuf(f, NULL, _IOFBF, 8u << 20);
     Qwen4Error e = {0};
     bool ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(s->ids, sizeof *s->ids, s->n, f) == s->n &&
-              (!with_state || !qwen4_gpu_state_write(s->run.graph, f, &e)) && !fflush(f) && !fsync(fileno(f));
+              (!with_state || !qwen4_gpu_state_write(s->run.graph, f, NULL, &e)) && !fflush(f) && !fsync(fileno(f));
     if (bytes) *bytes = ftello(f);
     ok = !fclose(f) && ok && !rename(tmp, path);
     if (!ok) { note(s, "saving failed: %s\n", e.detail[0] ? e.detail : strerror(errno)); unlink(tmp); }
@@ -292,7 +292,7 @@ static bool read_file(PfSession *s, FILE *f, const SessionHeader *h, const char 
     int c = fgetc(f);
     if (c == EOF) { qw4_check(qwen4_gpu_forward_reset(s->run.graph, &e), &e); s->run.last_count = 0; return true; }
     ungetc(c, f);
-    if (qwen4_gpu_state_read(s->run.graph, f, &e)) { note(s, "cannot load %s: %s\n", what, ferror(f) || feof(f) ? "file truncated" : e.detail); return false; }
+    if (qwen4_gpu_state_read(s->run.graph, f, NULL, &e)) { note(s, "cannot load %s: %s\n", what, ferror(f) || feof(f) ? "file truncated" : e.detail); return false; }
     s->run.last_count = (size_t)h->last_count;
     return true;
 }
@@ -453,7 +453,7 @@ static bool system_load(PfSession *s, size_t n) {
               fread(saved, sizeof *saved, n, f) == n && !memcmp(saved, s->ids, n*sizeof *saved);
     if (ok) {
         setvbuf(f, NULL, _IOFBF, 8u << 20);
-        ok = !qwen4_gpu_state_read(s->run.graph, f, &e);
+        ok = !qwen4_gpu_state_read(s->run.graph, f, NULL, &e);
         if (ok) s->run.last_count = (size_t)h.last_count;
         else qw4_check(qwen4_gpu_forward_reset(s->run.graph, &e), &e);
     }

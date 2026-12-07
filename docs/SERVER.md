@@ -86,7 +86,11 @@ Checkpoints live in `~/.picoforge/kv-cache` (`--cache-dir`, or `$PICOFORGE_KV_CA
 16 GiB (`--cache-mb`) and always leaving 8 GiB free on the disk (`--cache-free-mb`): the least
 recently used go first, and if that is not enough nothing is saved (the log says so). Prefixes under 4096 tokens are not saved
 (`--cache-min`): they are faster to prefill than to keep. A checkpoint grows with its conversation,
-not with the context size. Each checkpoint belongs to one model file, recognized by a hash of its
+not with the context size. With the Qwen models, a checkpoint saved later in a conversation stores
+only the state that differs from an earlier one (the log names it) and loads together with it, so a
+conversation saved several times takes about its own length once. An earlier checkpoint is never
+evicted before the ones written against it; deleting single files by hand can leave others unused
+until they are evicted. Each checkpoint belongs to one model file, recognized by a hash of its
 GGUF header, so several models can share the directory. `--no-cache` turns them off. The files contain prompt text and model state:
 treat the directory as private. It is disposable; stop the server before deleting it.
 

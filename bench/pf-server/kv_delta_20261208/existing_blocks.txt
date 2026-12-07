@@ -1,0 +1,31 @@
+Output of existing_blocks.py on a checkpoint directory left by real opencode sessions (2026-12-05 and
+12-07): 8 entries of one Qwen model, context 100000, MTP on, whole states (format PFKVC01).
+
+tokens  file MiB  histories MiB  rest MiB
+10480      649        585          64
+13619      805        741          64
+13914      820        755          64
+25728     1406       1342          64
+36431     1939       1875          64
+41491     2191       2126          64
+43234     2277       2213          64
+57813     3000       2936          64
+total    13087
+
+Shared token prefixes: 10480 < 13914 < 25728 < 41491 and 13619 < 36431 < 43234 < 57813; the two
+chains share their first 4472 tokens.
+
+child written against parent: non-zero 64 KiB blocks, equal to the parent's, size of the child
+10480 -> 13914: 12102 blocks, 8305 equal (68.6%), 301 MiB instead of 819
+13914 -> 25728: 21485 blocks, 11033 equal (51.4%), 717 MiB instead of 1406
+25728 -> 41491: 34036 blocks, 20452 equal (60.1%), 913 MiB instead of 2190
+13619 -> 36431: 30010 blocks, 10802 equal (36.0%), 1265 MiB instead of 1939
+36431 -> 43234: 35422 blocks, 28947 equal (81.7%), 469 MiB instead of 2277
+43234 -> 57813: 46994 blocks, 34353 equal (73.1%), 854 MiB instead of 3000
+10480 -> 13619: 11871 blocks, 3520 equal (29.7%), 586 MiB instead of 805
+
+With each entry written against its longest prefix: 649 + 586 + 301 + 717 + 913 + 1265 + 469 + 854
+= 5754 MiB instead of 13087 (2.3x). An estimate from block hashes; these files were not rewritten.
+
+Buffers per state: 105. Sizes in MiB: 22 of 195.3 (keys and values, 2048 bytes per token each),
+11 of 48.8, 11 of 12.2, 30 of 2.0, 30 of 0.1, 1 of 0.3.

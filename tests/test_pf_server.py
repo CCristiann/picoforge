@@ -236,6 +236,50 @@ class Server(unittest.TestCase):
         self.proc = None
         self.log.close(); self.tmp.cleanup()
 
+    def test_a_checkpoint_is_written_against_an_earlier_one(self):
+        """The end of the prompt is saved against the system block's checkpoint: it loads
+        with it, decodes the same tokens, and is not used once its parent is gone."""
+        self.start([], '--cache-min', '64')
+        g = {'max_tokens': 3, 'temperature': 0}
+        a = {**g, 'messages': [{'role': 'system', 'content': ' '.join(f'rule {i}: keep answer {i % 7} short.' for i in range(60))},
+                               {'role': 'user', 'content': ' '.join(f'item {i} is {i * 37 % 101}.' for i in range(60))}]}
+        other = {'messages': [{'role': 'user', 'content': 'something else entirely'}], **g}
+        self.post('/v1/chat/completions', a)
+        ids1 = self.transcript()['ids']
+        self.assertEqual(self.server_log().count('shared with the checkpoint of'), 1)
+        system, prompt = sorted(self.cache.glob('*.pfc'), key=lambda f: int(f.stem.rsplit('-', 1)[1]))
+        self.assertLess(prompt.stat().st_size, system.stat().st_size)      # more tokens, fewer bytes: the system's blocks are not stored twice
+        self.post('/v1/chat/completions', other)
+        _, r = self.post('/v1/chat/completions', a)
+        self.assertEqual(r['usage']['prompt_tokens_details']['cached_tokens'], r['usage']['prompt_tokens'] - 1)
+        self.assertEqual(self.transcript()['ids'], ids1)
+        self.stop()
+        entries = sorted(self.cache.glob('*.pfc'), key=lambda f: int(f.stem.rsplit('-', 1)[1]))
+        self.assertGreaterEqual(len(entries), 3)
+        entries[0].unlink()                                                 # the system block: everyone's ancestor
+        self.launch(GGUF, '--cache-min', '64')
+        _, r = self.post('/v1/chat/completions', a)
+        self.assertNotIn('kv cache: loaded', self.server_log())
+        self.assertNotIn('cannot load', self.server_log())
+        self.assertEqual(r['usage']['prompt_tokens_details']['cached_tokens'], 0)
+        self.assertEqual(self.transcript()['ids'], ids1)
+
+    def test_an_entry_in_the_old_format_still_loads(self):
+        """PFKVC01: the header without the parent field, the state whole."""
+        self.start([], '--cache-min', '64')
+        a = {'max_tokens': 3, 'temperature': 0, 'messages': [{'role': 'user', 'content': 'what is in a.txt? ' * 12}]}
+        self.post('/v1/chat/completions', a)
+        ids1 = self.transcript()['ids']
+        self.stop()
+        prompt, reply = sorted(self.cache.glob('*.pfc'), key=lambda f: int(f.stem.rsplit('-', 1)[1]))
+        data = prompt.read_bytes()                                          # the prompt's end; the reply is written against it
+        self.assertEqual((data[:8], data[40:48]), (b'PFKVC02\0', bytes(8)))
+        prompt.write_bytes(b'PFKVC01\0' + data[8:40] + data[48:])
+        self.launch(GGUF, '--cache-min', '64')
+        self.post('/v1/chat/completions', a)
+        self.assertIn('kv cache: loaded', self.server_log())
+        self.assertEqual(self.transcript()['ids'], ids1)
+
     def test_the_log_says_why_a_prompt_is_read_again(self):
         self.start([], '--no-cache', '--trace', str(Path(tempfile.gettempdir()) / f'pf-trace-{os.getpid()}'))
         trace = Path(tempfile.gettempdir()) / f'pf-trace-{os.getpid()}'
