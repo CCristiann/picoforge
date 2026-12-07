@@ -5,7 +5,9 @@
  * starts over. pf-server keeps checkpoints instead: an entry is a token
  * prefix plus the whole graph state after it (qwen4_gpu_state_write,
  * ink2_gpu_state_write: KV caches, recurrent states, ...). A new prompt loads the longest entry that
- * is a prefix of it and prefills only the rest.
+ * is a prefix of it and prefills only the rest. An entry saved later in a
+ * conversation stores only the state blocks that differ from an earlier entry
+ * of it (its parent), and needs that one to load (Qwen engine; pf_cache.c).
  *
  * Entries live in one directory (default ~/.picoforge/kv-cache), one file
  * each, named by a hash of their tokens; the least recently used go when the
