@@ -264,6 +264,22 @@ class Server(unittest.TestCase):
         self.assertEqual(r['usage']['prompt_tokens_details']['cached_tokens'], 0)
         self.assertEqual(self.transcript()['ids'], ids1)
 
+    def test_an_entry_in_the_old_format_still_loads(self):
+        """PFKVC01: the header without the parent field, the state whole."""
+        self.start([], '--cache-min', '64')
+        a = {'max_tokens': 3, 'temperature': 0, 'messages': [{'role': 'user', 'content': 'what is in a.txt? ' * 12}]}
+        self.post('/v1/chat/completions', a)
+        ids1 = self.transcript()['ids']
+        self.stop()
+        prompt, reply = sorted(self.cache.glob('*.pfc'), key=lambda f: int(f.stem.rsplit('-', 1)[1]))
+        data = prompt.read_bytes()                                          # the prompt's end; the reply is written against it
+        self.assertEqual((data[:8], data[40:48]), (b'PFKVC02\0', bytes(8)))
+        prompt.write_bytes(b'PFKVC01\0' + data[8:40] + data[48:])
+        self.launch(GGUF, '--cache-min', '64')
+        self.post('/v1/chat/completions', a)
+        self.assertIn('kv cache: loaded', self.server_log())
+        self.assertEqual(self.transcript()['ids'], ids1)
+
     def test_the_log_says_why_a_prompt_is_read_again(self):
         self.start([], '--no-cache', '--trace', str(Path(tempfile.gettempdir()) / f'pf-trace-{os.getpid()}'))
         trace = Path(tempfile.gettempdir()) / f'pf-trace-{os.getpid()}'

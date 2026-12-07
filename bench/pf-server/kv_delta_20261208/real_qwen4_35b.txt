@@ -1,0 +1,14 @@
+prompt tokens 13949 first 22.4s again 0.4s cached 13948 SAME TOKENS
+pf-server 00:11:46 #1 chat, 2 messages, 0 tools: 13949 tokens, 0 reused, 13949 to read
+pf-server 00:11:56 kv cache: saved 7108 tokens (482 MiB in 0.06 s)
+pf-server 00:12:08 kv cache: saved 13948 tokens (469 MiB in 0.09 s, the rest shared with the checkpoint of 7108)
+pf-server 00:12:08 #2 cache miss: 13972 tokens live, the prompt shares the first 14: another conversation, or an earlier message changed
+pf-server 00:12:08 kv cache: saved 13972 tokens (132 MiB in 0.11 s, the rest shared with the checkpoint of 13948)
+pf-server 00:12:08 #2 chat, 1 messages, 0 tools: 24 tokens, 0 reused, 24 to read
+pf-server 00:12:09 #3 cache miss: 47 tokens live, the prompt shares the first 14: another system prompt or other tools
+pf-server 00:12:09 kv cache: loaded 13948 tokens in 0.08 s
+pf-server 00:12:09 #3 chat, 2 messages, 0 tools: 13949 tokens, 13948 from a checkpoint, 1 to read
+
+7108 tokens parent 0 v2: 481.9 MiB, blocks zero 20372 stored 6701 shared 0
+13948 tokens parent 7108 v3: 468.8 MiB, blocks zero 14949 stored 6491 shared 5633
+13972 tokens parent 13948 v3: 132.0 MiB, blocks zero 14916 stored 1102 shared 11055
