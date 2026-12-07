@@ -107,3 +107,13 @@ of several lines is one message. `Ctrl+C` stops a reply.
 `./pf-bench -m q2` runs 3 warm-ups and 20 measured runs with the Qwen4 engine and prints prefill
 speed, decode speed and TTFT as median, p10 and p90. `--bench-csv FILE` keeps the raw rows.
 [Benchmarks](BENCHMARKS.md) defines the protocol.
+
+## Troubleshooting
+
+| Problem | Action |
+|:-|:-|
+| A model does not appear in `./pf models` | Check that its GGUF file is in `models/` or one subfolder below, or in the folder named by `PICOFORGE_MODELS`. |
+| Not enough memory | Check that no other picoforge process is running, close other programs that use the GPU, and lower the context with `-c`. |
+| A server client has the whole conversation processed again | Read the cache lines in the server log. [Server](SERVER.md#the-log) explains them. |
+| The build cannot find the Metal compiler | `xcodebuild -downloadComponent MetalToolchain` |
+| The build stops on the Xcode license | `sudo xcodebuild -license` |
