@@ -1,16 +1,17 @@
 """compare_models.py — two models on the same prompts through pf, docs/BENCHMARKS.md protocol.
 
   python -B tools/qwen4_gpu_lock.py -- caffeinate -i -s -d \\
-      python -B tools/eval/compare_models.py run OUT [--budget S] [--cooldown S]
+      python -B tools/eval/compare_models.py run OUT [--models A,B] [--budget S] [--cooldown S]
   python -B tools/eval/compare_models.py report OUT
 
 `run` appends one row per process to OUT/runs.csv and can be called again until every cell has its
 3 warm-up and 20 measured runs (--budget stops it before a foreground limit). One process per run,
-through the guarded Launcher; the two models alternate, and the one that goes first changes every
-round, so both see the same thermal state. Greedy decoding (--temp 0), 16384 tokens of context.
+through the guarded Launcher; the models alternate, and the one that goes first changes every
+round, so all see the same thermal state. --models picks them (one model alone is allowed).
+OUT/models.txt keeps the choice, so `report` and later `run` calls use it. Greedy decoding (--temp 0), 16384 tokens of context.
 
-  plain: no drafts (Qwen4 --no-mtp, Inkling --draft 0)
-  draft: the model's own draft head (Qwen4 MTP, Inkling DSpark): it must emit the same text
+  plain: no drafts (Qwen --no-mtp, Inkling --draft 0)
+  draft: the model's own draft head (Qwen MTP, Inkling DSpark): it must emit the same text
 
 The prompts are frozen in OUT/prompts the first time. Inkling writes its reasoning before the
 answer even at effort 0, so its reasoning is printed and counted as generated text.
@@ -32,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 WARMUP, REPEAT, CONTEXT = 3, 20, 16384
 MODELS = {
     'qwen4': dict(m='qwen4-35b-a3b-q4', plain=['--no-think', '--no-mtp'], draft=['--no-think', '--mtp']),
+    'q2': dict(m='q2', plain=['--no-think', '--no-mtp'], draft=['--no-think', '--mtp']),   # Qwen3.8 Flash Next Q2
     'inkling': dict(m='ink', plain=['--effort', '0', '--think', '--draft', '0'],
                     draft=['--effort', '0', '--think', '--draft', 'auto']),
 }
@@ -59,10 +61,23 @@ def prompts(out):
     return {w: (d / f'{w}.txt').read_text() for w in WORKLOADS}
 
 
-def cells(round_):
-    """This round's (workload, mode, model) in order: models alternate, the first one swaps every round."""
-    pair = ('qwen4', 'inkling') if round_ % 2 == 0 else ('inkling', 'qwen4')
-    return [(w, mode, model) for w, (_, modes) in WORKLOADS.items() for mode in modes for model in pair]
+def chosen(out, arg=None):
+    """The models of OUT: given once with --models, then read back from OUT/models.txt."""
+    path = out / 'models.txt'
+    if arg:
+        names = tuple(arg.split(','))
+        assert all(n in MODELS for n in names), f'unknown model in {arg}; known: {", ".join(MODELS)}'
+        assert not path.exists() or path.read_text().split() == list(names), f'{out} was run with other models'
+        path.write_text(' '.join(names) + '\n')
+        return names
+    return tuple(path.read_text().split()) if path.exists() else ('qwen4', 'inkling')   # the 2026-12-06 run
+
+
+def cells(round_, models):
+    """This round's (workload, mode, model) in order: models alternate, the first one changes every round."""
+    k = round_ % len(models)
+    order = models[k:] + models[:k]
+    return [(w, mode, model) for w, (_, modes) in WORKLOADS.items() for mode in modes for model in order]
 
 
 def answer(raw):
@@ -91,7 +106,7 @@ def one(launch, raw_dir, text, workload, mode, model):
                 prefill_prepare_s=run.get('prefill_profile', {}).get('prepare_s', '')), got   # Qwen4: n-gram rows from the SSD
 
 
-def run(out, budget, cooldown, only):
+def run(out, budget, cooldown, only, models):
     from qwen4_compare import Launcher
     assert 'PICOFORGE_GPU_LOCK_FD' in os.environ, 'run under tools/qwen4_gpu_lock.py'
     texts, path, started = prompts(out), out / 'runs.csv', time.monotonic()
@@ -104,7 +119,7 @@ def run(out, budget, cooldown, only):
         if not rows:
             w.writeheader()
         for round_ in range(WARMUP + REPEAT):
-            for workload, mode, model in cells(round_):
+            for workload, mode, model in cells(round_, models):
                 if (round_, workload, mode, model) in done or (only and workload != only):
                     continue
                 if time.monotonic() - started > budget:
@@ -132,11 +147,11 @@ def spread(xs):
     return dict(median=statistics.median(xs), p10=pct(xs, 10), p90=pct(xs, 90))
 
 
-def report(out):
+def report(out, models):
     """summary.json: per cell, the median and p10/p90 of the measured runs, and the text checks."""
     rows = [r for r in csv.DictReader((out / 'runs.csv').open()) if r['warmup'] == '0']
     summary, shas = [], {}
-    for workload, mode, model in cells(0):
+    for workload, mode, model in cells(0, models):
         mine = [r for r in rows if (r['workload'], r['mode'], r['model']) == (workload, mode, model)]
         if not mine:
             continue
@@ -170,9 +185,11 @@ def main():
     ap.add_argument('--budget', type=float, default=480, help='seconds after which no new run starts')
     ap.add_argument('--cooldown', type=float, default=5, help='seconds of pause after every run')
     ap.add_argument('--only', choices=tuple(WORKLOADS), help='run this workload alone (a later measurement of one cell)')
+    ap.add_argument('--models', help=f'comma-separated, from {", ".join(MODELS)} (default qwen4,inkling)')
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    report(a.out) if a.what == 'report' else run(a.out.resolve(), a.budget, a.cooldown, a.only)
+    models = chosen(a.out, a.models)
+    report(a.out, models) if a.what == 'report' else run(a.out.resolve(), a.budget, a.cooldown, a.only, models)
 
 
 if __name__ == '__main__':
