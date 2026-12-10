@@ -10,7 +10,7 @@ been run.
 | [`qwen38/`](qwen38/) | Qwen3.8-Flash-Next: one folder per run, named `<stage>_<YYYYMMDD>` |
 | [`ink2/`](ink2/) | Inkling 2 Mini (experimental): one folder per step, named `<step>_<YYYYMMDD>`. The A/B folders say how many pairs they ran; they are not the 20-run protocol |
 | [`qwen4-35b/`](qwen4-35b/) | Qwen4-35B-A3B: one folder per step, named `<step>_<YYYYMMDD>` |
-| [`compare/`](compare/) | Two models on the same prompts under the 20-run protocol ([`qwen4_inkling_20261206`](compare/qwen4_inkling_20261206/README.md), [`q2_20261210`](compare/q2_20261210/README.md) for Qwen3.8) |
+| [`compare/`](compare/) | Two models on the same prompts under the 20-run protocol ([`qwen4_inkling_20261206`](compare/qwen4_inkling_20261206/README.md), [`q2_20261210`](compare/q2_20261210/README.md) for Qwen3.8, [`decode8_20261210`](compare/decode8_20261210/README.md) after Decode VIII) |
 | [`quant/`](quant/) | Own quantizations: encoder checks, the layer lab, code-ranked mixed-precision experts (`m4_20261123`) |
 | [`microbench/`](microbench/) | Model-agnostic matmul, quantised-matmul and dispatch-cost sweeps (`tools/microbench`) |
 | [`archive-qwen3/`](archive-qwen3/) | Results of the removed Qwen3-0.6B / 30B-A3B engine, described in [`docs/history.md`](../docs/history.md) |

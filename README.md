@@ -8,9 +8,9 @@ machine can hold, at a speed that is comfortable for chat and coding.
 picoforge is an inference engine for Apple Silicon, written from scratch in C11 and Metal. On a
 MacBook Pro with an M5 Pro and 64 GB of memory:
 
-* **Qwen3.8 Flash Next**, a 137 GiB model, generates 32 to 40 tokens per second.
+* **Qwen3.8 Flash Next**, a 137 GiB model, generates 32 to 43 tokens per second.
 * **Qwen4 35B A3B**, converted from the official weights with picoforge's own tools, generates
-  48 to 63 tokens per second.
+  52 to 70 tokens per second.
 
 The speed depends on the text: speculative decoding, on by default, gives the most on code.
 
@@ -29,12 +29,13 @@ the generation of the reply; *prefill* is the processing of the prompt.
 
 | Model | Decode | Decode while writing code, with drafts | Prefill |
 |:-|-:|-:|-:|
-| Qwen3.8 Flash Next Q2 | 32.0 tokens/s | 40.5 tokens/s | 7,394 tokens in 24.9 s |
-| Qwen4 35B A3B Q4 | 48.1 tokens/s | 63.2 tokens/s | 7,405 tokens in 11.8 s |
+| Qwen3.8 Flash Next Q2 | 31.7 tokens/s | 43.5 tokens/s | 7,394 tokens in 25.3 s |
+| Qwen4 35B A3B Q4 | 51.8 tokens/s | 70.5 tokens/s | 7,405 tokens in 11.8 s |
 | Inkling 2 Mini | 40.8 tokens/s | 43.7 tokens/s | 7,992 tokens in 15.6 s |
 
-All three models run the same prompts. Token counts of different models are not comparable,
-because each model has its own tokenizer. [Benchmarks](docs/BENCHMARKS.md#results)
+All three models run the same prompts; the Inkling row was measured on 2026-12-06, the others on
+2026-12-10. Token counts of different models are not comparable, because each model has its own
+tokenizer. [Benchmarks](docs/BENCHMARKS.md#results)
 has the method, the spread of every figure and the links to the raw data in [`bench/`](bench/README.md).
 
 ## How a large model fits in 64 GB
@@ -50,6 +51,8 @@ has the method, the spread of every figure and the links to the raw data in [`be
   26.9 s.
 * **Exact speculative decoding.** A small draft model proposes several tokens and the main model
   checks them in one pass. The output is identical to normal decoding, and up to 1.65x faster.
+  A draft is scored on the first half of the vocabulary, where the common tokens are, and the GPU
+  returns only token ids, which keeps each draft cheap.
 * **Prompt caching.** `pf-server` keeps the conversation in memory and saves checkpoints to disk,
   so a client that resends the whole conversation has only the new text processed.
 * **Own quantization.** The Code5 file stores the 5% of experts used most for code at 4 bits

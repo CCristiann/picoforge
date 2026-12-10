@@ -139,8 +139,8 @@ alternating pairs is not a protocol figure and is labelled.
 
 | Model | Decode | Prefill | Method |
 |:-|-:|-:|:-|
-| Qwen3.8 Flash Next Q2 | 32.0 tok/s, 40.5 on code with drafts | 7,394 tokens in 24.9 s (FP32) | protocol |
-| Qwen4 35B A3B Q4 | 48.1 tok/s, 63.2 on code with drafts | 7,405 tokens in 11.8 s | protocol |
+| Qwen3.8 Flash Next Q2 | 31.7 tok/s, 43.5 on code with drafts | 7,394 tokens in 25.3 s (FP32) | protocol |
+| Qwen4 35B A3B Q4 | 51.8 tok/s, 70.5 on code with drafts | 7,405 tokens in 11.8 s | protocol |
 | Inkling 2 Mini | 40.8 tok/s, 43.7 on code with drafts | 7,992 tokens in 15.6 s | protocol |
 
 ### Qwen3.8-Flash-Next
@@ -154,23 +154,31 @@ The Q2 file, 3 warm-ups and 20 measured runs, one process per sample
 | Decode, 8K context | 29.0 [28.9, 31.3] tok/s |
 | Prefill, 8K prompt (FP32) | 26.9 s |
 
-On the prompts of the two-model benchmark below, one process per sample, 3 warm-ups and 20 measured
-runs ([`q2_20261210`](../bench/compare/q2_20261210/README.md)). Median [p10, p90].
-
-| | |
-|---|---:|
-| Decode, a story | 32.0 [31.0, 32.0] tok/s |
-| Decode, a story, with drafts | 33.9 [33.6, 34.3] tok/s |
-| Decode, C code | 31.6 [31.2, 32.0] tok/s |
-| Decode, C code, with drafts | 40.5 [39.5, 40.8] tok/s |
-| Decode, after a 22 KB prompt | 30.9 [30.3, 31.2] tok/s |
-| Prefill, the 22 KB prompt (FP32) | 24.9 s [24.8, 25.1], 7,394 tokens |
-
 - The FP32 prefill runs its GEMMs and attention on the Neural Accelerators with FP32 operands; the
   GEMMs are bit-identical to the simdgroup path.
-- Multi-token prediction: 1.09–1.65x over plain decode, token-identical.
+- Multi-token prediction: 1.09–1.65x over plain decode at R4, 1.12–1.38x after Decode VIII (the table below), token-identical.
 - Q4 with experts streamed from the SSD: ~18–19 tok/s (it does not fit in 64 GB otherwise).
 - Q2 against Q4 on an unseen corpus: KL 0.40, top-1 agreement 77%, perplexity +8%.
+
+### Qwen3.8 and Qwen4-35B after Decode VIII
+
+The prompts of the two-model benchmark below, one process per sample, 3 warm-ups and 20 measured
+runs, the two models alternating ([`decode8_20261210`](../bench/compare/decode8_20261210/README.md)).
+Median [p10, p90].
+
+| | Qwen4-35B-A3B Q4 | Qwen3.8 Flash Next Q2 |
+|---|---:|---:|
+| Decode, a story | 51.8 [51.7, 51.8] tok/s | 31.7 [31.7, 31.7] tok/s |
+| Decode, a story, with drafts | 57.9 [57.8, 57.9] tok/s | 36.7 [36.7, 36.7] tok/s |
+| Decode, C code | 51.5 [51.5, 51.6] tok/s | 31.6 [31.5, 31.6] tok/s |
+| Decode, C code, with drafts | 70.5 [70.4, 70.5] tok/s | 43.5 [43.4, 43.5] tok/s |
+| Decode, after a 22 KB prompt | 50.1 [50.1, 50.1] tok/s | 30.8 [30.8, 30.9] tok/s |
+| Prefill, the 22 KB prompt | 11.78 s [11.75, 11.83], 7,405 tokens | 25.28 s [25.22, 25.35], 7,394 tokens (FP32) |
+
+Before the work, with drafts: Qwen3.8 33.9 on the story and 40.5 on code earlier the same night
+([`q2_20261210`](../bench/compare/q2_20261210/README.md)), Qwen4 48.7 and 63.2 on 2026-12-06
+(below; Qwen4's plain decode has gained since from the n-gram read-ahead). The text was identical
+with and without drafts in every run.
 
 ### Qwen4-35B-A3B and Inkling 2 Mini on the same prompts
 

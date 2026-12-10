@@ -15,6 +15,8 @@ context. Figures marked A/B come from alternating pairs, not from the 20-run pro
 |:-|:-|
 | R8 Closure | Final protocol benchmarks for every model, a per-technique ladder, a readability pass, the writeup. Next. |
 | Qwen4 dense 27B | Not started. |
+| HC matrices in Q8_0 | About 320 MB fewer per token (9%), a model change: needs the quality harness and a decision. |
+| Decode attention preparation | 9 dispatches per attention layer for one token; one fused kernel would save an estimated 2 to 3%. |
 | Inkling in `pf-agent` | Saved sessions and compaction are missing. |
 | Inkling protocol benchmarks | Decode and prefill figures of stages L5 to L10 are A/B pairs. The 20-run protocol covers only the comparison with Qwen4. |
 
@@ -42,6 +44,7 @@ Not goals: image or audio input, batched sessions, GPU backends other than Metal
 | 2026-11-19 | Qwen4 preparation | Engine renamed after the architecture (`qwen4_*`); variants without n-gram table, with SiLU gate, with any layer order | Variants pass the reference on synthetic checkpoints; G3 on Q2 unchanged | devlog |
 | 2026-11-24 | M1 to M4 Own quantization | Byte-identical IQ2_XXS and Q2_K encoders, an output-error lab, code-ranked 4-bit experts inside the Q2 | KL to Q4 on unseen code 0.288 to 0.217 (Code5), 0.167 (Code10); decode 4% to 8% slower | `bench/quant/m4_20261123` |
 | 2026-12-10 | Protocol benchmark on the two-model prompts | Story, C code and a 22 KB prompt, with and without MTP drafts | Decode 32.0 tokens/s, 40.5 on code with drafts; 22 KB prompt in 24.9 s | `bench/compare/q2_20261210` |
+| 2026-12-10 | Decode VIII (shared with Qwen4) | Cheaper MTP drafts and verifies | With drafts 33.9 to 36.7 tokens/s on a story, 40.5 to 43.5 on code; same tokens | `bench/compare/decode8_20261210` |
 
 ## Commands
 
@@ -65,6 +68,7 @@ Stage R6. The engine runs the model without model-specific code.
 | 2026-12-05 | Half-precision prefill by default; 4-bit dense matrices rejected | 1.3x at 8K, neutral on quality | `bench/qwen4-35b/dense4_half_20261205` |
 | 2026-12-06 | Protocol benchmark with Inkling on the same prompts | Decode 48.1 tokens/s, 63.2 on code with MTP; 1.020 bits per byte | `bench/compare/qwen4_inkling_20261206` |
 | 2026-12-06 | N-gram rows read ahead | 22 KB prompt 16.6 s to 11.8 s | `bench/compare/qwen4_inkling_ngram_20261206` |
+| 2026-12-10 | Decode VIII: drafts on a prefix of the LM head, policy costs measured again, batched verify attention, greedy ids from the GPU | With drafts 48.7 to 57.9 tokens/s on a story, 63.2 to 70.5 on code (plain 51.8; part of the change since 2026-12-06 is the n-gram read-ahead); same tokens | `bench/compare/decode8_20261210` |
 
 ## Inkling 2 Mini
 
@@ -96,6 +100,8 @@ complete; the log has the others.
 | 2026-12-02 | Inkling: drafts copied from the context | Little over DSpark | `bench/ink2/lookup_20261202` |
 | 2026-12-02 | Inkling: half-precision prefill operands | Measured before building; not built | `bench/ink2/prefill_half_20261202` |
 | 2026-12-05 | Qwen4 35B: 4-bit dense matrices | Not kept | `bench/qwen4-35b/dense4_half_20261205` |
+| 2026-12-10 | HC down with 2 or 4 rows per threadgroup sharing x and gain | Same bits, slower (52.8 to 51.9 and 51.0 tokens/s); reverted | commit `eb4ad55e` |
+| 2026-12-10 | MTP policy: cautious prior for later drafts, exploration every 16 cycles | Lost on code (65.5 against 68.1 tokens/s) | `bench/qwen4-35b/mtp_policy_20261210` |
 
 ## Before Qwen3.8
 
