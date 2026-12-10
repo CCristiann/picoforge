@@ -33,7 +33,7 @@ and the intermediate steps.
 * Own quants, M1–M4 (2026-11-21..24): code-ranked Q4 experts inside the Q2
 * pf-server (2026-11-21): the engine behind an HTTP API
 * Qwen4 prep (2026-11-19): upstream variants, the engine named after the architecture
-* pf-agent II (2026-11-19): modules, ds4-style tools, a terminal UI, Chrome
+* pf-agent II (2026-11-19): modules, new tools, a terminal UI, Chrome
 * pf-agent (2026-11-18): a coding agent on the engine, saved sessions
 * Prefill-gap III (2026-11-15): materialized attention — 8K FP32 24.9 s at chunk 2048
 * Prefill-gap II (2026-11-15): FP32 on the Neural Accelerators, bit-identical — 8K FP32 27.1 s
@@ -41,22 +41,22 @@ and the intermediate steps.
 * Decode VII (2026-11-12): MoE kernels, and what did not work
 * Decode VI (2026-11-12): the GPU starts earlier
 * Decode V (2026-11-11): GDN prepare in the scan, a faster router
-* Decode IV (2026-11-11): Q8_0 matvecs, fewer dispatches — 0.919x
-* Decode III (from 2026-11-10): the MoE kernels against DwarfStar, rounding now allowed
+* Decode IV (2026-11-11): Q8_0 matvecs, fewer dispatches — 30.0 tok/s
+* Decode III (from 2026-11-10): the MoE kernels, rounding now allowed
 * R7a (2026-11-10): Q2 against Q4 — KL 0.40, top-1 77%, PPL +8%
 * P5 (from 2026-11-09): attention in the long prefill
 * P4 (from 2026-11-08): the GDN scan in the long prefill
-* Perf III (from 2026-11-08): the chat as ds4 runs it
+* Perf III (from 2026-11-08): the chat path
 * R5 "SSD streaming" (from 2026-11-05)
-* Decode II (from 2026-11-05): close the gap to 0.95x DwarfStar
+* Decode II (from 2026-11-05): a faster decode step
 * 2026-11-05 — R4.5 tidy-up: one model, one engine
 * Roadmap stage R4 "MTP" (from 2026-11-03)
 * Roadmap stage R3 "Prefill" (from 2026-11-02)
 
 ## [October 2026](devlog/2026-10.md)
 
-* Roadmap stage R2 "Terminal" — `./picoforge` like `./ds4` (from 2026-10-30)
-* R2 — close the gap to DwarfStar, short prompt and 8K (from 2026-10-28)
+* Roadmap stage R2 "Terminal" — a terminal chat (from 2026-10-30)
+* R2 — faster decode, short prompt and 8K (from 2026-10-28)
 * R0/R1 — measure, then make Qwen3.8 Q2 decode fast (from 2026-10-17)
 * 2026-10-11 — accepted-route cost predictor, opt-in experiment
 * 2026-10-11 — attention bounds and reproducible request timings

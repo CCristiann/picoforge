@@ -22,7 +22,7 @@ that stage's intermediate steps, described in [`docs/devlog.md`](../docs/devlog.
 
 | Stage | Closing evidence | Intermediate runs |
 |---|---|---|
-| Phase 0: DwarfStar baseline, checkpoint verification | [`q2_20261011_phase0`](qwen38/q2_20261011_phase0/) | — |
+| Phase 0: reference baseline, checkpoint verification | [`q2_20261011_phase0`](qwen38/q2_20261011_phase0/) | — |
 | Native GGUF storage | [`q2_20261012_storage`](qwen38/q2_20261012_storage/) | `gpu_lifecycle_20261012` |
 | Native components and integration (A–F) | [`integration_v2_20261012`](qwen38/integration_v2_20261012/README.md) | `integration_20261012` |
 | G1 CPU graph, G2/G3 GPU graph | [`g2_g3_20261013`](qwen38/g2_g3_20261013/README.md) | `g1_20261013`, `g2_d_20261013` |

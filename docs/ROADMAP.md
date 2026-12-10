@@ -5,8 +5,8 @@ Work is divided into stages. A stage has a measurable exit and closes with its e
 result and one link. The reasoning and the intermediate steps are in the log.
 
 Stage names are historical and appear in source comments and in `bench/` folder names, so they are
-kept as they are. Ratios of the form 0.94x are decode speed against DwarfStar `fc80bd6` on the same
-file and machine. Figures marked A/B come from alternating pairs, not from the 20-run protocol
+kept as they are. Qwen3.8 decode figures are for the Q2 file, after a short prompt and at an 8K
+context. Figures marked A/B come from alternating pairs, not from the 20-run protocol
 ([Benchmarks](BENCHMARKS.md)).
 
 ## Open
@@ -25,20 +25,20 @@ Not goals: image or audio input, batched sessions, GPU backends other than Metal
 | Date | Stage | Content | Result | Evidence |
 |:-|:-|:-|:-|:-|
 | 2026-10-17 | R0 Measure | Capability probe, per-operation GPU profile, bytes and dispatches per token, paired harness | Baseline established | `bench/qwen38/r0_20261017` |
-| 2026-10-19 | R1 Decode | Cooperative quantized matvecs, fused MoE, leaner graph | 0.62x short, 0.37x at 8K | `bench/qwen38/r1_20261028` |
-| 2026-10-28 | R2 Terminal | Multi-turn chat with state reuse; decode closer to the reference engine | 0.75x short, 0.72x at 8K | `bench/qwen38/r2_20261030`, `terminal_20261101` |
+| 2026-10-19 | R1 Decode | Cooperative quantized matvecs, fused MoE, leaner graph | From about 1 to 20.7 tokens/s short, 11.7 at 8K | `bench/qwen38/r1_20261028` |
+| 2026-10-28 | R2 Terminal | Multi-turn chat with state reuse; faster decode | 24.2 tokens/s short, 21.7 at 8K | `bench/qwen38/r2_20261030`, `terminal_20261101` |
 | 2026-11-02 | R3 Prefill | GEMM on simdgroup matrices and TensorOps, grouped experts, batched attention | 8K prompt 215 s to 61.0 s (FP32), 37.6 s (half) | `bench/qwen38/r3_20261102` |
 | 2026-11-03 | R4 MTP | Adaptive, cost-aware draft depth; multi-row verify | 1.09x to 1.65x over plain decode, same tokens | `bench/qwen38/r4_20261103` |
-| 2026-11-05 | Decode II | A token split over 4 command buffers, fused shared-expert activation | 0.78x (target 0.95x not met) | `bench/qwen38/d1_20261105` |
+| 2026-11-05 | Decode II | A token split over 4 command buffers, fused shared-expert activation | 26.0 tokens/s short | `bench/qwen38/d1_20261105` |
 | 2026-11-05 | R5 SSD streaming | Expert pool with parallel reads; the Q4 file on 64 GB | Q4 at 18 to 19 tokens/s with a warm pool | `bench/qwen38/r5_20261108` |
 | 2026-11-08 | P3 to P5 Long prefill | Chat-path overheads, GDN scan addressing, MoE tiles, split attention | 8K prompt 46.2 s (FP32), 24.9 s (half) | `bench/qwen38/p5_20261109` |
 | 2026-11-10 | R7 Quality | Q2 against Q4 on a frozen corpus | KL 0.40, top-1 77%, perplexity +8% | `bench/qwen38/r7_20261110` |
-| 2026-11-10 | Decode III | Reordered-sum kernels under measured tolerances; shared expert overlapped | 0.86x short, 0.86x at 8K | `bench/qwen38/d3_20261111` |
-| 2026-11-11 | Decode IV | Q8_0 matvec lane map, norms folded into neighbouring kernels, one-dispatch GDN convolution | 0.92x short, 0.92x at 8K | `bench/qwen38/d4_20261111` |
+| 2026-11-10 | Decode III | Reordered-sum kernels under measured tolerances; shared expert overlapped | 28.3 tokens/s short, 27.6 at 8K | `bench/qwen38/d3_20261111` |
+| 2026-11-11 | Decode IV | Q8_0 matvec lane map, norms folded into neighbouring kernels, one-dispatch GDN convolution | 30.0 tokens/s short, 29.5 at 8K | `bench/qwen38/d4_20261111` |
 | 2026-11-11 | Decode V | GDN prepare folded into the scan, router top-k with a per-lane cache | 33.09 to 32.68 ms/token (A/B) | devlog |
 | 2026-11-12 | Decode VI | Earlier command-buffer cuts, hyper-connection tail on 16 simdgroups | about 0.8 ms/token less (A/B) | devlog |
 | 2026-11-12 | Decode VII | MoE gate and up with two rows per simdgroup, parallel down epilogue | about 0.7 ms/token less (A/B) | devlog |
-| 2026-11-15 | Prefill gap | FP32 GEMMs and attention on the Neural Accelerators, grouped MoE occupancy, `--power` | 8K prompt 46.2 s to 26.9 s (FP32); decode 0.97x short, 0.94x at 8K | `bench/qwen38/pg_20261115` |
+| 2026-11-15 | Prefill gap | FP32 GEMMs and attention on the Neural Accelerators, grouped MoE occupancy, `--power` | 8K prompt 46.2 s to 26.9 s (FP32); decode 32.2 tokens/s short, 29.0 at 8K | `bench/qwen38/pg_20261115` |
 | 2026-11-19 | Qwen4 preparation | Engine renamed after the architecture (`qwen4_*`); variants without n-gram table, with SiLU gate, with any layer order | Variants pass the reference on synthetic checkpoints; G3 on Q2 unchanged | devlog |
 | 2026-11-24 | M1 to M4 Own quantization | Byte-identical IQ2_XXS and Q2_K encoders, an output-error lab, code-ranked 4-bit experts inside the Q2 | KL to Q4 on unseen code 0.288 to 0.217 (Code5), 0.167 (Code10); decode 4% to 8% slower | `bench/quant/m4_20261123` |
 

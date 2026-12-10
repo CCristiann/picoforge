@@ -93,20 +93,16 @@ make microbench
 
 ## Generation
 
-**Settings for Qwen3.8.** The same GGUF file for every engine, 8,192 tokens of context,
+**Settings for Qwen3.8.** The Q2 GGUF file, 8,192 tokens of context,
 1,024-token prefill chunks, greedy decoding, FP32 activations unless a
 reduced-precision mode is named explicitly.
 
 **Two frontiers.** A *short* prompt, and a *long* one of 8,063 prompt tokens.
-Both are followed by 128 teacher-forced decode tokens, as `ds4-bench` does.
-Forcing the IDs removes any dependence on which tokens each engine would
-choose, so tok/s compares the same work.
-
-**Against DwarfStar.** `tools/eval/qwen4_compare.py` prepares token IDs that
-both tokenizers agree on, then alternates the engines (`fc80bd6` for
-DwarfStar), one process per sample: ≥ 3 warm-ups, then 20 measured samples.
-Decode throughput is `(generated − 1) / decode_s`, because the first token
-comes from prefill. The ratio is median against median.
+Both are followed by 128 teacher-forced decode tokens. Forcing the IDs
+removes any dependence on which tokens a build would choose, so two runs
+measure the same work. One process per sample: ≥ 3 warm-ups, then 20
+measured samples. Decode throughput is `(generated − 1) / decode_s`,
+because the first token comes from prefill.
 
 **`pf-bench`** (also `pf bench`). Runs 3 warm-ups and 20 repetitions of an ordinary run
 inside one process and prints prefill tok/s, decode tok/s and TTFT as median
@@ -149,16 +145,14 @@ alternating pairs is not a protocol figure and is labelled.
 
 ### Qwen3.8-Flash-Next
 
-The Q2 file against DwarfStar `fc80bd6`, on the same file and machine: paired runs, 3 warm-ups and
-20 measured per engine, alternating ([`pg_20261115`](../bench/qwen38/pg_20261115/README.md)).
+The Q2 file, 3 warm-ups and 20 measured runs, one process per sample
+([`pg_20261115`](../bench/qwen38/pg_20261115/README.md)). Median [p10, p90].
 
-| | picoforge | DwarfStar | ratio |
-|---|---:|---:|---:|
-| Decode, short prompt | 32.2 tok/s | 33.2 tok/s | 0.97x |
-| Decode, 8K context | 29.0 tok/s | 31.1 tok/s | 0.94x |
-| Prefill, 8K prompt (FP32) | 26.9 s | ~14 s¹ | — |
-
-¹ DwarfStar prefills with f16 activations; its figure is the earlier R3 measurement.
+| | |
+|---|---:|
+| Decode, short prompt | 32.2 [31.8, 32.2] tok/s |
+| Decode, 8K context | 29.0 [28.9, 31.3] tok/s |
+| Prefill, 8K prompt (FP32) | 26.9 s |
 
 - The FP32 prefill runs its GEMMs and attention on the Neural Accelerators with FP32 operands; the
   GEMMs are bit-identical to the simdgroup path.
