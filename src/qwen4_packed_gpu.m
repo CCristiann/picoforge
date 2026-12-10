@@ -21,7 +21,7 @@ struct QW4PackedGpu { void *device, *linear, *indexed, *lookup, *q8_0, *f16, *f3
 /* The fast kernels' tile (Q8_T, DENSE_T in the kernel): a threadgroup computes
  * one output row for that many rows of x, with one 32-lane simdgroup (Q8_0)
  * or dense_split(K) of them (F16, F32; at most QW4_DENSE_S). */
-enum { QW4_Q8_T = 8, QW4_DENSE_T = 8, QW4_DENSE_S = 8, QW4_SIMD = 32 };
+enum { QW4_Q8_T = 4, QW4_DENSE_T = 4, QW4_DENSE_S = 8, QW4_SIMD = 32 };
 /* R2.3: F16/F32 rows per threadgroup when one simdgroup owns a row (dense_split 1). */
 enum { QW4_DENSE_ROWS = 8 };
 /* Indexed matvecs: IDX_SG in the kernel, simdgroups (one output each) per threadgroup. */

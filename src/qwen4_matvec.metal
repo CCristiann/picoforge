@@ -16,7 +16,7 @@ static_assert(sizeof(PackedArgs) == 80, "host/Metal wire record size");
  * Measured (R1.2a in docs/devlog.md): one 32-lane simdgroup per threadgroup
  * and one output row per simdgroup beat 2-8 simdgroups and 2-4 rows, and 4
  * rows of x beat 1, 2, 8 and 16 up to 8 rows. */
-#define Q8_T 8
+#define Q8_T 4
 
 /* Q8_0 block = fp16 scale d + 32 int8 codes (34 bytes). w = d*code is exact
  * in FP32 (11 x 8 significant bits), so every product w*x is bit-identical to
@@ -160,7 +160,7 @@ kernel void qw4_matvec_q8_0_dec(device const uchar *weights [[buffer(0)]],
 
 /* Dense formats (F16, F32): rows of x per threadgroup (mirrored by QW4_DENSE_T
  * in qwen4_packed_gpu.m), columns per lane chunk, most simdgroups per row. */
-#define DENSE_T 8
+#define DENSE_T 4
 #define DENSE_C 8
 #define DENSE_S 8
 
