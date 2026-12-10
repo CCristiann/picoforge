@@ -1,0 +1,86 @@
+{
+ "next_attn_mixed": {
+  "steps": 50,
+  "tokens_per_verify": 3.98,
+  "accepted_histogram": [
+   14,
+   7,
+   4,
+   4,
+   6,
+   3,
+   1,
+   11
+  ]
+ },
+ "attn_mixed": {
+  "steps": 83,
+  "tokens_per_verify": 2.337,
+  "accepted_histogram": [
+   39,
+   16,
+   14,
+   3,
+   2,
+   6,
+   1,
+   2
+  ]
+ },
+ "ffn_mixed": {
+  "steps": 86,
+  "tokens_per_verify": 2.291,
+  "accepted_histogram": [
+   38,
+   21,
+   14,
+   6,
+   0,
+   2,
+   1,
+   4
+  ]
+ },
+ "moe": {
+  "steps": 170,
+  "tokens_per_verify": 1.135,
+  "accepted_histogram": [
+   150,
+   17,
+   3,
+   0,
+   0,
+   0,
+   0,
+   0
+  ]
+ },
+ "stream_mean": {
+  "steps": 64,
+  "tokens_per_verify": 3.016,
+  "accepted_histogram": [
+   24,
+   11,
+   7,
+   7,
+   4,
+   4,
+   2,
+   5
+  ]
+ },
+ "stream_sum": {
+  "steps": 64,
+  "tokens_per_verify": 3.016,
+  "accepted_histogram": [
+   24,
+   11,
+   7,
+   7,
+   4,
+   4,
+   2,
+   5
+  ]
+ }
+}

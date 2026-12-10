@@ -1,0 +1,30 @@
+{
+ "next_attn_mixed": {
+  "steps": 121,
+  "tokens_per_verify": 1.595,
+  "accepted_histogram": [
+   71,
+   34,
+   12,
+   3,
+   0,
+   1,
+   0,
+   0
+  ]
+ },
+ "stream_mean": {
+  "steps": 150,
+  "tokens_per_verify": 1.287,
+  "accepted_histogram": [
+   117,
+   25,
+   6,
+   2,
+   0,
+   0,
+   0,
+   0
+  ]
+ }
+}
