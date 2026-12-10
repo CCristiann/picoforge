@@ -134,7 +134,11 @@ static void append(QW4Run *r,const int32_t *ids,size_t n,const char *phase,int32
  * and the per-token predictor catch-up (0.03), all in decode appends. Priors
  * start optimistic so drafting is tried. */
 void qw4_policy_init(QW4Policy *p,const char *value,const char *costs) {
-    *p=(QW4Policy){.fixed=-1,.cost={0,1,1.27,1.56,1.91},.delta=0.095,.mu=0.03,.alpha={0.9,0.9,0.9}};
+    /* Decode VIII: costs measured again on 2026-12-10 (bench/qwen4-35b/mtp_policy_20261210): an n-row
+     * verify against one decode token, Qwen4-35B 1.30 / 1.69 / 2.10, Qwen3.8 Q2 1.29 / 1.73 / 2.18;
+     * a draft 0.08-0.10 (prefix head), keeping the predictor aligned 0.04-0.05. The old costs (1.27 /
+     * 1.56 / 1.91, measured on 2026-11-03 when one decode token was slower) chose too many drafts. */
+    *p=(QW4Policy){.fixed=-1,.cost={0,1,1.30,1.71,2.14},.delta=0.09,.mu=0.045,.alpha={0.9,0.9,0.9}};
     if (value && *value && strcmp(value,"auto")) p->fixed=(int)number(value,0,QWEN4_VERIFY_ROWS-1,"--mtp-draft");
     if (costs && *costs) {
         double v[5]={0,0,0,0,p->mu}; char tail; int n=sscanf(costs,"%lf,%lf,%lf,%lf,%lf%c",v,v+1,v+2,v+3,v+4,&tail);
@@ -143,14 +147,19 @@ void qw4_policy_init(QW4Policy *p,const char *value,const char *costs) {
         p->cost[2]=v[0]; p->cost[3]=v[1]; p->cost[4]=v[2]; p->delta=v[3]; p->mu=v[4];
     }
 }
-/* k maximizing (1 + sum_j prod_{i<=j} alpha_i) / (cost[1+k] + mu + k*delta); ties keep the smaller k. */
+/* k maximizing (1 + sum_j prod_{i<=j} alpha_i) / (cost[1+k] + mu + k*delta); ties keep the smaller k.
+ * Decode VIII: at least one draft while the first is accepted at least QW4_POLICY_FLOOR of the time.
+ * Break-even is ~0.37, but k = 0 still pays the predictor and learns alpha only from a probe every
+ * 8 tokens, so a dip of the average stuck there: Qwen4 prose chose k = 0 in 11 of 86 cycles. */
+#define QW4_POLICY_FLOOR 0.25
 size_t qw4_policy_choose(const QW4Policy *p,size_t kmax) {
     if (p->fixed>=0) return MIN((size_t)p->fixed,kmax);
     size_t best=0; double best_v=1/(p->cost[1]+p->mu),tokens=1,chain=1;
+    const size_t floor=kmax && p->alpha[0]>=QW4_POLICY_FLOOR ? 1 : 0;
     for (size_t k=1;k<=kmax;k++) {
         chain*=p->alpha[k-1]; tokens+=chain;
         double v=tokens/(p->cost[k+1]+p->mu+(double)k*p->delta);
-        if (v>best_v*(1+1e-9)) { best=k; best_v=v; }
+        if (v>best_v*(1+1e-9) || k==floor) { best=k; best_v=v; }
     }
     return best;
 }
