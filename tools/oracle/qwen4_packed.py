@@ -49,6 +49,8 @@ def build_reference(upstream, output, *, sanitize=False, adapter=None, decoder='
     dependency_text = command_output([*flags, "-MM", "-MT", "reference", str(adapter)])
     dependencies = [Path(p).resolve() for p in
                     shlex.split(dependency_text.replace("\\\n", "").partition(":")[2])]
+    # Newer clang lists the SDK's SDKSettings.json among -MM dependencies: a toolchain file, not source.
+    dependencies = [p for p in dependencies if p.name != "SDKSettings.json"]
     inputs = {}
     for path in [*dependencies, upstream / "LICENSE"]:
         data = path.read_bytes()

@@ -106,6 +106,7 @@ complete; the log has the others.
 | 2026-12-10 | Matvecs with 8 rows of x per threadgroup | Slower at every row count | commit `04324464` |
 | 2026-12-10 | Q8_0 on simdgroup matrices for 1-8 rows (MMA prototype) | 8-row append -17%, decode -10%; removed | commits `e59e7c81`, `a43ddd71` |
 | 2026-12-10 | One decode token's attention preparation in one dispatch | Same bits, speed within noise | commit `53129223` |
+| 2026-12-10 | Qwen4 35B: HC matrices in 4 bits (MLX affine, groups of 64), measured only | KL to BF16 0.076 to 0.153, top-1 87.7 to 83.1%; not built | `bench/qwen4-35b/hc_q4_20261210` |
 
 ## Before Qwen3.8
 
