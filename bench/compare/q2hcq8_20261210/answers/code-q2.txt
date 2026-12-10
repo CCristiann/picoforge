@@ -1,0 +1,30 @@
+```c
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <ctype.h>
+
+/**
+ * Parse a decimal IPv4 address string into a uint32_t.
+ *
+ * The input must be in the form "a.b.c.d" where each octet is a decimal
+ * number between 0 and 255 inclusive, with no leading zeros (except for
+ * the single digit "0"), and no extra characters.
+ *
+ * Returns 0 on success and stores the result in *result.
+ * Returns -1 on malformed input.
+ */
+int parse_ipv4(const char *input, uint32_t *result) {
+    if (input == NULL || result == NULL) {
+        return -1;
+    }
+
+    uint32_t octets[4] = {0, 0, 0, 0};
+    int octet_index = 0;
+    const char *p = input;
+
+    while (*p != '\0') {
+        // Parse one octet
+        if (!isdigit((unsigned char)*p)) {
+            return -1; // Must start

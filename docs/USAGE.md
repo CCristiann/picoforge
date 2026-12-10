@@ -67,7 +67,7 @@ greedily.
 | `PICOFORGE_NGRAM_ADVISE` | `0` disables the read-ahead advice for Qwen's n-gram table. On by default. |
 | `PICOFORGE_MTP_DRAFT` | MTP drafts per verify for Qwen: `auto` (default), or 0 to 3. |
 | `PICOFORGE_MTP_VOCAB` | Rows of the LM head that score an MTP draft. Default 131072, 0 for all. The output does not change, only how many drafts are accepted. |
-| `PICOFORGE_HC_Q8` | Hyper-connection matrices of Qwen in Q8_0, rewritten at load: the default for Qwen4-35B (decode about 4% faster, KL to the official weights 0.0760 to 0.0767). `0` keeps F16; `1` converts another Qwen model too, whose quality was not measured. |
+| `PICOFORGE_HC_Q8` | Hyper-connection matrices of Qwen in Q8_0, rewritten at load: the default for Qwen4-35B and Qwen3.8 Q2, whose quality was measured (decode about 4 to 5% faster). `0` keeps F16; `1` converts another Qwen file too, such as the Code5 and Code10 builds. |
 | `PICOFORGE_INK2_DRAFT` | DSpark for Inkling: `auto`, or 0 to 7. |
 | `PICOFORGE_INK2_DENSE8` | `1` rounds Inkling's dense weights to 8 bits at load. A model change, off by default. |
 | `PICOFORGE_INK2_CHUNK` | Tokens in one Inkling prefill block. Default 2048. |

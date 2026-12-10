@@ -8,7 +8,7 @@ machine can hold, at a speed that is comfortable for chat and coding.
 picoforge is an inference engine for Apple Silicon, written from scratch in C11 and Metal. On a
 MacBook Pro with an M5 Pro and 64 GB of memory:
 
-* **Qwen3.8 Flash Next**, a 137 GiB model, generates 32 to 43 tokens per second.
+* **Qwen3.8 Flash Next**, a 137 GiB model, generates 33 to 48 tokens per second.
 * **Qwen4 35B A3B**, converted from the official weights with picoforge's own tools, generates
   54 to 74 tokens per second.
 
@@ -29,7 +29,7 @@ the generation of the reply; *prefill* is the processing of the prompt.
 
 | Model | Decode | Decode while writing code, with drafts | Prefill |
 |:-|-:|-:|-:|
-| Qwen3.8 Flash Next Q2 | 31.7 tokens/s | 43.5 tokens/s | 7,394 tokens in 25.3 s |
+| Qwen3.8 Flash Next Q2 | 33.3 tokens/s | 48.0 tokens/s | 7,394 tokens in 25.0 s |
 | Qwen4 35B A3B Q4 | 54.0 tokens/s | 74.2 tokens/s | 7,405 tokens in 11.5 s |
 | Inkling 2 Mini | 40.8 tokens/s | 43.7 tokens/s | 7,992 tokens in 15.6 s |
 
