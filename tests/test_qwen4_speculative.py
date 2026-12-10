@@ -52,15 +52,29 @@ class Speculative(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(dir=ROOT/'build/qwen4-mtp'); self.path=Path(self.tmp.name); self.serial=0
     def tearDown(self): self.tmp.cleanup()
-    def run_cli(self,gguf,mtp=True,tokens=(1,),n=8,chunk=3,context=32,extra=(),draft='1'):
+    def run_cli(self,gguf,mtp=True,tokens=(1,),n=8,chunk=3,context=32,extra=(),draft='1',env=None):
         self.serial+=1; out=self.path/f'run{self.serial}.jsonl'; logits=self.path/f'run{self.serial}.f32'
         cmd=[str(ROOT/'pf'),'--qwen4',str(gguf),'--tokens',','.join(map(str,tokens)),
              '--max-new',str(n),'--chunk',str(chunk),'--context',str(context),'--runs-jsonl',str(out),
              '--logits',str(logits),*(['--mtp-draft',draft] if mtp else []),*extra]
-        p=subprocess.run(cmd,cwd=ROOT,capture_output=True,timeout=45)
+        p=subprocess.run(cmd,cwd=ROOT,capture_output=True,timeout=45,env={**os.environ,**(env or {})})
         self.assertEqual(p.returncode,0,p.stderr.decode(errors='replace'))
         records=[json.loads(s) for s in out.read_text().splitlines()]
         return records,np.fromfile(logits,'<f4')
+    def test_draft_head_prefix(self):
+        """Decode VIII: drafts scored on the first PICOFORGE_MTP_VOCAB rows of the LM head. Rows 0..3
+        hold none of the chain's next tokens 4, 5, 258: every draft that needs one is wrong, and the
+        output stays the ordinary greedy run; 300 rows hold them all and the perfect predictor keeps
+        every draft."""
+        gguf=self.path/'perfect.gguf'; control(gguf,'perfect')
+        ordinary,ref=self.run_cli(gguf,False)
+        for rows_scored,all_kept in (('4',False),('300',True)):
+            with self.subTest(rows=rows_scored):
+                rows,actual=self.run_cli(gguf,env={'PICOFORGE_MTP_VOCAB':rows_scored})
+                self.assertEqual(rows[0]['generated_ids'],ordinary[0]['generated_ids'])
+                np.testing.assert_array_equal(actual.view('<u4'),ref.view('<u4'))
+                metric=rows[0]['mtp']; self.assertGreater(metric['proposed'],0)
+                self.assertEqual(metric['accepted']==metric['proposed'],all_kept)
     def test_accept_reject_false_stop_and_verified_stop(self):
         for predictor in ('perfect','wrong','stop'):
           gguf=self.path/f'{predictor}.gguf'; control(gguf,predictor)
