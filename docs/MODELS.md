@@ -117,9 +117,10 @@ with another matrix, or without one, is a different file. The built file is not 
 **Defaults.** Prefill in half precision (1.3x at 8K, measured neutral on quality). Four reasoning
 levels: off, low, high, xhigh. MTP drafts on.
 
-**Option.** `PICOFORGE_HC_Q8=1` rewrites the hyper-connection matrices in Q8_0 at load: decode 2 to
-7% faster, KL to the official weights 0.0760 to 0.0767 (`bench/qwen4-35b/hc_q8_20261210`). A model
-change, off by default; saved states are kept apart.
+**Hyper-connections in Q8_0.** By default the hyper-connection matrices are rewritten in Q8_0 at
+load: decode about 4% faster, KL to the official weights 0.0760 to 0.0767
+(`bench/qwen4-35b/hc_q8_20261210`, `bench/compare/hcq8_20261210`). `PICOFORGE_HC_Q8=0` keeps them in
+F16; saved states of the two are kept apart.
 
 **License.** Apache 2.0.
 

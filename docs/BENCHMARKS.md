@@ -140,7 +140,7 @@ alternating pairs is not a protocol figure and is labelled.
 | Model | Decode | Prefill | Method |
 |:-|-:|-:|:-|
 | Qwen3.8 Flash Next Q2 | 31.7 tok/s, 43.5 on code with drafts | 7,394 tokens in 25.3 s (FP32) | protocol |
-| Qwen4 35B A3B Q4 | 51.8 tok/s, 70.5 on code with drafts | 7,405 tokens in 11.8 s | protocol |
+| Qwen4 35B A3B Q4 | 54.0 tok/s, 74.2 on code with drafts | 7,405 tokens in 11.5 s | protocol, HC in Q8_0 |
 | Inkling 2 Mini | 40.8 tok/s, 43.7 on code with drafts | 7,992 tokens in 15.6 s | protocol |
 
 ### Qwen3.8-Flash-Next
@@ -174,6 +174,11 @@ Median [p10, p90].
 | Decode, C code, with drafts | 70.5 [70.4, 70.5] tok/s | 43.5 [43.4, 43.5] tok/s |
 | Decode, after a 22 KB prompt | 50.1 [50.1, 50.1] tok/s | 30.8 [30.8, 30.9] tok/s |
 | Prefill, the 22 KB prompt | 11.78 s [11.75, 11.83], 7,405 tokens | 25.28 s [25.22, 25.35], 7,394 tokens (FP32) |
+
+Since the same day Qwen4-35B reads its hyper-connection matrices in Q8_0 by default (a model change
+decided after its quality measurement, KL to BF16 0.0760 -> 0.0767): story 54.0 [52.8, 54.5], with
+drafts 60.4; C code 53.7, with drafts 74.2 [73.0, 74.6]; after the 22 KB prompt 52.0; the prompt in
+11.50 s ([`hcq8_20261210`](../bench/compare/hcq8_20261210/README.md)).
 
 Before the work, with drafts: Qwen3.8 33.9 on the story and 40.5 on code earlier the same night
 ([`q2_20261210`](../bench/compare/q2_20261210/README.md)), Qwen4 48.7 and 63.2 on 2026-12-06

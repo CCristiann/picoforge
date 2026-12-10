@@ -15,7 +15,6 @@ context. Figures marked A/B come from alternating pairs, not from the 20-run pro
 |:-|:-|
 | R8 Closure | Final protocol benchmarks for every model, a per-technique ladder, a readability pass, the writeup. Next. |
 | Qwen4 dense 27B | Not started. |
-| HC matrices in Q8_0 by default | Built opt-in (`PICOFORGE_HC_Q8=1`): KL 0.0760 to 0.0767, decode +2 to 7%. The default waits for a decision. |
 | Cheap long verifies | Kernels that serve a decode row and an 8-row verify on the matrix units, for the experts, the dense and the HC matrices; the Q8_0 prototype alone was slower at 1-3 rows. |
 | Inkling in `pf-agent` | Saved sessions and compaction are missing. |
 | Inkling protocol benchmarks | Decode and prefill figures of stages L5 to L10 are A/B pairs. The 20-run protocol covers only the comparison with Qwen4. |
@@ -69,7 +68,7 @@ Stage R6. The engine runs the model without model-specific code.
 | 2026-12-06 | Protocol benchmark with Inkling on the same prompts | Decode 48.1 tokens/s, 63.2 on code with MTP; 1.020 bits per byte | `bench/compare/qwen4_inkling_20261206` |
 | 2026-12-06 | N-gram rows read ahead | 22 KB prompt 16.6 s to 11.8 s | `bench/compare/qwen4_inkling_ngram_20261206` |
 | 2026-12-10 | Decode VIII: drafts on a prefix of the LM head, policy costs measured again, batched verify attention, greedy ids from the GPU | With drafts 48.7 to 57.9 tokens/s on a story, 63.2 to 70.5 on code (plain 51.8; part of the change since 2026-12-06 is the n-gram read-ahead); same tokens | `bench/compare/decode8_20261210` |
-| 2026-12-10 | HC matrices in Q8_0, opt-in | Rewritten at load into an overlay; fused Q8_0 HC kernels | KL to BF16 0.0760 to 0.0767; decode +3 to 5% (A/B) | `bench/qwen4-35b/hc_q8_20261210` |
+| 2026-12-10 | HC matrices in Q8_0, the default | Rewritten at load into an overlay; fused Q8_0 HC kernels; default for this model (decided after the quality measurement) | KL to BF16 0.0760 to 0.0767; decode 51.8 to 54.0 tokens/s, 70.5 to 74.2 on code with drafts | `bench/compare/hcq8_20261210` |
 
 ## Inkling 2 Mini
 

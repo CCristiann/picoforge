@@ -10,7 +10,7 @@ MacBook Pro with an M5 Pro and 64 GB of memory:
 
 * **Qwen3.8 Flash Next**, a 137 GiB model, generates 32 to 43 tokens per second.
 * **Qwen4 35B A3B**, converted from the official weights with picoforge's own tools, generates
-  52 to 70 tokens per second.
+  54 to 74 tokens per second.
 
 The speed depends on the text: speculative decoding, on by default, gives the most on code.
 
@@ -30,7 +30,7 @@ the generation of the reply; *prefill* is the processing of the prompt.
 | Model | Decode | Decode while writing code, with drafts | Prefill |
 |:-|-:|-:|-:|
 | Qwen3.8 Flash Next Q2 | 31.7 tokens/s | 43.5 tokens/s | 7,394 tokens in 25.3 s |
-| Qwen4 35B A3B Q4 | 51.8 tokens/s | 70.5 tokens/s | 7,405 tokens in 11.8 s |
+| Qwen4 35B A3B Q4 | 54.0 tokens/s | 74.2 tokens/s | 7,405 tokens in 11.5 s |
 | Inkling 2 Mini | 40.8 tokens/s | 43.7 tokens/s | 7,992 tokens in 15.6 s |
 
 All three models run the same prompts; the Inkling row was measured on 2026-12-06, the others on

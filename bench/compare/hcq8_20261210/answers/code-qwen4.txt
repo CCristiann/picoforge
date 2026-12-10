@@ -1,0 +1,29 @@
+```c
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <ctype.h>
+#include <string.h>
+
+/*
+ * parse_ipv4
+ * ----------
+ * Parses a dotted-decimal IPv4 address (e.g. "192.168.1.20")
+ * into a host-order uint32_t.
+ *
+ * Returns true on success (result written to *out).
+ * Returns false on any malformed input.
+ *
+ * Rejection rules:
+ *   - Must have exactly 4 octets separated by '.'
+ *   - Each octet must be 1–3 digits
+ *   - Each octet value must be 0–255
+ *   - No leading zeros (e.g. "01" is rejected, "0" is fine)
+ *   - No empty octets (e.g. "1..2.3")
+ *   - No trailing/extra characters after the address
+ *   - No negative signs or non-digit characters
+ */
+bool parse_ipv4(const char *str, uint32_t *out)
+{
+    if (!str || !out)
+        return
