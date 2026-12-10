@@ -994,3 +994,64 @@ kernel void name(device const uchar *weights [[buffer(0)]], device float *x [[bu
 GEMM_NAXD_KERNEL(qw4_gemm_naxd_q8_0, 8)
 GEMM_NAXD_KERNEL(qw4_gemm_naxd_f16, 1)
 GEMM_NAXD_KERNEL(qw4_gemm_naxd_f32, 0)
+
+/* Verify-8 prototype (QW4_MMA=1): Q8_0 y[m, n] = sum_k w[n, k] x[m, k] for 1..8 rows of x on 8x8
+ * simdgroup matrices, the same kernel for one decode row and a verify of up to 8. It computes
+ * y^T = W x^T: a lane holds elements (r, c) and (r, c + 1) of an 8x8 matrix (r = 4 * bit 4 of the
+ * lane + bits 1-2, c = 4 * bit 3 + 2 * bit 0; probed on the M5), so it decodes two consecutive
+ * codes of weight row r (d * code, exact in FP32) straight into its registers, and x^T comes from
+ * device memory with a transposed simdgroup_load of 8 rows (the host guarantees the buffer holds
+ * them; rows past the last are read and never written back). A simdgroup covers MMA_NT tiles of 8
+ * output columns and one of MMA_SPLIT fixed quarters of K; the threadgroup adds the quarters in
+ * order. Every output's sum depends on K alone, never on the number of rows. K % 128 == 0. */
+#define MMA_NT 2
+#define MMA_SPLIT 8
+kernel void qw4_mma_q8_0(device const uchar *weights [[buffer(0)]], device const float *x [[buffer(1)]],
+        device float *y [[buffer(2)]], device atomic_uint *error [[buffer(3)]], constant PackedArgs &p [[buffer(4)]],
+        uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[MMA_SPLIT][MMA_NT][64];
+    const uint rows = min(p.rows, 8u), k = p.k_logical, blocks = k / 32, per = blocks / MMA_SPLIT;
+    const ulong n0 = ulong(group) * (8 * MMA_NT);
+    const uint r = ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3), c = ((lane >> 3) & 1) * 4 + (lane & 1) * 2;
+    device const uchar *wrow[MMA_NT];
+    bool live[MMA_NT];
+    for (uint t = 0; t < MMA_NT; t++) {
+        const ulong n = n0 + 8 * t + r;
+        live[t] = n < p.n_out;
+        wrow[t] = weights + p.weight_offset + (live[t] ? n : 0) * p.row_bytes;
+    }
+    simdgroup_float8x8 acc[MMA_NT];
+    for (uint t = 0; t < MMA_NT; t++) acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const uint xs = uint(p.x_stride / 4);
+    for (uint b = sg * per; b < (sg + 1) * per; b++) {
+        float d[MMA_NT];
+        for (uint t = 0; t < MMA_NT; t++) d[t] = live[t] ? float(*(device const half *)(wrow[t] + ulong(b) * 34)) : 0.0f;
+        for (uint j = 0; j < 4; j++) {
+            simdgroup_float8x8 xt;
+            simdgroup_load(xt, x + b * 32 + j * 8, xs, ulong2(0, 0), true);   /* (k, m) = x[m][k] */
+            for (uint t = 0; t < MMA_NT; t++) {
+                simdgroup_float8x8 w;
+                const char2 q = live[t] ? as_type<char2>(*(device const ushort *)(wrow[t] + ulong(b) * 34 + 2 + j * 8 + c))
+                                        : char2(0, 0);
+                w.thread_elements()[0] = d[t] * float(q.x);
+                w.thread_elements()[1] = d[t] * float(q.y);
+                simdgroup_multiply_accumulate(acc[t], w, xt, acc[t]);
+            }
+        }
+    }
+    for (uint t = 0; t < MMA_NT; t++) simdgroup_store(acc[t], part[sg][t], 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg) return;
+    for (uint i = lane; i < 64 * MMA_NT; i += 32) {
+        const uint t = i / 64, nn = (i % 64) / 8, m = i % 8;              /* part[.][t] is (n, m) */
+        const ulong n = n0 + 8 * t + nn;
+        if (m >= rows || n >= p.n_out) continue;
+        float v = part[0][t][nn * 8 + m];
+        for (uint s2 = 1; s2 < MMA_SPLIT; s2++) v += part[s2][t][nn * 8 + m];
+        const ulong yi = ulong(m) * (p.y_stride / 4) + n;
+        if (yi >= p.y_bytes / 4) { atomic_fetch_or_explicit(error, 2u, memory_order_relaxed); continue; }
+        y[yi] = v;
+        if (!isfinite(v)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+    }
+}
