@@ -14,7 +14,7 @@
 enum { QW4_INDEXED_FAST = 4 };
 struct QW4PackedGpu { void *device, *linear, *indexed, *lookup, *q8_0, *f16, *f32, *multi[3],
                       *indexed_fast[QW4_INDEXED_FAST], *gate_up[QW4_INDEXED_FAST], *down_reduce[QW4_INDEXED_FAST], *down_sp[QW4_INDEXED_FAST], *down_sp_mixed, *gate_up8,
-                      *hc_tail, *hc_tail8, *hc_down, *hc_down_q8, *hc_down_q8r[4], *hc_tail8_q8, *q8_add, *gemm[3], *gemm_nax[3], *gemm_naxd[3], *grouped_gate_up[QW4_INDEXED_FAST], *grouped_down[QW4_INDEXED_FAST],
+                      *hc_tail, *hc_tail8, *hc_down, *hc_down_q8, *hc_tail8_q8, *q8_add, *gemm[3], *gemm_nax[3], *gemm_naxd[3], *grouped_gate_up[QW4_INDEXED_FAST], *grouped_down[QW4_INDEXED_FAST],
                       *grouped_nax_gate_up[QW4_INDEXED_FAST], *grouped_nax_down[QW4_INDEXED_FAST],
                       *group[4]; bool ref_linear, ref_indexed, ref_fuse, ref_gemm, prefill_half, fp32_nax;
                       size_t gemm_min_rows, gemm_min_tiles, grouped_min_pairs; };
@@ -191,12 +191,6 @@ Qwen4Status qw4_packed_gpu_create(void *device, void *library,
         id<MTLComputePipelineState> pt=ft ? [dev newComputePipelineStateWithFunction:ft error:&failure] : nil;
         ctx->hc_down_q8=pd ? fast_pipeline(pd,QW4_DENSE_S) : NULL;
         ctx->hc_tail8_q8=pt ? fast_pipeline(pt,QW4_HC_TAIL8_SG) : NULL;
-        static NSString *const rows[4]={@"qw4_hc_down_rms_q8",@"qw4_hc_down_rms_q8_r2",@"qw4_hc_down_rms_q8_r4",@"qw4_hc_down_rms_q8_r8"};
-        for (size_t i=0;i<4 && ctx->hc_down_q8;i++) {   /* R rows per threadgroup, the same bits */
-            id<MTLFunction> fr=[lib newFunctionWithName:rows[i]];
-            id<MTLComputePipelineState> pr=fr ? [dev newComputePipelineStateWithFunction:fr error:&failure] : nil;
-            ctx->hc_down_q8r[i]=pr ? fast_pipeline(pr,QW4_DENSE_S) : NULL;
-        }
     }
     if (!qw4_ref_kernels("exact")) { /* Decode III: optional; absent -> the R2.6 kernel */
         id<MTLFunction> fn=[lib newFunctionWithName:@"qw4_hc_tail8_f16"];
@@ -270,7 +264,6 @@ void qw4_packed_gpu_free(QW4PackedGpu *ctx) {
     if (ctx->hc_tail8) CFRelease(ctx->hc_tail8);
     if (ctx->hc_down) CFRelease(ctx->hc_down);
     if (ctx->hc_down_q8) CFRelease(ctx->hc_down_q8);
-    for (size_t i=0;i<4;i++) if (ctx->hc_down_q8r[i]) CFRelease(ctx->hc_down_q8r[i]);
     if (ctx->hc_tail8_q8) CFRelease(ctx->hc_tail8_q8);
     if (ctx->q8_add) CFRelease(ctx->q8_add);
     if (ctx->gate_up8) CFRelease(ctx->gate_up8);
@@ -1018,12 +1011,7 @@ Qwen4Status qw4_packed_encode_hc_down_rms(QW4PackedGpu *ctx, const Qwen4GpuComma
         .n_inject=inj ? (uint32_t)il_layout->n_out : 0,.gain_rank=g2 ? 2 : 1,.eps=eps};
     if (inj) { size_t io=inject->offset; args.inject=wire(il_layout,io,io+il_layout->tensor_bytes,t,r,il,&b); }
     id<MTLComputeCommandEncoder> encoder=(__bridge id<MTLComputeCommandEncoder>)command->compute_encoder;
-    size_t per=1, log2r=0;   /* down rows per threadgroup (Q8_0 only) */
-    if (q8) { const char *v=getenv("QW4_HC_DOWN_ROWS"); per=v ? (size_t)atoi(v) : 1;
-              while (log2r<3 && ((size_t)1<<(log2r+1))<=per) log2r++;
-              per=(size_t)1<<log2r;
-              if (!ctx->hc_down_q8r[log2r]) per=1, log2r=0; }
-    [encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)(q8 ? (ctx->hc_down_q8r[log2r] ? ctx->hc_down_q8r[log2r] : ctx->hc_down_q8) : ctx->hc_down)];
+    [encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)(q8 ? ctx->hc_down_q8 : ctx->hc_down)];
     [encoder setBuffer:a.weights offset:0 atIndex:0];
     [encoder setBuffer:inj ? b.weights : a.weights offset:0 atIndex:1];
     [encoder setBuffer:a.input offset:r.span.offset_bytes atIndex:2];
@@ -1033,7 +1021,7 @@ Qwen4Status qw4_packed_encode_hc_down_rms(QW4PackedGpu *ctx, const Qwen4GpuComma
     [encoder setBuffer:inj ? b.output : a.output offset:inj ? il.span.offset_bytes : low.span.offset_bytes atIndex:6];
     [encoder setBuffer:a.word offset:command->error_word.offset_bytes atIndex:7];
     [encoder setBytes:&args length:sizeof args atIndex:8];
-    [encoder dispatchThreadgroups:MTLSizeMake((dl->n_out+per-1)/per+(inj ? il_layout->n_out : 0),t,1)
+    [encoder dispatchThreadgroups:MTLSizeMake(dl->n_out+(inj ? il_layout->n_out : 0),t,1)
             threadsPerThreadgroup:MTLSizeMake(QW4_SIMD*dense_split(k),1,1)];
     return qw4_b_result(err,QW4_OK,"");
 }
