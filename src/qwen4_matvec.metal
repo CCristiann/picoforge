@@ -581,57 +581,81 @@ kernel void qw4_hc_tail8_f16(device const uchar *weights [[buffer(0)]], device c
 struct HcDownArgs { PackedArgs down, inject; uint streams, width, n_inject, gain_rank; float eps; uint pad0, pad1, pad2; };
 static_assert(sizeof(HcDownArgs) == 192, "HC down wire record size");
 #define HC_DOWN_MAX_H 4
-kernel void qw4_hc_down_rms_f16(device const uchar *wd [[buffer(0)]], device const uchar *wi [[buffer(1)]],
-        device const float *r [[buffer(2)]], device const float *gain [[buffer(3)]], device float *normed [[buffer(4)]],
-        device float *low [[buffer(5)]], device float *il [[buffer(6)]], device atomic_uint *error [[buffer(7)]],
-        constant HcDownArgs &a [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-        uint sgs [[simdgroups_per_threadgroup]]) {
-    threadgroup float part[DENSE_S][2 * HC_DOWN_MAX_H];
-    threadgroup float scales[HC_DOWN_MAX_H];
+/* Decode VIII: R rows per threadgroup. Every row of one HC site reads the same x and gain (32 KB
+ * each at K 8192, against 16 KB of F16 weights), so one row per threadgroup made x and gain twice
+ * the weight traffic. Here a threadgroup takes rows R*group.x .. +R-1 (down rows, then inject rows)
+ * and loads each chunk of x and gain once for all of them. A row's lane map, chunk order and
+ * simdgroup order are those of R = 1, so every output keeps its bits; lane r of simdgroup 0
+ * finishes row r. QW4_HC_DOWN_ROWS=1 keeps one row per threadgroup. */
+template <uint R>
+static inline void hc_down_rms(device const uchar *wd, device const uchar *wi, device const float *r,
+        device const float *gain, device float *normed, device float *low, device float *il,
+        device atomic_uint *error, constant HcDownArgs &a, uint2 group, uint lane, uint sg, uint sgs,
+        threadgroup float (*part)[R][2 * HC_DOWN_MAX_H], threadgroup float *scales) {
     const uint h = a.streams, width = a.width, k = h * width, t = group.y;
-    const bool inj = group.x >= a.down.n_out;
-    constant PackedArgs &o = inj ? a.inject : a.down;
-    const uint n = inj ? group.x - uint(a.down.n_out) : group.x;
-    if (n >= o.n_out || t >= a.down.rows) return; /* uniform over the threadgroup */
-    device const uchar *w = inj ? wi : wd;
-    const ulong row = o.weight_offset + ulong(n) * o.row_bytes;
-    const bool aligned = (row & 15) == 0;
+    const uint total = uint(a.down.n_out) + a.n_inject;
+    if (R * group.x >= total || t >= a.down.rows) return; /* uniform over the threadgroup */
+    device const uchar *w[R];
+    bool aligned[R], live[R];
+    for (uint i = 0; i < R; i++) {
+        const uint g = R * group.x + i;
+        live[i] = g < total;
+        const bool inj = g >= a.down.n_out;
+        constant PackedArgs &o = inj ? a.inject : a.down;
+        const uint n = live[i] ? (inj ? g - uint(a.down.n_out) : g) : 0;
+        const ulong row = o.weight_offset + ulong(n) * o.row_bytes;
+        w[i] = (inj ? wi : wd) + row;
+        aligned[i] = (row & 15) == 0;
+    }
     device const float *x = r + ulong(t) * k;
-    float acc[HC_DOWN_MAX_H], sq[HC_DOWN_MAX_H];
-    for (uint s = 0; s < HC_DOWN_MAX_H; s++) { acc[s] = 0.0f; sq[s] = 0.0f; }
+    float acc[R][HC_DOWN_MAX_H], sq[HC_DOWN_MAX_H];
+    for (uint s = 0; s < HC_DOWN_MAX_H; s++) { sq[s] = 0.0f; for (uint i = 0; i < R; i++) acc[i][s] = 0.0f; }
     bool bad = false;
     const uint chunks = k / DENSE_C;
     for (uint c = sg * 32 + lane; c < chunks; c += 32 * sgs) {
         const uint col = c * DENSE_C, st = col / width, j0 = col - st * width;
-        float wt[DENSE_C];
-        dense_chunk<1>(w + row + ulong(col) * 2, aligned, wt, DENSE_C);
         device const float *xs = x + col, *gs = gain + (a.gain_rank == 2 ? st * width : 0) + j0;
-        float sm = 0.0f, q = 0.0f;
-        for (uint i = 0; i < DENSE_C; i++) {
-            const float xv = xs[i], gv = gs[i];
+        float xg[DENSE_C], q = 0.0f;
+        for (uint j = 0; j < DENSE_C; j++) {
+            const float xv = xs[j], gv = gs[j];
             bad = bad || !isfinite(xv) || !isfinite(gv);
-            sm = fma(wt[i], xv * gv, sm);
+            xg[j] = xv * gv;
             q = fma(xv, xv, q);
         }
-        for (uint s = 0; s < HC_DOWN_MAX_H; s++) if (s == st) { acc[s] += sm; sq[s] += q; }
+        for (uint i = 0; i < R; i++) {
+            if (!live[i]) continue; /* uniform over the threadgroup */
+            float wt[DENSE_C];
+            dense_chunk<1>(w[i] + ulong(col) * 2, aligned[i], wt, DENSE_C);
+            float sm = 0.0f;
+            for (uint j = 0; j < DENSE_C; j++) sm = fma(wt[j], xg[j], sm);
+            for (uint s = 0; s < HC_DOWN_MAX_H; s++) if (s == st) acc[i][s] += sm;
+        }
+        for (uint s = 0; s < HC_DOWN_MAX_H; s++) if (s == st) sq[s] += q;
     }
-    for (uint s = 0; s < HC_DOWN_MAX_H; s++) { acc[s] = simd_sum(acc[s]); sq[s] = simd_sum(sq[s]); }
-    if (!lane) for (uint s = 0; s < HC_DOWN_MAX_H; s++) { part[sg][s] = acc[s]; part[sg][HC_DOWN_MAX_H + s] = sq[s]; }
+    for (uint s = 0; s < HC_DOWN_MAX_H; s++) {
+        sq[s] = simd_sum(sq[s]);
+        for (uint i = 0; i < R; i++) acc[i][s] = simd_sum(acc[i][s]);
+    }
+    if (!lane)
+        for (uint s = 0; s < HC_DOWN_MAX_H; s++) {
+            for (uint i = 0; i < R; i++) part[sg][i][s] = acc[i][s];
+            part[sg][0][HC_DOWN_MAX_H + s] = sq[s];
+        }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!sg && !lane) {
+    if (!sg && lane < R && live[lane]) {
+        const uint i = lane, g = R * group.x + i;
         float y = 0.0f;
         for (uint s = 0; s < h; s++) {
-            float as = part[0][s], qs = part[0][HC_DOWN_MAX_H + s];
-            for (uint g = 1; g < sgs; g++) { as += part[g][s]; qs += part[g][HC_DOWN_MAX_H + s]; }
+            float as = part[0][i][s], qs = part[0][0][HC_DOWN_MAX_H + s];
+            for (uint u = 1; u < sgs; u++) { as += part[u][i][s]; qs += part[u][0][HC_DOWN_MAX_H + s]; }
             const float variance = qs / float(width) + a.eps, scale = 1.0f / sqrt(variance);
             bad = bad || !isfinite(qs) || !isfinite(variance);
-            scales[s] = scale;
+            if (!i) scales[s] = scale;
             y = fma(as, scale, y);
         }
         bad = bad || !isfinite(y);
-        if (inj) il[ulong(t) * a.n_inject + n] = y;
-        else low[ulong(t) * a.down.n_out + n] = y;
+        if (g >= a.down.n_out) il[ulong(t) * a.n_inject + (g - uint(a.down.n_out))] = y;
+        else low[ulong(t) * a.down.n_out + g] = y;
     }
     if (group.x == 0) { /* N for the HC tail, qw4c_rms_fast's y */
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -644,6 +668,20 @@ kernel void qw4_hc_down_rms_f16(device const uchar *wd [[buffer(0)]], device con
     }
     if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
 }
+#define HC_DOWN_KERNEL(name, R) \
+kernel void name(device const uchar *wd [[buffer(0)]], device const uchar *wi [[buffer(1)]], \
+        device const float *r [[buffer(2)]], device const float *gain [[buffer(3)]], device float *normed [[buffer(4)]], \
+        device float *low [[buffer(5)]], device float *il [[buffer(6)]], device atomic_uint *error [[buffer(7)]], \
+        constant HcDownArgs &a [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]], \
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], \
+        uint sgs [[simdgroups_per_threadgroup]]) { \
+    threadgroup float part[DENSE_S][R][2 * HC_DOWN_MAX_H]; \
+    threadgroup float scales[HC_DOWN_MAX_H]; \
+    hc_down_rms<R>(wd, wi, r, gain, normed, low, il, error, a, group, lane, sg, sgs, part, scales); \
+}
+HC_DOWN_KERNEL(qw4_hc_down_rms_f16, 1)
+HC_DOWN_KERNEL(qw4_hc_down_rms2_f16, 2)
+HC_DOWN_KERNEL(qw4_hc_down_rms4_f16, 4)
 
 /* R3.1 prefill GEMM: Y[m,n] = sum_k W[n,k] X[m,k] for many rows of x at once.
  * The matvecs above reread the whole matrix every Q8_T/DENSE_T rows, so a
