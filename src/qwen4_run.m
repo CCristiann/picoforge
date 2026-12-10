@@ -223,7 +223,8 @@ static void turn(QW4Run *r,const int32_t *tokens,size_t count,QW4TurnOptions o,i
      * keep the accepted prefix (no replay) and emit it. k=0 is an ordinary append;
      * the predictor still advances so later cycles can draft. */
     QW4Policy *pol=&r->policy; const uint32_t vocab=c->vocab_size;
-    bool have_id=use_id; size_t pend_off=residual_offset,pend_n=0; int32_t pend[QWEN4_VERIFY_ROWS],probe=-1;
+    bool have_id=use_id; size_t pend_off=residual_offset,pend_n=0; int32_t pend[QWEN4_VERIFY_ROWS],probe=-1,draft0=-1;
+    const bool gpu_ids=use_id && qwen4_gpu_forward_has_argmax(graph);   /* Decode VIII: drafts and verifies as ids */
     uint64_t mtp_done=r->mtp ? qwen4_gpu_mtp_info(graph).next_pos : 0;
     double step_mark=qw4_now();
     for (uint32_t step=0;step<MAX(o.max_new,1u) && !qw4_stopped;step++) {
@@ -256,10 +257,12 @@ static void turn(QW4Run *r,const int32_t *tokens,size_t count,QW4TurnOptions o,i
             int32_t pairs[QWEN4_VERIFY_ROWS+1]; memcpy(pairs,pend,pend_n*sizeof *pend); pairs[pend_n]=id;
             Qwen4F32Mut row=*y; row.dim[0]=k || probing ? 1 : 0; double part=qw4_now();
             qw4_check(qwen4_gpu_mtp_rewind(graph,mtp_done,&e),&e);
-            qw4_check(qwen4_gpu_mtp(graph,pend_off,pairs,pend_n+1,row,&e),&e);
+            /* Decode VIII: greedy drafts and verifies read back ids, not logits rows */
+            if (gpu_ids && row.dim[0]) qw4_check(qwen4_gpu_mtp_id(graph,pend_off,pairs,pend_n+1,&draft0,&e),&e);
+            else { qw4_check(qwen4_gpu_mtp(graph,pend_off,pairs,pend_n+1,row,&e),&e); if (row.dim[0]) draft0=greedy(logits,vocab); }
             t->draft_s+=qw4_now()-part; accumulate(&t->mtp,graph);
             pend_n=0; mtp_done=qwen4_gpu_mtp_info(graph).next_pos;
-            if (probing) { probe=greedy(logits,vocab); pol->idle=0; }
+            if (probing) { probe=draft0; pol->idle=0; }
             if (qw4_stopped) break;
         }
         t->depth[k]++;
@@ -268,9 +271,10 @@ static void turn(QW4Run *r,const int32_t *tokens,size_t count,QW4TurnOptions o,i
             t->target_appends++; pend_off=0; continue;
         }
         int32_t d[QWEN4_VERIFY_ROWS]; size_t nd=0; double part=qw4_now();
-        d[nd++]=greedy(logits,vocab);
+        d[nd++]=draft0;
         while (nd<k && !qwen4_token_is_stop(r->tok,d[nd-1])) {
             Qwen4F32Mut row=*y; row.dim[0]=1;
+            if (gpu_ids) { qw4_check(qwen4_gpu_mtp_chain_id(graph,d[nd-1],&d[nd],&e),&e); accumulate(&t->mtp,graph); nd++; continue; }
             qw4_check(qwen4_gpu_mtp_chain(graph,d[nd-1],row,&e),&e); accumulate(&t->mtp,graph);
             d[nd++]=greedy(logits,vocab);
         }
@@ -279,14 +283,18 @@ static void turn(QW4Run *r,const int32_t *tokens,size_t count,QW4TurnOptions o,i
         size_t live=nd; bool stop_draft=qwen4_token_is_stop(r->tok,d[nd-1]); if (stop_draft) live=nd-1;
         int32_t rows_ids[QWEN4_VERIFY_ROWS]={id}; memcpy(rows_ids+1,d,live*sizeof *d);
         size_t rows=1+live; y->dim[0]=rows; part=qw4_now();
+        int32_t ids[QWEN4_VERIFY_ROWS]; bool verify_ids=gpu_ids && rows>1;
         if (rows>1) {
             qw4_profile_begin_append(r->profile,"decode",at);
-            qw4_check(qwen4_gpu_forward_verify(graph,rows_ids,rows,*y,&e),&e); accumulate(&t->decode,graph);
+            if (verify_ids) qw4_check(qwen4_gpu_forward_verify_ids(graph,rows_ids,rows,ids,&e),&e);
+            else qw4_check(qwen4_gpu_forward_verify(graph,rows_ids,rows,*y,&e),&e);
+            accumulate(&t->decode,graph);
         } else append(r,rows_ids,1,"decode",NULL,&t->decode);
         y->dim[0]=1; t->verify_s+=qw4_now()-part; t->verified_tokens+=rows; t->target_appends++;
-        /* Exact for sampling too (qwen4_sample.h): draw from each row, keep while it equals the draft. */
-        size_t m=0; int32_t target=pick(r,logits,vocab);
-        while (m<live && target==d[m]) { m++; target=pick(r,logits+m*vocab,vocab); }
+        /* Exact for sampling too (qwen4_sample.h): draw from each row, keep while it equals the draft.
+         * Greedy: the GPU's per-row argmax, greedy() bit for bit. */
+        size_t m=0; int32_t target=verify_ids ? ids[0] : pick(r,logits,vocab);
+        while (m<live && target==d[m]) { m++; target=verify_ids ? ids[m] : pick(r,logits+m*vocab,vocab); }
         bool stop_ok=stop_draft && m==live && target==d[live];
         for (size_t j=0;j<nd && j<=m;j++) {   /* each draft whose predecessors were all accepted */
             bool ok=j<m || (j==live && stop_ok);

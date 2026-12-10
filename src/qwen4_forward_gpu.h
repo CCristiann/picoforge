@@ -68,6 +68,13 @@ Qwen4Status qwen4_gpu_forward_keep(Qwen4GpuForward *,size_t keep,Qwen4Error *);
  * predictor to its confirmed position before the next qwen4_gpu_mtp. */
 Qwen4Status qwen4_gpu_mtp_chain(Qwen4GpuForward *,int32_t token,Qwen4F32Mut logits,Qwen4Error *);
 Qwen4Status qwen4_gpu_mtp_rewind(Qwen4GpuForward *,uint64_t position,Qwen4Error *);
+/* Decode VIII: the greedy ids on the GPU, nothing else read back (greedy decoding only): a verify's
+ * ids, one per row, and a draft's id (over the rows the drafts score). UNSUPPORTED without the GPU
+ * argmax (QW4_REF_KERNELS=argmax). */
+bool qwen4_gpu_forward_has_argmax(const Qwen4GpuForward *);
+Qwen4Status qwen4_gpu_forward_verify_ids(Qwen4GpuForward *,const int32_t *,size_t count,int32_t *ids,Qwen4Error *);
+Qwen4Status qwen4_gpu_mtp_id(Qwen4GpuForward *,size_t offset,const int32_t *next_tokens,size_t count,int32_t *id,Qwen4Error *);
+Qwen4Status qwen4_gpu_mtp_chain_id(Qwen4GpuForward *,int32_t token,int32_t *id,Qwen4Error *);
 typedef struct { const void *owner; uint64_t epoch,serial,position,mtp_position; } Qwen4GpuCheckpoint;
 Qwen4Status qwen4_gpu_checkpoint_save(Qwen4GpuForward *,Qwen4GpuCheckpoint *,Qwen4Error *);
 Qwen4Status qwen4_gpu_checkpoint_restore(Qwen4GpuForward *,Qwen4GpuCheckpoint,Qwen4Error *);

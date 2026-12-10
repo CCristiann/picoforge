@@ -52,15 +52,32 @@ class Speculative(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(dir=ROOT/'build/qwen4-mtp'); self.path=Path(self.tmp.name); self.serial=0
     def tearDown(self): self.tmp.cleanup()
-    def run_cli(self,gguf,mtp=True,tokens=(1,),n=8,chunk=3,context=32,extra=(),draft='1',env=None):
+    def run_cli(self,gguf,mtp=True,tokens=(1,),n=8,chunk=3,context=32,extra=(),draft='1',env=None,logits_file=True):
         self.serial+=1; out=self.path/f'run{self.serial}.jsonl'; logits=self.path/f'run{self.serial}.f32'
         cmd=[str(ROOT/'pf'),'--qwen4',str(gguf),'--tokens',','.join(map(str,tokens)),
              '--max-new',str(n),'--chunk',str(chunk),'--context',str(context),'--runs-jsonl',str(out),
-             '--logits',str(logits),*(['--mtp-draft',draft] if mtp else []),*extra]
+             *(['--logits',str(logits)] if logits_file else []),*(['--mtp-draft',draft] if mtp else []),*extra]
         p=subprocess.run(cmd,cwd=ROOT,capture_output=True,timeout=45,env={**os.environ,**(env or {})})
         self.assertEqual(p.returncode,0,p.stderr.decode(errors='replace'))
         records=[json.loads(s) for s in out.read_text().splitlines()]
-        return records,np.fromfile(logits,'<f4')
+        return records,np.fromfile(logits,'<f4') if logits_file else None
+    def test_greedy_ids_from_the_gpu(self):
+        """Decode VIII: without --logits, greedy drafts and verifies read back GPU argmax ids only;
+        the tokens equal the ordinary run, with the GPU argmax and with the CPU scan (`argmax`)."""
+        for predictor in ('perfect','wrong','stop'):
+            gguf=self.path/f'{predictor}.gguf'; control(gguf,predictor)
+            ordinary,_=self.run_cli(gguf,False,logits_file=False)
+            for draft in DRAFTS:
+                for env in ({},{'QW4_REF_KERNELS':'argmax'}):
+                    with self.subTest(predictor=predictor,draft=draft,env=env):
+                        rows,_=self.run_cli(gguf,draft=draft,env=env,logits_file=False)
+                        self.assertEqual(rows[0]['generated_ids'],ordinary[0]['generated_ids'])
+                        self.assertGreater(rows[0]['mtp']['proposed'],0)
+        seeded,_=self.run_cli(GGUF,False,tokens=(12,45,19,71,83),n=12,logits_file=False)
+        for draft in DRAFTS:
+            with self.subTest(seeded=draft):
+                rows,_=self.run_cli(GGUF,tokens=(12,45,19,71,83),n=12,draft=draft,logits_file=False)
+                self.assertEqual(rows[0]['generated_ids'],seeded[0]['generated_ids'])
     def test_draft_head_prefix(self):
         """Decode VIII: drafts scored on the first PICOFORGE_MTP_VOCAB rows of the LM head. Rows 0..3
         hold none of the chain's next tokens 4, 5, 258: every draft that needs one is wrong, and the
