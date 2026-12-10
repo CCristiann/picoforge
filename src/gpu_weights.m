@@ -16,7 +16,8 @@
  * expert tensors into them (slot s of a tensor at s * expert bytes). */
 enum { GPU_WEIGHTS_PREFIX_MAX = 4 };
 struct GpuWeightStore { GgufPlan plan; void **buffers; void *device; void *pool[3]; GgufBinding *streamed; uint32_t slots;
-                        GgufBinding prefix[GPU_WEIGHTS_PREFIX_MAX]; size_t prefix_count; };
+                        GgufBinding prefix[GPU_WEIGHTS_PREFIX_MAX]; size_t prefix_count;
+                        void *overlay; GgufBinding *overlay_bind; size_t overlay_count, overlay_cap; };
 static _Atomic size_t live_mapped_bytes;
 
 size_t gpu_weights_live_mapped_bytes(void) { return atomic_load(&live_mapped_bytes); }
@@ -114,6 +115,35 @@ const GgufBinding *gpu_weights_prefix(const GpuWeightStore *cs, const GgufBindin
     p->tensor.shape[1] = rows; p->tensor.bytes = rows * row_bytes;
     return p;
 }
+/* HC Q8_0 (PICOFORGE_HC_Q8): tensors the loader rewrites in another format live in one shared
+ * buffer after the views and the pool (buffer id view_count + 3). begin allocates it and returns
+ * its host memory for the caller to fill; add registers a binding for `bytes` at `offset` with the
+ * base tensor's name and shape and the new type. The records are allocated at begin and never
+ * move, so their addresses can be handed out. */
+void *gpu_weights_overlay_begin(GpuWeightStore *s, size_t bytes, size_t tensors) {
+    if (s->overlay || !bytes || !tensors) die("gguf: overlay begun twice or empty");
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)s->device;
+    id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!b) die("gguf: overlay buffer allocation failed");
+    b.label = @"picoforge_weight_overlay";
+    s->overlay = (__bridge_retained void *)b;
+    s->overlay_bind = calloc(tensors, sizeof *s->overlay_bind);
+    if (!s->overlay_bind) die("gguf: overlay records allocation failed");
+    s->overlay_cap = tensors;
+    return b.contents;
+}
+const GgufBinding *gpu_weights_overlay_add(GpuWeightStore *s, const GgufBinding *base, uint32_t type,
+                                           size_t offset, size_t bytes) {
+    id<MTLBuffer> b = (__bridge id<MTLBuffer>)s->overlay;
+    if (!b || s->overlay_count == s->overlay_cap || offset > b.length || bytes > b.length - offset)
+        die("gguf: overlay binding outside its buffer");
+    GgufBinding *r = &s->overlay_bind[s->overlay_count++];
+    *r = *base;
+    r->tensor.type = type; r->tensor.bytes = bytes; r->tensor.file_offset = 0;
+    r->buffer_id = s->plan.view_count + 3; r->offset = offset; r->owner = &s->plan;
+    return r;
+}
+void *gpu_weights_overlay_buffer(const GpuWeightStore *s) { return s ? s->overlay : NULL; }
 const GgufBinding *gpu_weights_streamed(const GpuWeightStore *s, const char *name) {
     for (size_t i = 0; s->streamed && i < s->plan.streamed_count; i++)
         if (!strcmp(s->streamed[i].tensor.name, name)) return &s->streamed[i];
@@ -126,6 +156,11 @@ size_t gpu_weights_pool_buffers(const GpuWeightStore *s, void *out[3]) {
 }
 
 void *gpu_weights_buffer(const GpuWeightStore *s, const GgufBinding *b) {
+    if (b && b->owner == &s->plan && s->overlay && b->buffer_id == s->plan.view_count + 3) {
+        id<MTLBuffer> o = (__bridge id<MTLBuffer>)s->overlay;
+        if (b->offset > o.length || b->tensor.bytes > o.length - b->offset) die("gguf: overlay binding exceeds its buffer");
+        return s->overlay;
+    }
     if (b && b->owner == &s->plan && s->pool[0] && b->buffer_id >= s->plan.view_count && b->buffer_id < s->plan.view_count + 3) {
         id<MTLBuffer> pool = (__bridge id<MTLBuffer>)s->pool[b->buffer_id - s->plan.view_count];
         if (b->offset || b->tensor.bytes > pool.length) die("gguf: streamed binding exceeds its pool");
@@ -155,7 +190,14 @@ Qwen4Status qwen4_weights_cpu_span(const GpuWeightStore *s,
             if (b == &s->streamed[i]) found = true;   /* R5.1b: a virtual binding into the expert pool */
         for (size_t i = 0; !found && i < s->prefix_count; i++)
             if (b == &s->prefix[i]) found = true;     /* Decode VIII: a row prefix of a resident tensor */
+        for (size_t i = 0; !found && i < s->overlay_count; i++)
+            if (b == &s->overlay_bind[i]) found = true;   /* HC Q8_0: a tensor rewritten at load */
         if (!found) status = QW4_OWNER;
+        else if (s->overlay && b->buffer_id == s->plan.view_count + 3) {
+            id<MTLBuffer> o = (__bridge id<MTLBuffer>)s->overlay;
+            if (b->offset > o.length || b->tensor.bytes > o.length - b->offset) status = QW4_RANGE;
+            else *out = (Qwen4CpuSpan){(const unsigned char *)o.contents + b->offset, b->tensor.bytes};
+        }
         else if (b->buffer_id >= s->plan.view_count && b->buffer_id < s->plan.view_count + 3 && s->pool[0]) {
             id<MTLBuffer> pool = (__bridge id<MTLBuffer>)s->pool[b->buffer_id - s->plan.view_count];
             if (b->offset || b->tensor.bytes > pool.length) status = QW4_RANGE;
@@ -185,7 +227,8 @@ void gpu_weights_close(GpuWeightStore *s) {
     if (!s) return;
     for (size_t i = 0; i < s->plan.view_count; i++) CFRelease(s->buffers[i]);
     for (int m = 0; m < 3; m++) if (s->pool[m]) CFRelease(s->pool[m]);
-    free(s->buffers); free(s->streamed);
+    if (s->overlay) CFRelease(s->overlay);
+    free(s->buffers); free(s->streamed); free(s->overlay_bind);
     gguf_plan_free(&s->plan);
     free(s);
 }

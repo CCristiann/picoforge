@@ -67,6 +67,9 @@ Qwen4Status qwen4_weights_describe(const Gguf *, const Qwen4Config *,
  * v1 adds this witness instead of inventing identity from equal descriptors. */
 Qwen4Status qwen4_weights_attach(Qwen4Weights *, const Gguf *source,
     const GgufPlan *, Qwen4Error *);
+/* PICOFORGE_HC_Q8: the F16 hyper-connection down and up matrices rewritten in Q8_0 into the store's
+ * overlay (after attach); *converted: how many. A model change. */
+Qwen4Status qwen4_weights_hc_q8(Qwen4Weights *, GpuWeightStore *, size_t *converted, Qwen4Error *);
 Qwen4Status qwen4_weights_get(const Qwen4Weights *, uint32_t, Qwen4Role,
     const Qwen4Tensor **, Qwen4Error *);
 void qwen4_weights_free(Qwen4Weights *);

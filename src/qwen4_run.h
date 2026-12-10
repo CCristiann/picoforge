@@ -26,6 +26,8 @@ typedef struct {
     uint32_t idle;                          /* k=0 tokens since the last probe draft */
 } QW4Policy;
 /* value: "auto" or "0".."3" (NULL = auto); costs: NULL or "c2,c3,c4,delta[,mu]". Dies on bad input. */
+/* PICOFORGE_HC_Q8=1: the hyper-connection matrices in Q8_0 (qwen4_weights_hc_q8), a model change. */
+bool qw4_hc_q8(void);
 void qw4_policy_init(QW4Policy *, const char *value, const char *costs);
 size_t qw4_policy_choose(const QW4Policy *, size_t kmax);
 

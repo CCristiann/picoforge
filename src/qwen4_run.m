@@ -428,6 +428,7 @@ void qw4_run_open(QW4Run *r,const char *path) {
     r->c=qwen4_config_view(r->config);
     prefill_default(&r->g);
 }
+bool qw4_hc_q8(void) { const char *v=getenv("PICOFORGE_HC_Q8"); return v && !strcmp(v,"1"); }
 void qw4_run_gpu(QW4Run *r,const char *path,const char *metallib,uint32_t capacity) {
     Qwen4Error e; id<MTLDevice> device=MTLCreateSystemDefaultDevice();
     if (!device) die("Metal device unavailable");
@@ -440,6 +441,10 @@ void qw4_run_gpu(QW4Run *r,const char *path,const char *metallib,uint32_t capaci
     r->store=gpu_weights_open_ex(r->device,&r->g,0,slots ? r->c->trunk_blocks : 0);
     if (slots) open_stream(r,path,slots);
     qw4_check(qwen4_weights_attach(r->weights,&r->g,gpu_weights_plan(r->store),&e),&e);
+    if (qw4_hc_q8()) {   /* a model change: says so, and pf_session keeps its saved states apart */
+        size_t n=0; qw4_check(qwen4_weights_hc_q8(r->weights,r->store,&n,&e),&e);
+        fprintf(stderr,"qwen4: PICOFORGE_HC_Q8=1, %zu hyper-connection matrices rewritten in Q8_0 (another model)\n",n);
+    }
 }
 void qw4_run_memory(const QW4Run *r,uint64_t *in_use,uint64_t *budget) {
     id<MTLDevice> device=(__bridge id<MTLDevice>)r->device;
