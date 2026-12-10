@@ -70,6 +70,7 @@ enum { QW4D_RANK = QW4D_GPU_OPS, QW4D_COMPACT, QW4D_TAIL, QW4D_COPY, QW4D_SPLIT,
 typedef struct { QW4DUint pos0, step, x_stride, y_stride, ratio, budget, scores_stride, ids_stride, first, count; } QW4DBatchArgs;
 #define QW4D_BATCH_SPLIT_TOKENS 32u
 #define QW4D_BATCH_MIN_TOKENS 32u
+#define QW4D_BATCH_MIN_ROWS 2u     /* Decode VIII: batched stages from 2 rows; the materialized attention from 32 */
 typedef struct { QW4DUint h,j,d,n,m,r,pos; float theta; } QW4DGpuArgs;
 #ifndef __METAL_VERSION__
 _Static_assert(sizeof(QW4DGpuArgs)==32, "D Metal wire ABI");
@@ -125,5 +126,9 @@ typedef struct QW4CGpu QW4CGpu;
 Qwen4Status qw4d_layer_encode(QW4DGpu *, QW4CGpu *, Qwen4GpuCommand,
     const Qwen4AttentionConfig *, uint32_t pos0, uint32_t tokens,
     const QW4DGpuLayer *, Qwen4Error *);
+/* Decode VIII: true when qw4d_layer_encode runs this append through the batched stages (from
+ * QW4D_BATCH_MIN_ROWS rows, scratch permitting): per-token scores and ids are then in bscores/bids. */
+bool qw4d_layer_batched(const QW4DGpu *, const Qwen4AttentionConfig *, uint32_t pos0, uint32_t tokens,
+    const QW4DGpuLayer *);
 #endif
 #endif

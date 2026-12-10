@@ -1,0 +1,9 @@
+model,batch_from_rows,prompt,tok_s,accepted,proposed,ids_sha
+qwen4-35b-q4,32,prose,54.17,45,86,312144cc6f5b
+qwen4-35b-q4,2,prose,55.01,45,86,312144cc6f5b
+qwen4-35b-q4,32,code,68.05,67,75,5c861dc3049e
+qwen4-35b-q4,2,code,70.62,67,75,5c861dc3049e
+qwen3.8-q2,32,prose,35.26,51,87,009f8a98ed18
+qwen3.8-q2,2,prose,35.77,51,87,009f8a98ed18
+qwen3.8-q2,32,code,41.01,73,93,47ae9c4efb2e
+qwen3.8-q2,2,code,42.49,73,93,47ae9c4efb2e

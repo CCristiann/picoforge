@@ -344,6 +344,23 @@ static Qwen4GpuF32 rows3(Qwen4GpuF32 v, size_t n) { v.dim[0]=n; v.span.bytes=n*v
  * qwen4_attention.metal, R3.3): keys, index keys and queries rotated for all
  * tokens, then the blocks completed in the append pooled, normed and rotated,
  * then scores, rank, compact, tail and split attention per token in parallel. */
+/* Decode VIII: do the batch scratch buffers hold an append of t rows? They are sized from the graph's
+ * prefill chunk, so a graph built for chunks of a few tokens may not hold layer_batch's fixed split
+ * partials; then the per-token loop runs, as below 2 rows. */
+static bool batch_fits(const Qwen4AttentionConfig *c, uint32_t pos0, uint32_t t, const QW4DGpuLayer *l) {
+    const uint32_t h=c->heads, d=c->head_dim, di=c->index_dim, r=c->ratio;
+    const uint32_t cap=(uint32_t)l->key_cache.dim[0], stride=cap/r, ids_stride=c->token_budget+r-1;
+    const uint32_t nb=(pos0+t)/r-pos0/r;
+    return l->bscores.bytes>=(size_t)t*stride*4 && l->bkeep.bytes>=(size_t)t*stride*4 &&
+        l->bids.bytes>=(size_t)t*ids_stride*4 &&
+        l->bpart.bytes>=(size_t)QW4D_BATCH_SPLIT_TOKENS*QW4D_MAX_SPLITS*h*(d+2)*4 &&
+        l->bpooled.span.bytes>=((size_t)nb+1)*di*4 && l->bpooled_n.span.bytes>=((size_t)nb+1)*di*4;
+}
+bool qw4d_layer_batched(const QW4DGpu *g, const Qwen4AttentionConfig *c, uint32_t pos0, uint32_t t, const QW4DGpuLayer *l) {
+    return g && c && l && t>=QW4D_BATCH_MIN_ROWS && !g->reference && !g->scalar_attention &&
+        c->index_heads<=QW4D_SCORE_LANES && l->bscores.buffer && l->part.buffer &&
+        (t>=QW4D_BATCH_MIN_TOKENS || batch_fits(c,pos0,t,l));
+}
 static Qwen4Status layer_batch(QW4DGpu *g, QW4CGpu *ops, Qwen4GpuCommand cmd,
         const Qwen4AttentionConfig *c, uint32_t pos0, uint32_t t, const QW4DGpuLayer *l, Qwen4Error *e) {
     uint32_t h=c->heads, j=c->kv_heads, d=c->head_dim, hi=c->index_heads, di=c->index_dim, r=c->ratio;
@@ -399,7 +416,7 @@ static Qwen4Status layer_batch(QW4DGpu *g, QW4CGpu *ops, Qwen4GpuCommand cmd,
     /* Prefill-gap: materialized attention, S [tokens][j][16][sp] then the row sums, in the
      * split-partials buffer (need checked above: 128 tokens x 2 x 16 x 2112 floats fit). */
     const uint32_t sp=(ids_stride+63u)/64u*64u, mat_step=128u;
-    if (g->mat[0] && d%64u==0 && d<=256u && j && h%j==0 && h/j<=16u &&
+    if (g->mat[0] && t>=QW4D_BATCH_MIN_TOKENS && d%64u==0 && d<=256u && j && h%j==0 && h/j<=16u &&   /* prefill only: other sums */
         ((size_t)mat_step*j*16u*sp+(size_t)mat_step*j*16u)*4u<=l->bpart.bytes) {
         id<MTLComputeCommandEncoder> enc=(__bridge id<MTLComputeCommandEncoder>)cmd.compute_encoder;
         for (uint32_t first=0;first<t;first+=mat_step) {
@@ -463,10 +480,10 @@ Qwen4Status qw4d_layer_encode(QW4DGpu *g, QW4CGpu *ops, Qwen4GpuCommand cmd,
     helper_open(g,cmd,QW4D_COPY,&copy,(Qwen4GpuSpan[]){l->v.span,row(l->value_cache,pos0,t)},2,copy.n);
     copy.n=t*di;
     helper(g,cmd,QW4D_COPY,&copy,(Qwen4GpuSpan[]){l->ik.span,row(l->index_cache,pos0,t)},2,copy.n);
-    /* R3.3: a prefill append runs the same stages batched over its tokens, same bits. */
-    if (t>=QW4D_BATCH_MIN_TOKENS && !g->reference && !g->scalar_attention && hi<=QW4D_SCORE_LANES &&
-        l->bscores.buffer && l->part.buffer)
-        return layer_batch(g,ops,cmd,c,pos0,t,l,e);
+    /* R3.3: a prefill append runs the same stages batched over its tokens, same bits. Decode VIII:
+     * from 2 rows (an MTP verify, a short message), not 32: one dispatch per stage instead of ~9 per
+     * row, and the logits of a verify keep their bits (bench/qwen4-35b/qsa_batch_20261210). */
+    if (qw4d_layer_batched(g,c,pos0,t,l)) return layer_batch(g,ops,cmd,c,pos0,t,l,e);
     for (uint32_t i=0;i<t;++i) {
         uint32_t p=pos0+i, n=(p+1)/r, sel=n<kb ? n : kb;
         QW4DGpuArgs a={.h=h,.d=d,.r=c->rotary_dim,.pos=p,.theta=c->rope_theta};
