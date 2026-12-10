@@ -42,7 +42,10 @@ are streamed from the SSD into a pool that holds the recently used ones. Decode 
 about 18 to 19 tokens/s.
 
 **Defaults.** Context 8K in `pf`, 100K in `pf-agent` and `pf-server`. Prefill in FP32, in blocks of
-1024 tokens. MTP drafts on.
+1024 tokens. MTP drafts on. The Q2 file's hyper-connection matrices are rewritten in Q8_0 at load:
+decode about 5% faster, KL to the Q4 file 0.4005 to 0.4007 (`bench/qwen38/hc_q8_20261210`).
+`PICOFORGE_HC_Q8=0` keeps them in F16; the Code5 and Code10 builds keep F16 unless
+`PICOFORGE_HC_Q8=1`.
 
 **Variants.** The loader also accepts `qwen4exp` files without an n-gram table, with a SiLU gate in
 Gated DeltaNet, or with another order of attention layers. These are verified against the reference

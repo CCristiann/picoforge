@@ -44,6 +44,7 @@ Not goals: image or audio input, batched sessions, GPU backends other than Metal
 | 2026-11-24 | M1 to M4 Own quantization | Byte-identical IQ2_XXS and Q2_K encoders, an output-error lab, code-ranked 4-bit experts inside the Q2 | KL to Q4 on unseen code 0.288 to 0.217 (Code5), 0.167 (Code10); decode 4% to 8% slower | `bench/quant/m4_20261123` |
 | 2026-12-10 | Protocol benchmark on the two-model prompts | Story, C code and a 22 KB prompt, with and without MTP drafts | Decode 32.0 tokens/s, 40.5 on code with drafts; 22 KB prompt in 24.9 s | `bench/compare/q2_20261210` |
 | 2026-12-10 | Decode VIII (shared with Qwen4) | Cheaper MTP drafts and verifies | With drafts 33.9 to 36.7 tokens/s on a story, 40.5 to 43.5 on code; same tokens | `bench/compare/decode8_20261210` |
+| 2026-12-10 | HC matrices in Q8_0, the default for Q2 | The Qwen4 HC pass and kernels; default for the Q2 file (decided after the quality measurement) | KL to Q4 0.4005 to 0.4007; decode 31.7 to 33.3 tokens/s, 43.5 to 48.0 on code with drafts | `bench/compare/q2hcq8_20261210` |
 
 ## Commands
 
