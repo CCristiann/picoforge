@@ -429,15 +429,20 @@ void qw4_run_open(QW4Run *r,const char *path) {
     prefill_default(&r->g);
 }
 /* HC matrices in Q8_0 (qwen4_hcq8.c), a model change: PICOFORGE_HC_Q8=1 or 0 decides; unset, it is
- * the default only where its quality was measured and the human decided (principle 2):
- * Qwen4-35B-A3B, KL to BF16 0.0760 -> 0.0767 over 4088 positions (bench/qwen4-35b/hc_q8_20261210,
- * decided 2026-12-10). Qwen3.8 and the other models keep F16 unless asked. */
+ * the default only for the files whose quality was measured and the human decided (principle 2,
+ * 2026-12-10), by general.name prefix: Qwen4-35B-A3B, KL to BF16 0.0760 -> 0.0767 over 4088
+ * positions (bench/qwen4-35b/hc_q8_20261210); the Qwen3.8 Q2 file, KL to Q4 0.4005 -> 0.4007 over
+ * 16,376 positions (bench/qwen38/hc_q8_20261210). Other files keep F16 unless asked. */
 bool qw4_hc_q8(const Gguf *g) {
-    static const char model[]="Qwen4-35B-A3B";
+    static const char *const measured[]={"Qwen4-35B-A3B","Qwen3.8 Flash Next IQ2_XXS imatrix trunk"};
     const char *v=getenv("PICOFORGE_HC_Q8"); size_t n;
     if (v && *v) return !strcmp(v,"1");
     const char *name=g ? gguf_text(g,"general.name",&n) : NULL;
-    return name && n>=sizeof model-1 && !memcmp(name,model,sizeof model-1);
+    for (size_t i=0;name && i<sizeof measured/sizeof *measured;i++) {
+        const size_t m=strlen(measured[i]);
+        if (n>=m && !memcmp(name,measured[i],m)) return true;
+    }
+    return false;
 }
 void qw4_run_gpu(QW4Run *r,const char *path,const char *metallib,uint32_t capacity) {
     Qwen4Error e; id<MTLDevice> device=MTLCreateSystemDefaultDevice();
