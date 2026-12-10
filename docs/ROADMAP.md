@@ -102,6 +102,7 @@ complete; the log has the others.
 | 2026-12-05 | Qwen4 35B: 4-bit dense matrices | Not kept | `bench/qwen4-35b/dense4_half_20261205` |
 | 2026-12-10 | HC down with 2 or 4 rows per threadgroup sharing x and gain | Same bits, slower (52.8 to 51.9 and 51.0 tokens/s); reverted | commit `eb4ad55e` |
 | 2026-12-10 | MTP policy: cautious prior for later drafts, exploration every 16 cycles | Lost on code (65.5 against 68.1 tokens/s) | `bench/qwen4-35b/mtp_policy_20261210` |
+| 2026-12-10 | Qwen4 35B: DFlash2 block draft (RadixArk), offline | Estimated x1.21 on code against MTP's x1.37; not built | `bench/qwen4-35b/dflash2_study_20261210` |
 
 ## Before Qwen3.8
 

@@ -6,6 +6,7 @@ and the intermediate steps.
 
 ## [December 2026](devlog/2026-12.md)
 
+* A DFlash2 block draft for Qwen4-35B, measured offline (2026-12-10)
 * Decode VIII: cheaper drafts and verifies (2026-12-10)
 * Qwen3.8 Q2 on the two-model prompts, with drafts (2026-12-10)
 * pf-server: a checkpoint stores only what its parent does not have (2026-12-08)
