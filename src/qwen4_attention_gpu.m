@@ -6,7 +6,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-struct QW4DGpu { void *device, *pipeline[QW4D_ALL_OPS], *mat[3]; bool scalar_attention, reference, mma; };
+struct QW4DGpu { void *device, *pipeline[QW4D_ALL_OPS], *mat[3], *prep1; bool scalar_attention, reference, mma; };
 /* P5.1: the MMA split kernel for this layout and this many keys per split (else the
  * R2.1 split kernel; QW4_QSA_SPLIT set at creation keeps the R2.1 kernel always). */
 static bool use_mma(const QW4DGpu *g, uint32_t h, uint32_t j, uint32_t d, uint32_t keys) {
@@ -17,6 +17,7 @@ static Qwen4Status result(Qwen4Error *e,Qwen4Status code) {
 }
 void qw4d_gpu_destroy(QW4DGpu *g) {
     if (!g) return;
+    if (g->prep1) CFRelease(g->prep1);
     if (g->device) CFRelease(g->device);
     for (size_t i=0;i<QW4D_ALL_OPS;++i) if (g->pipeline[i]) CFRelease(g->pipeline[i]);
     for (size_t i=0;i<3;++i) if (g->mat[i]) CFRelease(g->mat[i]);
@@ -38,6 +39,9 @@ Qwen4Status qw4d_gpu_create(void *device,void *library,QW4DGpu **out,Qwen4Error 
         @"qw4d_rope_batch_gpu",@"qw4d_pool_batch_gpu",@"qw4d_scores_batch_gpu",@"qw4d_select_batch_gpu",
         @"qw4d_tail_batch_gpu",@"qw4d_split_batch_gpu",@"qw4d_merge_batch_gpu",
         @"qw4d_attend_split_mma_gpu",@"qw4d_split_mma_batch_gpu",@"qw4d_merge_mma_batch_gpu"};
+    { id<MTLFunction> f=[lib newFunctionWithName:@"qw4d_prep1_gpu"];   /* Decode VIII: optional */
+      id<MTLComputePipelineState> p=f ? [dev newComputePipelineStateWithFunction:f error:NULL] : nil;
+      g->prep1=p && p.maxTotalThreadsPerThreadgroup>=256 ? (__bridge_retained void *)p : NULL; }
     g->scalar_attention=getenv("QW4_QSA_SCALAR")!=NULL;
     g->reference=qw4_ref_kernels("attention");
     g->mma=getenv("QW4_QSA_SPLIT")==NULL;
@@ -455,6 +459,34 @@ static Qwen4Status layer_batch(QW4DGpu *g, QW4CGpu *ops, Qwen4GpuCommand cmd,
     }
     return result(e,QW4_OK);
 }
+/* Decode VIII: the fused preparation needs heads of at most 256 floats (one thread each) and the
+ * engine's dense layouts; anything else keeps the nine dispatches. */
+static bool prep1_fits(const QW4DGpu *g, const Qwen4AttentionConfig *c, const QW4DGpuLayer *l) {
+    const size_t d=c->head_dim, di=c->index_dim;
+    return g->prep1 && !getenv("QW4_PREP1_OFF") && !g->reference && !g->scalar_attention && d<=256 && di<=256 && c->rotary_dim<=d &&
+        c->rotary_dim<=di && c->rotary_dim%2==0 && l->qg.rank==4 && l->qg.stride_bytes[1]==2*d*4 &&
+        l->qg.stride_bytes[2]==d*4 && l->k.stride_bytes[1]==d*4 && l->v.stride_bytes[1]==d*4 &&
+        l->iq.stride_bytes[1]==di*4 && l->key_cache.stride_bytes[1]==d*4 && l->value_cache.stride_bytes[1]==d*4 &&
+        l->qr.stride_bytes[1]==d*4 && l->gate.stride_bytes[1]==d*4 && l->iqr.stride_bytes[1]==di*4;
+}
+static void prep1_encode(QW4DGpu *g, Qwen4GpuCommand cmd, const Qwen4AttentionConfig *c, uint32_t pos,
+        const QW4DGpuLayer *l) {
+    id<MTLComputeCommandEncoder> enc=(__bridge id<MTLComputeCommandEncoder>)cmd.compute_encoder;
+    struct { uint32_t h, j, d, hi, di, r, pos, pad; float eps; } a={c->heads,c->kv_heads,c->head_dim,
+        c->index_heads,c->index_dim,c->rotary_dim,pos,0,c->rms_eps};
+    const Qwen4GpuSpan v[14]={row(l->qg,0,1),row(l->k,0,1),row(l->v,0,1),row(l->iq,0,1),row(l->ik,0,1),
+        l->gamma_q.span,l->gamma_k.span,l->gamma_iq.span,row(l->qr,0,1),row(l->gate,0,1),row(l->key_cache,pos,1),
+        row(l->value_cache,pos,1),row(l->iqr,0,1),row(l->index_cache,pos,1)};
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)g->prep1];
+    for (size_t i=0;i<14;i++) [enc setBuffer:(__bridge id<MTLBuffer>)v[i].buffer offset:v[i].offset_bytes atIndex:i];
+    [enc setBytes:&a length:sizeof a atIndex:14];
+    [enc setBuffer:(__bridge id<MTLBuffer>)cmd.error_word.buffer offset:cmd.error_word.offset_bytes atIndex:15];
+    float frequencies[128];
+    for (uint32_t i=0;i<c->rotary_dim/2;++i) frequencies[i]=qw4d_rope_frequency(c->rope_theta,i,c->rotary_dim);
+    [enc setBytes:frequencies length:MAX(c->rotary_dim/2,1u)*sizeof(float) atIndex:16];
+    [enc dispatchThreadgroups:MTLSizeMake(c->heads+c->kv_heads+c->index_heads+1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
 Qwen4Status qw4d_layer_encode(QW4DGpu *g, QW4CGpu *ops, Qwen4GpuCommand cmd,
         const Qwen4AttentionConfig *c, uint32_t pos0, uint32_t t, const QW4DGpuLayer *l, Qwen4Error *e) {
     if (!g || !ops || !c || !l || !cmd.device || !cmd.compute_encoder) return result(e,QW4_INVALID_ARGUMENT);
@@ -464,6 +496,10 @@ Qwen4Status qw4d_layer_encode(QW4DGpu *g, QW4CGpu *ops, Qwen4GpuCommand cmd,
     uint32_t kb=c->token_budget/r;
     if (!t) return result(e,QW4_OK);
     QW4CGpuSpec spec={.eps=c->rms_eps,.activation=QW4_SIGMOID};
+    /* Decode VIII: one decode token's norms, gate, copies and RoPE in one dispatch (same bits). */
+    const bool fused1=t==1 && prep1_fits(g,c,l);
+    if (fused1) prep1_encode(g,cmd,c,pos0,l);
+    else {
     /* Batch: C norms per head and the sigmoid gate, over the whole append. */
     Qwen4GpuF32 q=l->qg, gate_in=l->qg;
     q.rank=3; q.dim[1]=h; q.dim[2]=d; q.stride_bytes[1]=2*(size_t)d*4; q.stride_bytes[2]=4;
@@ -480,6 +516,7 @@ Qwen4Status qw4d_layer_encode(QW4DGpu *g, QW4CGpu *ops, Qwen4GpuCommand cmd,
     helper_open(g,cmd,QW4D_COPY,&copy,(Qwen4GpuSpan[]){l->v.span,row(l->value_cache,pos0,t)},2,copy.n);
     copy.n=t*di;
     helper(g,cmd,QW4D_COPY,&copy,(Qwen4GpuSpan[]){l->ik.span,row(l->index_cache,pos0,t)},2,copy.n);
+    }
     /* R3.3: a prefill append runs the same stages batched over its tokens, same bits. Decode VIII:
      * from 2 rows (an MTP verify, a short message), not 32: one dispatch per stage instead of ~9 per
      * row, and the logits of a verify keep their bits (bench/qwen4-35b/qsa_batch_20261210). */
@@ -488,11 +525,13 @@ Qwen4Status qw4d_layer_encode(QW4DGpu *g, QW4CGpu *ops, Qwen4GpuCommand cmd,
         uint32_t p=pos0+i, n=(p+1)/r, sel=n<kb ? n : kb;
         QW4DGpuArgs a={.h=h,.d=d,.r=c->rotary_dim,.pos=p,.theta=c->rope_theta};
         /* Three rotations of three different rows: no barrier between them, one after. */
+        if (!fused1) {
         if ((code=qw4d_gpu_encode(g,cmd,QW4D_ROPE,&a,(Qwen4GpuSpan[]){row(l->qn,i,1),row(l->qr,i,1)},2,e))) return code;
         a.h=j;
         if ((code=qw4d_gpu_encode(g,cmd,QW4D_ROPE,&a,(Qwen4GpuSpan[]){row(l->kn,i,1),row(l->key_cache,p,1)},2,e))) return code;
         a.h=hi; a.d=di;
         if ((code=stage(g,cmd,QW4D_ROPE,a,(Qwen4GpuSpan[]){row(l->iqn,i,1),row(l->iqr,i,1)},2,e))) return code;
+        }
         if ((p+1)%r==0) {                         /* block b completes at this token */
             uint32_t b=p/r;
             QW4DGpuArgs pool={.h=1,.d=di,.n=r};
