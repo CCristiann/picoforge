@@ -14,10 +14,10 @@
 enum { QW4_INDEXED_FAST = 4 };
 struct QW4PackedGpu { void *device, *linear, *indexed, *lookup, *q8_0, *f16, *f32, *multi[3],
                       *indexed_fast[QW4_INDEXED_FAST], *gate_up[QW4_INDEXED_FAST], *down_reduce[QW4_INDEXED_FAST], *down_sp[QW4_INDEXED_FAST], *down_sp_mixed, *gate_up8,
-                      *hc_tail, *hc_tail8, *hc_down, *q8_add, /* hc_down: R rows per threadgroup, hc_down_rows */ *gemm[3], *gemm_nax[3], *gemm_naxd[3], *grouped_gate_up[QW4_INDEXED_FAST], *grouped_down[QW4_INDEXED_FAST],
+                      *hc_tail, *hc_tail8, *hc_down, *q8_add, *gemm[3], *gemm_nax[3], *gemm_naxd[3], *grouped_gate_up[QW4_INDEXED_FAST], *grouped_down[QW4_INDEXED_FAST],
                       *grouped_nax_gate_up[QW4_INDEXED_FAST], *grouped_nax_down[QW4_INDEXED_FAST],
                       *group[4]; bool ref_linear, ref_indexed, ref_fuse, ref_gemm, prefill_half, fp32_nax;
-                      size_t gemm_min_rows, gemm_min_tiles, grouped_min_pairs; uint32_t hc_down_rows; };
+                      size_t gemm_min_rows, gemm_min_tiles, grouped_min_pairs; };
 /* The fast kernels' tile (Q8_T, DENSE_T in the kernel): a threadgroup computes
  * one output row for that many rows of x, with one 32-lane simdgroup (Q8_0)
  * or dense_split(K) of them (F16, F32; at most QW4_DENSE_S). */
@@ -46,7 +46,6 @@ enum { QW4_DOWN_REDUCE_ROWS = 4, QW4_DOWN_SP_MAX_SLOTS = 32 /* DOWN_SP_MAX_SLOTS
  * (A/B -0.2 ms/token against 8; 32 and 4 slower). */
 enum { QW4_HC_TAIL8_SG = 16 };
 enum { QW4_HC_TAIL_SG = 8, QW4_HC_TAIL_MAX_K = 1024, QW4_HC_TAIL_MAX_H = 4 };
-enum { QW4_HC_DOWN_ROWS_DEFAULT = 1 };   /* Decode VIII: rows per threadgroup of the HC down */
 static const uint32_t qw4_indexed_types[QW4_INDEXED_FAST]={16,10,12,39};
 /* Mirror of dense_split in qwen4_matvec.metal (the kernel checks the match):
  * simdgroups per output row from K alone, doubling while each lane keeps at
@@ -182,15 +181,9 @@ Qwen4Status qw4_packed_gpu_create(void *device, void *library,
         ctx->q8_add=p ? fast_pipeline(p,1) : NULL;
     }
     if (!qw4_ref_kernels("exact") && !qw4_ref_kernels("fuse")) { /* Decode III: RMS folded into the HC down; optional */
-        /* Decode VIII: R rows of one HC site per threadgroup share x and gain (same bits for any R);
-         * QW4_HC_DOWN_ROWS = 1, 2 or 4 picks R. */
-        const char *rv=getenv("QW4_HC_DOWN_ROWS");
-        const uint32_t rows=rv && *rv=='1' ? 1 : rv && *rv=='2' ? 2 : rv && *rv=='4' ? 4 : QW4_HC_DOWN_ROWS_DEFAULT;
-        id<MTLFunction> fn=[lib newFunctionWithName:rows==4 ? @"qw4_hc_down_rms4_f16" : rows==2 ? @"qw4_hc_down_rms2_f16" : @"qw4_hc_down_rms_f16"];
-        if (!fn && rows>1) fn=[lib newFunctionWithName:@"qw4_hc_down_rms_f16"];   /* an older library */
+        id<MTLFunction> fn=[lib newFunctionWithName:@"qw4_hc_down_rms_f16"];
         id<MTLComputePipelineState> p=fn ? [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
         ctx->hc_down=p ? fast_pipeline(p,QW4_DENSE_S) : NULL;
-        ctx->hc_down_rows=p && [fn.name hasPrefix:@"qw4_hc_down_rms_f16"] ? 1 : rows;
     }
     if (!qw4_ref_kernels("exact")) { /* Decode III: optional; absent -> the R2.6 kernel */
         id<MTLFunction> fn=[lib newFunctionWithName:@"qw4_hc_tail8_f16"];
@@ -1017,8 +1010,7 @@ Qwen4Status qw4_packed_encode_hc_down_rms(QW4PackedGpu *ctx, const Qwen4GpuComma
     [encoder setBuffer:inj ? b.output : a.output offset:inj ? il.span.offset_bytes : low.span.offset_bytes atIndex:6];
     [encoder setBuffer:a.word offset:command->error_word.offset_bytes atIndex:7];
     [encoder setBytes:&args length:sizeof args atIndex:8];
-    const size_t total=dl->n_out+(inj ? il_layout->n_out : 0), per=ctx->hc_down_rows ? ctx->hc_down_rows : 1;
-    [encoder dispatchThreadgroups:MTLSizeMake((total+per-1)/per,t,1)
+    [encoder dispatchThreadgroups:MTLSizeMake(dl->n_out+(inj ? il_layout->n_out : 0),t,1)
             threadsPerThreadgroup:MTLSizeMake(QW4_SIMD*dense_split(k),1,1)];
     return qw4_b_result(err,QW4_OK,"");
 }
