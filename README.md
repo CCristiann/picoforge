@@ -38,6 +38,33 @@ All three models run the same prompts; the Inkling row was measured on 2026-12-0
 tokenizer. [Benchmarks](docs/BENCHMARKS.md#results)
 has the method, the spread of every figure and the links to the raw data in [`bench/`](bench/README.md).
 
+## Quality
+
+Decode speed depends mostly on how many bytes of weights each token reads, and fewer bytes means
+coarser weights. picoforge stores the routed experts at 4 bits and the rest of the network at 8
+bits: attention and DeltaNet matrices, shared expert, hyper-connections and output head. A format
+changes only after its cost in quality has been measured.
+
+Qwen4 35B A3B against the official BF16 weights, on 4,088 positions of prose and code written
+after the model was released:
+
+| Weights | KL divergence | Same most likely token | Perplexity |
+|:-|-:|-:|-:|
+| Official BF16 | 0 | 100% | 10.30 |
+| picoforge Q4 file, the default | 0.077 | 87.6% | 10.47 |
+| Dense matrices at 4 bits too | 0.125 | 84.4% | 10.61 |
+| Hyper-connections at 4 bits too | 0.153 | 83.1% | 10.85 |
+
+KL divergence measures how far the next-token probabilities move from those of the original
+weights; 0 means identical. Moving the hyper-connections from 16 to 8 bits made decode about 4%
+faster at no measurable cost (KL 0.076 to 0.077), so it is the default. Moving them, or the dense
+matrices, to 4 bits would read fewer bytes again, for a few percent of speed, but it nearly doubles
+the distance from the original model: those formats were measured and not kept.
+
+The BF16 weights of Qwen3.8 Flash Next do not fit in 64 GB, so its Q2 file is measured against the
+Q4 file instead (KL 0.40, mostly from the 2-bit experts). [Benchmarks](docs/BENCHMARKS.md) and
+[`bench/`](bench/README.md) have the method and the data of every measurement.
+
 ## How a large model fits in 64 GB
 
 * **Weights read from the file, not copied.** The engine maps the model file into memory, so only
