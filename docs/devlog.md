@@ -6,6 +6,7 @@ and the intermediate steps.
 
 ## [December 2026](devlog/2026-12.md)
 
+* Qwen3.8 Q2 on the two-model prompts, with drafts (2026-12-10)
 * pf-server: a checkpoint stores only what its parent does not have (2026-12-08)
 * Qwen4: n-gram rows read ahead (2026-12-06)
 * Qwen4-35B-A3B and Inkling 2 Mini on the same prompts (2026-12-06)

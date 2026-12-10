@@ -41,6 +41,7 @@ Not goals: image or audio input, batched sessions, GPU backends other than Metal
 | 2026-11-15 | Prefill gap | FP32 GEMMs and attention on the Neural Accelerators, grouped MoE occupancy, `--power` | 8K prompt 46.2 s to 26.9 s (FP32); decode 32.2 tokens/s short, 29.0 at 8K | `bench/qwen38/pg_20261115` |
 | 2026-11-19 | Qwen4 preparation | Engine renamed after the architecture (`qwen4_*`); variants without n-gram table, with SiLU gate, with any layer order | Variants pass the reference on synthetic checkpoints; G3 on Q2 unchanged | devlog |
 | 2026-11-24 | M1 to M4 Own quantization | Byte-identical IQ2_XXS and Q2_K encoders, an output-error lab, code-ranked 4-bit experts inside the Q2 | KL to Q4 on unseen code 0.288 to 0.217 (Code5), 0.167 (Code10); decode 4% to 8% slower | `bench/quant/m4_20261123` |
+| 2026-12-10 | Protocol benchmark on the two-model prompts | Story, C code and a 22 KB prompt, with and without MTP drafts | Decode 32.0 tokens/s, 40.5 on code with drafts; 22 KB prompt in 24.9 s | `bench/compare/q2_20261210` |
 
 ## Commands
 

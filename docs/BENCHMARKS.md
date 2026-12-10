@@ -139,7 +139,7 @@ alternating pairs is not a protocol figure and is labelled.
 
 | Model | Decode | Prefill | Method |
 |:-|-:|-:|:-|
-| Qwen3.8 Flash Next Q2 | 32.2 tok/s short, 29.0 at 8K | 8K prompt in 26.9 s (FP32) | protocol, no drafts |
+| Qwen3.8 Flash Next Q2 | 32.0 tok/s, 40.5 on code with drafts | 7,394 tokens in 24.9 s (FP32) | protocol |
 | Qwen4 35B A3B Q4 | 48.1 tok/s, 63.2 on code with drafts | 7,405 tokens in 11.8 s | protocol |
 | Inkling 2 Mini | 40.8 tok/s, 43.7 on code with drafts | 7,992 tokens in 15.6 s | protocol |
 
@@ -153,6 +153,18 @@ The Q2 file, 3 warm-ups and 20 measured runs, one process per sample
 | Decode, short prompt | 32.2 [31.8, 32.2] tok/s |
 | Decode, 8K context | 29.0 [28.9, 31.3] tok/s |
 | Prefill, 8K prompt (FP32) | 26.9 s |
+
+On the prompts of the two-model benchmark below, one process per sample, 3 warm-ups and 20 measured
+runs ([`q2_20261210`](../bench/compare/q2_20261210/README.md)). Median [p10, p90].
+
+| | |
+|---|---:|
+| Decode, a story | 32.0 [31.0, 32.0] tok/s |
+| Decode, a story, with drafts | 33.9 [33.6, 34.3] tok/s |
+| Decode, C code | 31.6 [31.2, 32.0] tok/s |
+| Decode, C code, with drafts | 40.5 [39.5, 40.8] tok/s |
+| Decode, after a 22 KB prompt | 30.9 [30.3, 31.2] tok/s |
+| Prefill, the 22 KB prompt (FP32) | 24.9 s [24.8, 25.1], 7,394 tokens |
 
 - The FP32 prefill runs its GEMMs and attention on the Neural Accelerators with FP32 operands; the
   GEMMs are bit-identical to the simdgroup path.
