@@ -1018,34 +1018,34 @@ kernel void qw4_hc_down_rms_q8(device const uchar *wd [[buffer(0)]], device cons
     float acc[HC_DOWN_MAX_H], sq[HC_DOWN_MAX_H];
     for (uint s = 0; s < HC_DOWN_MAX_H; s++) { acc[s] = 0.0f; sq[s] = 0.0f; }
     bool bad = false;
-    const uint blocks = k / 32;
-    for (uint b = sg * 32 + lane; b < blocks; b += 32 * sgs) {
-        const uint col = b * 32, st = col / width, j0 = col - st * width;
+    const uint blocks = k / 32, ix = lane / 4, it = lane % 4;
+    /* The dense Q8_0 kernels' lane map (q8_0_matvec, _dec): lane 4 ix + it takes codes 8 it .. 8 it + 7
+     * of blocks 8 sg + ix, + 8 S, ...; a simdgroup instruction reads 8 neighbouring blocks (272 B)
+     * instead of one block per lane (1088 B, 9 cache lines), and d multiplies the block's partial
+     * sum once. At one block per lane the kernel ran at 107 GB/s (bench/qwen4-35b/hc_q8_20261210). */
+    for (uint b = sg * 8 + ix; b < blocks; b += 8 * sgs) {
+        const uint col = b * 32 + 8 * it, st = col / width, j0 = col - st * width;   /* width % 8 == 0 */
         device const float *xs = x + col, *gs = gain + (a.gain_rank == 2 ? st * width : 0) + j0;
-        float wt[32];
+        const float4 x0 = ((device const float4 *)xs)[0], x1 = ((device const float4 *)xs)[1];
+        const float4 g0 = ((device const float4 *)gs)[0], g1 = ((device const float4 *)gs)[1];
+        bad = bad || any(!isfinite(x0)) || any(!isfinite(x1)) || any(!isfinite(g0)) || any(!isfinite(g1));
+        const float4 y0 = x0 * g0, y1 = x1 * g1;
+        float wt[8], d = 1.0f;
         if (inj) {
-            for (uint i = 0; i < 32; i++) wt[i] = qw4_fp16(w + 2 * (col + i));
-        } else {   /* codes as 2-byte pairs (blocks are 2-byte aligned): the same values */
+            for (uint i = 0; i < 8; i++) wt[i] = qw4_fp16(w + 2 * (col + i));
+        } else {   /* codes as 2-byte pairs (blocks are 2-byte aligned) */
             device const uchar *q = w + ulong(b) * 34;
-            const float d = float(*(device const half *)q);
-            device const ushort *c2 = (device const ushort *)(q + 2);
-            for (uint i = 0; i < 16; i++) {
-                const char2 v = as_type<char2>(c2[i]);
-                wt[2 * i] = d * float(v.x); wt[2 * i + 1] = d * float(v.y);
-            }
+            d = float(*(device const half *)q);
+            device const ushort *c = (device const ushort *)(q + 2) + 4 * it;
+            for (uint i = 0; i < 4; i++) { const char2 v = as_type<char2>(c[i]); wt[2 * i] = float(v.x); wt[2 * i + 1] = float(v.y); }
         }
-        float sm = 0.0f, qq = 0.0f;
-        for (uint i4 = 0; i4 < 8; i4++) {   /* x and gain as float4: the same values, in column order */
-            const float4 x4 = ((device const float4 *)xs)[i4], g4 = ((device const float4 *)gs)[i4];
-            for (uint u = 0; u < 4; u++) {
-                const uint i = 4 * i4 + u;
-                const float xv = x4[u], gv = g4[u];
-                bad = bad || !isfinite(xv) || !isfinite(gv);
-                sm = fma(wt[i], xv * gv, sm);
-                qq = fma(xv, xv, qq);
-            }
-        }
-        for (uint s = 0; s < HC_DOWN_MAX_H; s++) if (s == st) { acc[s] += sm; sq[s] += qq; }
+        float sm = wt[0] * y0.x;
+        sm = fma(wt[1], y0.y, sm); sm = fma(wt[2], y0.z, sm); sm = fma(wt[3], y0.w, sm);
+        sm = fma(wt[4], y1.x, sm); sm = fma(wt[5], y1.y, sm); sm = fma(wt[6], y1.z, sm); sm = fma(wt[7], y1.w, sm);
+        float qq = x0.x * x0.x;
+        qq = fma(x0.y, x0.y, qq); qq = fma(x0.z, x0.z, qq); qq = fma(x0.w, x0.w, qq);
+        qq = fma(x1.x, x1.x, qq); qq = fma(x1.y, x1.y, qq); qq = fma(x1.z, x1.z, qq); qq = fma(x1.w, x1.w, qq);
+        for (uint s = 0; s < HC_DOWN_MAX_H; s++) if (s == st) { acc[s] = fma(d, sm, acc[s]); sq[s] += qq; }
     }
     for (uint s = 0; s < HC_DOWN_MAX_H; s++) { acc[s] = simd_sum(acc[s]); sq[s] = simd_sum(sq[s]); }
     if (!lane) for (uint s = 0; s < HC_DOWN_MAX_H; s++) { part[sg][s] = acc[s]; part[sg][HC_DOWN_MAX_H + s] = sq[s]; }
