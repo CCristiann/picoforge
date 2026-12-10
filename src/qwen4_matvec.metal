@@ -1026,16 +1026,27 @@ kernel void qw4_mma_q8_0(device const uchar *weights [[buffer(0)]], device const
     const uint xs = uint(p.x_stride / 4);
     for (uint b = sg * per; b < (sg + 1) * per; b++) {
         float d[MMA_NT];
-        for (uint t = 0; t < MMA_NT; t++) d[t] = live[t] ? float(*(device const half *)(wrow[t] + ulong(b) * 34)) : 0.0f;
+        char2 q[MMA_NT][4];
+        for (uint t = 0; t < MMA_NT; t++) {   /* every load of the block first */
+            device const uchar *blk = wrow[t] + ulong(b) * 34;
+            d[t] = live[t] ? float(*(device const half *)blk) : 0.0f;
+            for (uint j = 0; j < 4; j++)
+                q[t][j] = live[t] ? as_type<char2>(*(device const ushort *)(blk + 2 + j * 8 + c)) : char2(0, 0);
+        }
+        float xv[4][2];
+        for (uint j = 0; j < 4; j++) {        /* x^T: lane holds k = 8j + r for rows m = c, c + 1 */
+            const uint kk = b * 32 + j * 8 + r;
+            xv[j][0] = c < rows ? x[ulong(c) * xs + kk] : 0.0f;
+            xv[j][1] = c + 1 < rows ? x[ulong(c + 1) * xs + kk] : 0.0f;
+        }
         for (uint j = 0; j < 4; j++) {
             simdgroup_float8x8 xt;
-            simdgroup_load(xt, x + b * 32 + j * 8, xs, ulong2(0, 0), true);   /* (k, m) = x[m][k] */
+            xt.thread_elements()[0] = xv[j][0];
+            xt.thread_elements()[1] = xv[j][1];
             for (uint t = 0; t < MMA_NT; t++) {
                 simdgroup_float8x8 w;
-                const char2 q = live[t] ? as_type<char2>(*(device const ushort *)(wrow[t] + ulong(b) * 34 + 2 + j * 8 + c))
-                                        : char2(0, 0);
-                w.thread_elements()[0] = d[t] * float(q.x);
-                w.thread_elements()[1] = d[t] * float(q.y);
+                w.thread_elements()[0] = d[t] * float(q[t][j].x);
+                w.thread_elements()[1] = d[t] * float(q[t][j].y);
                 simdgroup_multiply_accumulate(acc[t], w, xt, acc[t]);
             }
         }

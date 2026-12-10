@@ -447,8 +447,7 @@ static Qwen4Status encode_linear(QW4PackedGpu *ctx, const Qwen4GpuCommand *comma
     size_t offset=binding->offset+expert*layout->expert_bytes;
     QW4PackedArgs args=wire(layout,offset,offset+layout->expert_bytes,x.dim[0],x,y,&a);
     id<MTLComputeCommandEncoder> encoder=(__bridge id<MTLComputeCommandEncoder>)command->compute_encoder;
-    if (fast && mma_ok(ctx,layout->gguf_type,x.dim[0],layout->k_logical) &&   /* verify-8 prototype: 8 readable rows of x */
-        x.span.offset_bytes+8*x.stride_bytes[0]<=a.input.length) {
+    if (fast && mma_ok(ctx,layout->gguf_type,x.dim[0],layout->k_logical)) {   /* verify-8 prototype */
         id<MTLComputeCommandEncoder> enc=(__bridge id<MTLComputeCommandEncoder>)command->compute_encoder;
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->mma];
         bind(enc,&a,x,y,command);
