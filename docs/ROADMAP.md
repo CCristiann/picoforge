@@ -15,8 +15,8 @@ context. Figures marked A/B come from alternating pairs, not from the 20-run pro
 |:-|:-|
 | R8 Closure | Final protocol benchmarks for every model, a per-technique ladder, a readability pass, the writeup. Next. |
 | Qwen4 dense 27B | Not started. |
-| HC matrices in Q8_0 | About 320 MB fewer per token (9%), a model change: needs the quality harness and a decision. |
-| Decode attention preparation | 9 dispatches per attention layer for one token; one fused kernel would save an estimated 2 to 3%. |
+| HC matrices in Q8_0 by default | Built opt-in (`PICOFORGE_HC_Q8=1`): KL 0.0760 to 0.0767, decode +2 to 7%. The default waits for a decision. |
+| Cheap long verifies | Kernels that serve a decode row and an 8-row verify on the matrix units, for the experts, the dense and the HC matrices; the Q8_0 prototype alone was slower at 1-3 rows. |
 | Inkling in `pf-agent` | Saved sessions and compaction are missing. |
 | Inkling protocol benchmarks | Decode and prefill figures of stages L5 to L10 are A/B pairs. The 20-run protocol covers only the comparison with Qwen4. |
 
@@ -69,6 +69,7 @@ Stage R6. The engine runs the model without model-specific code.
 | 2026-12-06 | Protocol benchmark with Inkling on the same prompts | Decode 48.1 tokens/s, 63.2 on code with MTP; 1.020 bits per byte | `bench/compare/qwen4_inkling_20261206` |
 | 2026-12-06 | N-gram rows read ahead | 22 KB prompt 16.6 s to 11.8 s | `bench/compare/qwen4_inkling_ngram_20261206` |
 | 2026-12-10 | Decode VIII: drafts on a prefix of the LM head, policy costs measured again, batched verify attention, greedy ids from the GPU | With drafts 48.7 to 57.9 tokens/s on a story, 63.2 to 70.5 on code (plain 51.8; part of the change since 2026-12-06 is the n-gram read-ahead); same tokens | `bench/compare/decode8_20261210` |
+| 2026-12-10 | HC matrices in Q8_0, opt-in | Rewritten at load into an overlay; fused Q8_0 HC kernels | KL to BF16 0.0760 to 0.0767; decode +3 to 5% (A/B) | `bench/qwen4-35b/hc_q8_20261210` |
 
 ## Inkling 2 Mini
 
@@ -103,6 +104,9 @@ complete; the log has the others.
 | 2026-12-10 | HC down with 2 or 4 rows per threadgroup sharing x and gain | Same bits, slower (52.8 to 51.9 and 51.0 tokens/s); reverted | commit `eb4ad55e` |
 | 2026-12-10 | MTP policy: cautious prior for later drafts, exploration every 16 cycles | Lost on code (65.5 against 68.1 tokens/s) | `bench/qwen4-35b/mtp_policy_20261210` |
 | 2026-12-10 | Qwen4 35B: DFlash2 block draft (RadixArk), offline | Estimated x1.21 on code against MTP's x1.37; not built | `bench/qwen4-35b/dflash2_study_20261210` |
+| 2026-12-10 | Matvecs with 8 rows of x per threadgroup | Slower at every row count | commit `04324464` |
+| 2026-12-10 | Q8_0 on simdgroup matrices for 1-8 rows (MMA prototype) | 8-row append -17%, decode -10%; removed | commits `e59e7c81`, `a43ddd71` |
+| 2026-12-10 | One decode token's attention preparation in one dispatch | Same bits, speed within noise | commit `53129223` |
 
 ## Before Qwen3.8
 

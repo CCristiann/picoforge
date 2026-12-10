@@ -6,6 +6,7 @@ and the intermediate steps.
 
 ## [December 2026](devlog/2026-12.md)
 
+* Verify cost, an MMA prototype, and HC matrices in Q8_0 (2026-12-10)
 * A DFlash2 block draft for Qwen4-35B, measured offline (2026-12-10)
 * Decode VIII: cheaper drafts and verifies (2026-12-10)
 * Qwen3.8 Q2 on the two-model prompts, with drafts (2026-12-10)
