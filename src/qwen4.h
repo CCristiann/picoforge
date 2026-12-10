@@ -70,6 +70,7 @@ Qwen4Status qwen4_weights_attach(Qwen4Weights *, const Gguf *source,
 /* PICOFORGE_HC_Q8: the F16 hyper-connection down and up matrices rewritten in Q8_0 into the store's
  * overlay (after attach); *converted: how many. A model change. */
 Qwen4Status qwen4_weights_hc_q8(Qwen4Weights *, GpuWeightStore *, size_t *converted, Qwen4Error *);
+Qwen4Tensor *qwen4_weights_records(Qwen4Weights *, size_t *count, const GgufPlan **plan);
 Qwen4Status qwen4_weights_get(const Qwen4Weights *, uint32_t, Qwen4Role,
     const Qwen4Tensor **, Qwen4Error *);
 void qwen4_weights_free(Qwen4Weights *);
