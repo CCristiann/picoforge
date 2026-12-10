@@ -995,74 +995,92 @@ GEMM_NAXD_KERNEL(qw4_gemm_naxd_q8_0, 8)
 GEMM_NAXD_KERNEL(qw4_gemm_naxd_f16, 1)
 GEMM_NAXD_KERNEL(qw4_gemm_naxd_f32, 0)
 
-/* HC Q8_0 (PICOFORGE_HC_Q8): qw4_hc_down_rms_f16 with the down rows in Q8_0 and the inject rows
- * still F16. A lane takes whole 32-column blocks g, g + 32S, ... (the F16 kernel's lane map with
- * blocks for chunks) and accumulates sum (d * code) * (x * gain) and sum x^2 per stream; inject rows
- * read the same 32 columns as halves, so every threadgroup forms the same squares in the same
- * order and agrees on the scales. Each output's order depends on K alone, never on the rows of x. */
-kernel void qw4_hc_down_rms_q8(device const uchar *wd [[buffer(0)]], device const uchar *wi [[buffer(1)]],
-        device const float *r [[buffer(2)]], device const float *gain [[buffer(3)]], device float *normed [[buffer(4)]],
-        device float *low [[buffer(5)]], device float *il [[buffer(6)]], device atomic_uint *error [[buffer(7)]],
-        constant HcDownArgs &a [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-        uint sgs [[simdgroups_per_threadgroup]]) {
-    threadgroup float part[DENSE_S][2 * HC_DOWN_MAX_H];
-    threadgroup float scales[HC_DOWN_MAX_H];
+/* HC Q8_0: qw4_hc_down_rms_f16 with the down rows in Q8_0 and the inject rows still F16. A lane
+ * takes whole 32-column blocks g, g + 32S, ... (the F16 kernel's lane map with blocks for chunks)
+ * and accumulates sum (d * code) * (x * gain) and sum x^2 per stream; inject rows read the same 32
+ * columns as halves, so every threadgroup forms the same squares in the same order and agrees on
+ * the scales. Each output's order depends on K alone, never on the rows of x.
+ * R rows per threadgroup (the first R down rows of group.x * R; inject rows one per threadgroup,
+ * after the down groups): the x * gain products and the squares of a block are formed once and
+ * reused by the R rows. Every row keeps its lanes, its column order and its reduction, so the
+ * outputs are the same bits for every R (R = 1 is the one-row kernel). At R = 1 a threadgroup
+ * read 256 B of x and gain for each 34 B block of weights: 107 GB/s on Qwen4-35B. */
+template <uint R>
+static void hc_down_rms_q8(device const uchar *wd, device const uchar *wi, device const float *r,
+        device const float *gain, device float *normed, device float *low, device float *il,
+        device atomic_uint *error, constant HcDownArgs &a, uint2 group, uint lane, uint sg, uint sgs,
+        threadgroup float (*part)[2 * HC_DOWN_MAX_H * R], threadgroup float *scales) {
     const uint h = a.streams, width = a.width, k = h * width, t = group.y;
-    const bool inj = group.x >= a.down.n_out;
+    const uint down_groups = (uint(a.down.n_out) + R - 1) / R;
+    const bool inj = group.x >= down_groups;
     constant PackedArgs &o = inj ? a.inject : a.down;
-    const uint n = inj ? group.x - uint(a.down.n_out) : group.x;
-    if (n >= o.n_out || t >= a.down.rows) return; /* uniform over the threadgroup */
-    device const uchar *w = (inj ? wi : wd) + o.weight_offset + ulong(n) * o.row_bytes;
+    const uint n0 = inj ? group.x - down_groups : group.x * R;
+    const uint rows = inj ? 1 : min(R, uint(o.n_out) - n0);
+    if (n0 >= o.n_out || t >= a.down.rows) return; /* uniform over the threadgroup */
+    device const uchar *w = (inj ? wi : wd) + o.weight_offset + ulong(n0) * o.row_bytes;
     device const float *x = r + ulong(t) * k;
-    float acc[HC_DOWN_MAX_H], sq[HC_DOWN_MAX_H];
-    for (uint s = 0; s < HC_DOWN_MAX_H; s++) { acc[s] = 0.0f; sq[s] = 0.0f; }
+    float acc[R][HC_DOWN_MAX_H], sq[HC_DOWN_MAX_H];
+    for (uint s = 0; s < HC_DOWN_MAX_H; s++) { sq[s] = 0.0f; for (uint j = 0; j < R; j++) acc[j][s] = 0.0f; }
     bool bad = false;
     const uint blocks = k / 32;
     for (uint b = sg * 32 + lane; b < blocks; b += 32 * sgs) {
         const uint col = b * 32, st = col / width, j0 = col - st * width;
         device const float *xs = x + col, *gs = gain + (a.gain_rank == 2 ? st * width : 0) + j0;
-        float wt[32];
-        if (inj) {
-            for (uint i = 0; i < 32; i++) wt[i] = qw4_fp16(w + 2 * (col + i));
-        } else {   /* codes as 2-byte pairs (blocks are 2-byte aligned): the same values */
-            device const uchar *q = w + ulong(b) * 34;
-            const float d = float(*(device const half *)q);
-            device const ushort *c2 = (device const ushort *)(q + 2);
-            for (uint i = 0; i < 16; i++) {
-                const char2 v = as_type<char2>(c2[i]);
-                wt[2 * i] = d * float(v.x); wt[2 * i + 1] = d * float(v.y);
-            }
-        }
-        float sm = 0.0f, qq = 0.0f;
+        float xg[32], qq = 0.0f;
         for (uint i4 = 0; i4 < 8; i4++) {   /* x and gain as float4: the same values, in column order */
             const float4 x4 = ((device const float4 *)xs)[i4], g4 = ((device const float4 *)gs)[i4];
             for (uint u = 0; u < 4; u++) {
                 const uint i = 4 * i4 + u;
                 const float xv = x4[u], gv = g4[u];
                 bad = bad || !isfinite(xv) || !isfinite(gv);
-                sm = fma(wt[i], xv * gv, sm);
+                xg[i] = xv * gv;
                 qq = fma(xv, xv, qq);
             }
         }
-        for (uint s = 0; s < HC_DOWN_MAX_H; s++) if (s == st) { acc[s] += sm; sq[s] += qq; }
+        for (uint s = 0; s < HC_DOWN_MAX_H; s++) if (s == st) sq[s] += qq;
+        for (uint j = 0; j < R; j++) {
+            if (j >= rows) break;   /* uniform over the threadgroup */
+            device const uchar *wr = w + ulong(j) * o.row_bytes;
+            float wt[32];
+            if (inj) {
+                for (uint i = 0; i < 32; i++) wt[i] = qw4_fp16(wr + 2 * (col + i));
+            } else {   /* codes as 2-byte pairs (blocks are 2-byte aligned): the same values */
+                device const uchar *q = wr + ulong(b) * 34;
+                const float d = float(*(device const half *)q);
+                device const ushort *c2 = (device const ushort *)(q + 2);
+                for (uint i = 0; i < 16; i++) {
+                    const char2 v = as_type<char2>(c2[i]);
+                    wt[2 * i] = d * float(v.x); wt[2 * i + 1] = d * float(v.y);
+                }
+            }
+            float sm = 0.0f;
+            for (uint i = 0; i < 32; i++) sm = fma(wt[i], xg[i], sm);
+            for (uint s = 0; s < HC_DOWN_MAX_H; s++) if (s == st) acc[j][s] += sm;
+        }
     }
-    for (uint s = 0; s < HC_DOWN_MAX_H; s++) { acc[s] = simd_sum(acc[s]); sq[s] = simd_sum(sq[s]); }
-    if (!lane) for (uint s = 0; s < HC_DOWN_MAX_H; s++) { part[sg][s] = acc[s]; part[sg][HC_DOWN_MAX_H + s] = sq[s]; }
+    for (uint s = 0; s < HC_DOWN_MAX_H; s++) {
+        sq[s] = simd_sum(sq[s]);
+        for (uint j = 0; j < R; j++) acc[j][s] = simd_sum(acc[j][s]);
+    }
+    if (!lane) for (uint s = 0; s < HC_DOWN_MAX_H; s++) {
+        part[sg][s] = sq[s];
+        for (uint j = 0; j < R; j++) part[sg][HC_DOWN_MAX_H * (j + 1) + s] = acc[j][s];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!sg && !lane) {
+    if (!sg && lane < rows) {   /* lane j finishes row n0 + j, in the one-row kernel's order */
+        const uint j = lane;
         float y = 0.0f;
         for (uint s = 0; s < h; s++) {
-            float as = part[0][s], qs = part[0][HC_DOWN_MAX_H + s];
-            for (uint g = 1; g < sgs; g++) { as += part[g][s]; qs += part[g][HC_DOWN_MAX_H + s]; }
+            float as = part[0][HC_DOWN_MAX_H * (j + 1) + s], qs = part[0][s];
+            for (uint g = 1; g < sgs; g++) { as += part[g][HC_DOWN_MAX_H * (j + 1) + s]; qs += part[g][s]; }
             const float variance = qs / float(width) + a.eps, scale = 1.0f / sqrt(variance);
             bad = bad || !isfinite(qs) || !isfinite(variance);
-            scales[s] = scale;
+            if (!j) scales[s] = scale;
             y = fma(as, scale, y);
         }
         bad = bad || !isfinite(y);
-        if (inj) il[ulong(t) * a.n_inject + n] = y;
-        else low[ulong(t) * a.down.n_out + n] = y;
+        if (inj) il[ulong(t) * a.n_inject + n0] = y;
+        else low[ulong(t) * a.down.n_out + n0 + j] = y;
     }
     if (group.x == 0) { /* N for the HC tail, qw4c_rms_fast's y */
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1075,6 +1093,21 @@ kernel void qw4_hc_down_rms_q8(device const uchar *wd [[buffer(0)]], device cons
     }
     if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
 }
+#define HC_DOWN_Q8_KERNEL(name, R) \
+kernel void name(device const uchar *wd [[buffer(0)]], device const uchar *wi [[buffer(1)]], \
+        device const float *r [[buffer(2)]], device const float *gain [[buffer(3)]], device float *normed [[buffer(4)]], \
+        device float *low [[buffer(5)]], device float *il [[buffer(6)]], device atomic_uint *error [[buffer(7)]], \
+        constant HcDownArgs &a [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]], \
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], \
+        uint sgs [[simdgroups_per_threadgroup]]) { \
+    threadgroup float part[DENSE_S][2 * HC_DOWN_MAX_H * R]; \
+    threadgroup float scales[HC_DOWN_MAX_H]; \
+    hc_down_rms_q8<R>(wd, wi, r, gain, normed, low, il, error, a, group, lane, sg, sgs, part, scales); \
+}
+HC_DOWN_Q8_KERNEL(qw4_hc_down_rms_q8, 1)
+HC_DOWN_Q8_KERNEL(qw4_hc_down_rms_q8_r2, 2)
+HC_DOWN_Q8_KERNEL(qw4_hc_down_rms_q8_r4, 4)
+HC_DOWN_Q8_KERNEL(qw4_hc_down_rms_q8_r8, 8)
 
 /* HC Q8_0: qw4_hc_tail8_f16 with the up rows in Q8_0. Lanes 8s .. 8s + 7 own stream s; lane i sums
  * blocks i, i + 8, ... of row s * E + d (sum (d * code) * act), then the same 3-step xor tree and
