@@ -635,6 +635,7 @@ void pf_session_open(PfSession *s, const PfSessionOptions *o) {
     qw4_sampler_init(&r->sampler, o->temperature, 20, 0.95f, 0.0f, (uint64_t)time(NULL));   /* as the chat; 0: greedy */
     qw4_run_open(r, o->model);
     s->model_id = header_id(&r->g);
+    if (qw4_hc_q8()) s->model_id ^= 0x38716368386e6564ull;   /* states of the HC Q8_0 model apart */
     if (o->context > r->c->max_positions) die("a context of %u exceeds the model's %u positions", o->context, r->c->max_positions);
     if (qwen4_encode(r->tok, (Qwen4Bytes){(const uint8_t *)"<|im_end|>", 10}, probe, 2, &one, &e) || one != 1)
         die("the model needs <|im_end|> as a single token");

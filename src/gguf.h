@@ -85,6 +85,11 @@ size_t gpu_weights_pool_buffers(const GpuWeightStore *store, void *buffers[3]); 
 const GgufPlan *gpu_weights_plan(const GpuWeightStore *store);
 const GgufBinding *gpu_weights_find(const GpuWeightStore *store, const char *name);
 const GgufBinding *gpu_weights_prefix(const GpuWeightStore *store, const GgufBinding *b, size_t rows); /* first rows of a 2-D tensor */
+/* Tensors rewritten at load in another format (PICOFORGE_HC_Q8): one shared buffer, bindings into it. */
+void *gpu_weights_overlay_begin(GpuWeightStore *store, size_t bytes, size_t tensors);
+const GgufBinding *gpu_weights_overlay_add(GpuWeightStore *store, const GgufBinding *base, uint32_t type,
+                                           size_t offset, size_t bytes);
+void *gpu_weights_overlay_buffer(const GpuWeightStore *store);
 void *gpu_weights_buffer(const GpuWeightStore *store, const GgufBinding *binding);
 void gpu_weights_close(GpuWeightStore *store);
 size_t gpu_weights_live_mapped_bytes(void); /* virtual map spans, NOT physical RAM */

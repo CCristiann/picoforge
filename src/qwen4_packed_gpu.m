@@ -14,7 +14,7 @@
 enum { QW4_INDEXED_FAST = 4 };
 struct QW4PackedGpu { void *device, *linear, *indexed, *lookup, *q8_0, *f16, *f32, *multi[3],
                       *indexed_fast[QW4_INDEXED_FAST], *gate_up[QW4_INDEXED_FAST], *down_reduce[QW4_INDEXED_FAST], *down_sp[QW4_INDEXED_FAST], *down_sp_mixed, *gate_up8,
-                      *hc_tail, *hc_tail8, *hc_down, *q8_add, *gemm[3], *gemm_nax[3], *gemm_naxd[3], *grouped_gate_up[QW4_INDEXED_FAST], *grouped_down[QW4_INDEXED_FAST],
+                      *hc_tail, *hc_tail8, *hc_down, *hc_down_q8, *hc_tail8_q8, *q8_add, *gemm[3], *gemm_nax[3], *gemm_naxd[3], *grouped_gate_up[QW4_INDEXED_FAST], *grouped_down[QW4_INDEXED_FAST],
                       *grouped_nax_gate_up[QW4_INDEXED_FAST], *grouped_nax_down[QW4_INDEXED_FAST],
                       *group[4]; bool ref_linear, ref_indexed, ref_fuse, ref_gemm, prefill_half, fp32_nax;
                       size_t gemm_min_rows, gemm_min_tiles, grouped_min_pairs; };
@@ -185,6 +185,13 @@ Qwen4Status qw4_packed_gpu_create(void *device, void *library,
         id<MTLComputePipelineState> p=fn ? [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
         ctx->hc_down=p ? fast_pipeline(p,QW4_DENSE_S) : NULL;
     }
+    if (!qw4_ref_kernels("exact") && !qw4_ref_kernels("fuse")) { /* HC Q8_0: the fused HC kernels for Q8_0 matrices; optional */
+        id<MTLFunction> fd=[lib newFunctionWithName:@"qw4_hc_down_rms_q8"], ft=[lib newFunctionWithName:@"qw4_hc_tail8_q8"];
+        id<MTLComputePipelineState> pd=fd ? [dev newComputePipelineStateWithFunction:fd error:&failure] : nil;
+        id<MTLComputePipelineState> pt=ft ? [dev newComputePipelineStateWithFunction:ft error:&failure] : nil;
+        ctx->hc_down_q8=pd ? fast_pipeline(pd,QW4_DENSE_S) : NULL;
+        ctx->hc_tail8_q8=pt ? fast_pipeline(pt,QW4_HC_TAIL8_SG) : NULL;
+    }
     if (!qw4_ref_kernels("exact")) { /* Decode III: optional; absent -> the R2.6 kernel */
         id<MTLFunction> fn=[lib newFunctionWithName:@"qw4_hc_tail8_f16"];
         id<MTLComputePipelineState> p=fn ? [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
@@ -256,6 +263,8 @@ void qw4_packed_gpu_free(QW4PackedGpu *ctx) {
     if (ctx->hc_tail) CFRelease(ctx->hc_tail);
     if (ctx->hc_tail8) CFRelease(ctx->hc_tail8);
     if (ctx->hc_down) CFRelease(ctx->hc_down);
+    if (ctx->hc_down_q8) CFRelease(ctx->hc_down_q8);
+    if (ctx->hc_tail8_q8) CFRelease(ctx->hc_tail8_q8);
     if (ctx->q8_add) CFRelease(ctx->q8_add);
     if (ctx->gate_up8) CFRelease(ctx->gate_up8);
     if (ctx->down_sp_mixed) CFRelease(ctx->down_sp_mixed);
@@ -959,7 +968,7 @@ Qwen4Status qw4_packed_encode_add(QW4PackedGpu *ctx, const Qwen4GpuCommand *comm
 
 /* Decode III HC down with the RMSNorm folded in (qwen4_packed_internal.h). */
 bool qw4_packed_hc_down_rms_ready(const QW4PackedGpu *ctx, uint32_t gguf_type, size_t rows, size_t k, size_t streams) {
-    return ctx && ctx->hc_down && !ctx->ref_linear && !ctx->ref_fuse && gguf_type==1 &&
+    return ctx && (gguf_type==1 ? ctx->hc_down!=NULL : gguf_type==8 && ctx->hc_down_q8 && !(k%32)) && !ctx->ref_linear && !ctx->ref_fuse &&
         !gemm_kernel(ctx,1,rows,SIZE_MAX) && streams && streams<=4 && !(k%streams) && !((k/streams)%8) &&
         dense_split(k)>=2;
 }
@@ -973,7 +982,9 @@ Qwen4Status qw4_packed_encode_hc_down_rms(QW4PackedGpu *ctx, const Qwen4GpuComma
     const bool inj=inject!=NULL;
     if (inj && (status=admit(ctx,command,store,inject,il_layout,r,il,r.dim[0],&b,err))) return status;
     size_t t=r.dim[0], k=dl->k_logical, h=streams, width=h ? k/h : 0;
-    if (!ctx->hc_down || ctx->ref_linear || ctx->ref_fuse || gemm_kernel(ctx,1,t,SIZE_MAX) || dl->gguf_type!=1 ||
+    const bool q8=dl->gguf_type==8;   /* HC Q8_0: Q8_0 down rows, F16 inject rows */
+    if (!(q8 ? ctx->hc_down_q8 && !(k%32) : ctx->hc_down!=NULL) || ctx->ref_linear || ctx->ref_fuse ||
+        gemm_kernel(ctx,dl->gguf_type,t,SIZE_MAX) || (dl->gguf_type!=1 && !q8) ||
         dl->n_experts!=1 || (inj && (il_layout->gguf_type!=1 || il_layout->n_experts!=1 || il_layout->k_logical!=k)) ||
         !h || h>4 || k%h || width%8 || dense_split(k)<2 || t>UINT32_MAX)
         return qw4_b_result(err,QW4_UNSUPPORTED,"no fused HC down for this shape or selection");
@@ -1000,7 +1011,7 @@ Qwen4Status qw4_packed_encode_hc_down_rms(QW4PackedGpu *ctx, const Qwen4GpuComma
         .n_inject=inj ? (uint32_t)il_layout->n_out : 0,.gain_rank=g2 ? 2 : 1,.eps=eps};
     if (inj) { size_t io=inject->offset; args.inject=wire(il_layout,io,io+il_layout->tensor_bytes,t,r,il,&b); }
     id<MTLComputeCommandEncoder> encoder=(__bridge id<MTLComputeCommandEncoder>)command->compute_encoder;
-    [encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->hc_down];
+    [encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)(q8 ? ctx->hc_down_q8 : ctx->hc_down)];
     [encoder setBuffer:a.weights offset:0 atIndex:0];
     [encoder setBuffer:inj ? b.weights : a.weights offset:0 atIndex:1];
     [encoder setBuffer:a.input offset:r.span.offset_bytes atIndex:2];
@@ -1027,8 +1038,10 @@ Qwen4Status qw4_packed_encode_hc_tail(QW4PackedGpu *ctx, const Qwen4GpuCommand *
     if (status) return status;
     size_t t=gate.dim[0], k=layout->k_logical, h=streams;
     /* R3.1: many rows (prefill) take the sequence, whose up projection is a GEMM. */
-    if (!ctx->hc_tail || ctx->ref_linear || ctx->ref_fuse || gemm_kernel(ctx,1,t,SIZE_MAX) || layout->gguf_type!=1 || layout->n_experts!=1 ||
-        dense_split(k)!=1 || k>QW4_HC_TAIL_MAX_K || !h || h>QW4_HC_TAIL_MAX_H || layout->n_out%h)
+    const bool q8=layout->gguf_type==8;   /* HC Q8_0 */
+    if (!(q8 ? ctx->hc_tail8_q8 && !(k%32) : ctx->hc_tail!=NULL) || ctx->ref_linear || ctx->ref_fuse ||
+        gemm_kernel(ctx,layout->gguf_type,t,SIZE_MAX) || (layout->gguf_type!=1 && !q8) || layout->n_experts!=1 ||
+        (!q8 && dense_split(k)!=1) || k>QW4_HC_TAIL_MAX_K || !h || h>QW4_HC_TAIL_MAX_H || layout->n_out%h)
         return qw4_b_result(err,QW4_UNSUPPORTED,"no fused HC tail for this shape or selection");
     size_t width=layout->n_out/h;
     bool inj=il.span.buffer!=NULL;
@@ -1061,8 +1074,8 @@ Qwen4Status qw4_packed_encode_hc_tail(QW4PackedGpu *ctx, const Qwen4GpuCommand *
         .width=(uint32_t)width,.inject=inj,.low=low.stride_bytes[0]/4,.normed=normed.stride_bytes[0]/4,
         .mixed=mixed.stride_bytes[0]/4,.il=inj ? il.stride_bytes[0]/4 : 0,.out=inj ? inject.stride_bytes[0]/4 : 0};
     id<MTLComputeCommandEncoder> encoder=(__bridge id<MTLComputeCommandEncoder>)command->compute_encoder;
-    const bool tail8=ctx->hc_tail8 && !(layout->k_logical%8) && !(wo%16) && !(layout->row_bytes%16);
-    [encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)(tail8 ? ctx->hc_tail8 : ctx->hc_tail)];
+    const bool tail8=q8 || (ctx->hc_tail8 && !(layout->k_logical%8) && !(wo%16) && !(layout->row_bytes%16));
+    [encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)(q8 ? ctx->hc_tail8_q8 : tail8 ? ctx->hc_tail8 : ctx->hc_tail)];
     [encoder setBuffer:a.weights offset:0 atIndex:0];
     for (size_t i=0;i<7;i++) { /* the absent il and inject bind low, never read or written */
         size_t j=buffer[i] ? i : 0;

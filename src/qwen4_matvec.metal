@@ -994,3 +994,154 @@ kernel void name(device const uchar *weights [[buffer(0)]], device float *x [[bu
 GEMM_NAXD_KERNEL(qw4_gemm_naxd_q8_0, 8)
 GEMM_NAXD_KERNEL(qw4_gemm_naxd_f16, 1)
 GEMM_NAXD_KERNEL(qw4_gemm_naxd_f32, 0)
+
+/* HC Q8_0 (PICOFORGE_HC_Q8): qw4_hc_down_rms_f16 with the down rows in Q8_0 and the inject rows
+ * still F16. A lane takes whole 32-column blocks g, g + 32S, ... (the F16 kernel's lane map with
+ * blocks for chunks) and accumulates sum (d * code) * (x * gain) and sum x^2 per stream; inject rows
+ * read the same 32 columns as halves, so every threadgroup forms the same squares in the same
+ * order and agrees on the scales. Each output's order depends on K alone, never on the rows of x. */
+kernel void qw4_hc_down_rms_q8(device const uchar *wd [[buffer(0)]], device const uchar *wi [[buffer(1)]],
+        device const float *r [[buffer(2)]], device const float *gain [[buffer(3)]], device float *normed [[buffer(4)]],
+        device float *low [[buffer(5)]], device float *il [[buffer(6)]], device atomic_uint *error [[buffer(7)]],
+        constant HcDownArgs &a [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint sgs [[simdgroups_per_threadgroup]]) {
+    threadgroup float part[DENSE_S][2 * HC_DOWN_MAX_H];
+    threadgroup float scales[HC_DOWN_MAX_H];
+    const uint h = a.streams, width = a.width, k = h * width, t = group.y;
+    const bool inj = group.x >= a.down.n_out;
+    constant PackedArgs &o = inj ? a.inject : a.down;
+    const uint n = inj ? group.x - uint(a.down.n_out) : group.x;
+    if (n >= o.n_out || t >= a.down.rows) return; /* uniform over the threadgroup */
+    device const uchar *w = (inj ? wi : wd) + o.weight_offset + ulong(n) * o.row_bytes;
+    device const float *x = r + ulong(t) * k;
+    float acc[HC_DOWN_MAX_H], sq[HC_DOWN_MAX_H];
+    for (uint s = 0; s < HC_DOWN_MAX_H; s++) { acc[s] = 0.0f; sq[s] = 0.0f; }
+    bool bad = false;
+    const uint blocks = k / 32;
+    for (uint b = sg * 32 + lane; b < blocks; b += 32 * sgs) {
+        const uint col = b * 32, st = col / width, j0 = col - st * width;
+        device const float *xs = x + col, *gs = gain + (a.gain_rank == 2 ? st * width : 0) + j0;
+        float wt[32];
+        if (inj) {
+            for (uint i = 0; i < 32; i++) wt[i] = qw4_fp16(w + 2 * (col + i));
+        } else {   /* codes as 2-byte pairs (blocks are 2-byte aligned): the same values */
+            device const uchar *q = w + ulong(b) * 34;
+            const float d = float(*(device const half *)q);
+            device const ushort *c2 = (device const ushort *)(q + 2);
+            for (uint i = 0; i < 16; i++) {
+                const char2 v = as_type<char2>(c2[i]);
+                wt[2 * i] = d * float(v.x); wt[2 * i + 1] = d * float(v.y);
+            }
+        }
+        float sm = 0.0f, qq = 0.0f;
+        for (uint i4 = 0; i4 < 8; i4++) {   /* x and gain as float4: the same values, in column order */
+            const float4 x4 = ((device const float4 *)xs)[i4], g4 = ((device const float4 *)gs)[i4];
+            for (uint u = 0; u < 4; u++) {
+                const uint i = 4 * i4 + u;
+                const float xv = x4[u], gv = g4[u];
+                bad = bad || !isfinite(xv) || !isfinite(gv);
+                sm = fma(wt[i], xv * gv, sm);
+                qq = fma(xv, xv, qq);
+            }
+        }
+        for (uint s = 0; s < HC_DOWN_MAX_H; s++) if (s == st) { acc[s] += sm; sq[s] += qq; }
+    }
+    for (uint s = 0; s < HC_DOWN_MAX_H; s++) { acc[s] = simd_sum(acc[s]); sq[s] = simd_sum(sq[s]); }
+    if (!lane) for (uint s = 0; s < HC_DOWN_MAX_H; s++) { part[sg][s] = acc[s]; part[sg][HC_DOWN_MAX_H + s] = sq[s]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg && !lane) {
+        float y = 0.0f;
+        for (uint s = 0; s < h; s++) {
+            float as = part[0][s], qs = part[0][HC_DOWN_MAX_H + s];
+            for (uint g = 1; g < sgs; g++) { as += part[g][s]; qs += part[g][HC_DOWN_MAX_H + s]; }
+            const float variance = qs / float(width) + a.eps, scale = 1.0f / sqrt(variance);
+            bad = bad || !isfinite(qs) || !isfinite(variance);
+            scales[s] = scale;
+            y = fma(as, scale, y);
+        }
+        bad = bad || !isfinite(y);
+        if (inj) il[ulong(t) * a.n_inject + n] = y;
+        else low[ulong(t) * a.down.n_out + n] = y;
+    }
+    if (group.x == 0) { /* N for the HC tail, qw4c_rms_fast's y */
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = sg * 32 + lane; i < k; i += 32 * sgs) {
+            const uint st = i / width;
+            const float yv = (x[i] * scales[st]) * gain[(a.gain_rank == 2 ? st * width : 0) + i - st * width];
+            bad = bad || !isfinite(yv);
+            normed[ulong(t) * k + i] = yv;
+        }
+    }
+    if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+}
+
+/* HC Q8_0: qw4_hc_tail8_f16 with the up rows in Q8_0. Lanes 8s .. 8s + 7 own stream s; lane i sums
+ * blocks i, i + 8, ... of row s * E + d (sum (d * code) * act), then the same 3-step xor tree and
+ * HC_READ in ascending stream order. Same prologue and outputs as the F16 kernel. K % 32 == 0. */
+kernel void qw4_hc_tail8_q8(device const uchar *weights [[buffer(0)]], device const float *low [[buffer(1)]],
+        device const float *normed [[buffer(2)]], device const float *il [[buffer(3)]],
+        device float *act [[buffer(4)]], device float *gate [[buffer(5)]], device float *mixed [[buffer(6)]],
+        device float *inject [[buffer(7)]], device atomic_uint *error [[buffer(8)]],
+        constant HcTailArgs &a [[buffer(9)]], uint2 group [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint sgs [[simdgroups_per_threadgroup]]) {
+    threadgroup float xs[HC_TAIL_MAX_K];
+    const uint t = group.y, k = a.up.k_logical, h = a.streams, E = a.width, tid = sg * 32 + lane;
+    bool bad = false;
+    for (uint r = tid; r < k; r += sgs * 32) { /* HC_LOW: p1 = h, p2 = 1 */
+        const float v = low[t * a.low + r];
+        float x = v / float(h), y = x * hc_sigmoid(x);
+        y *= float(1u);
+        bad = bad || !isfinite(v) || !isfinite(y);
+        xs[r] = y;
+        if (!group.x) act[t * (a.up.x_stride / 4) + r] = y;
+    }
+    if (!group.x && a.inject && tid < h) { /* HC_INJECT: p1 = h, p2 = 2 */
+        const float v = il[t * a.il + tid];
+        float y = hc_sigmoid(v / float(h));
+        y *= float(2u);
+        bad = bad || !isfinite(v) || !isfinite(y);
+        inject[t * a.out + tid] = y;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint d = group.x * sgs + sg;
+    if (d < E) { /* uniform over the simdgroup */
+        const uint st = lane / 8, li = lane % 8, blocks = k / 32;
+        float acc = 0.0f;
+        if (st < h) {
+            device const uchar *row = weights + a.up.weight_offset + ulong(st * E + d) * a.up.row_bytes;
+            for (uint b = li; b < blocks; b += 8) {
+                device const uchar *q = row + ulong(b) * 34;
+                const float dd = float(*(device const half *)q);
+                device const ushort *c2 = (device const ushort *)(q + 2);
+                threadgroup const float4 *xb = (threadgroup const float4 *)(xs + 32 * b);
+                float sm = 0.0f;
+                for (uint i = 0; i < 8; i++) {
+                    const char2 v0 = as_type<char2>(c2[2 * i]), v1 = as_type<char2>(c2[2 * i + 1]);
+                    const float4 x4 = xb[i];
+                    sm += (dd * float(v0.x)) * x4[0]; sm += (dd * float(v0.y)) * x4[1];
+                    sm += (dd * float(v1.x)) * x4[2]; sm += (dd * float(v1.y)) * x4[3];
+                }
+                acc += sm;
+            }
+        }
+        acc += simd_shuffle_xor(acc, ushort(1));
+        acc += simd_shuffle_xor(acc, ushort(2));
+        acc += simd_shuffle_xor(acc, ushort(4));
+        float g[HC_TAIL_MAX_H];
+        for (uint r = 0; r < HC_TAIL_MAX_H; r++) g[r] = simd_shuffle(acc, ushort(8 * r));
+        if (!lane) {
+            float sum = 0.0f;
+            for (uint r = 0; r < h; r++) { /* HC_READ, k = r in ascending order */
+                const float n = normed[t * a.normed + r * E + d];
+                gate[t * (a.up.y_stride / 4) + r * E + d] = g[r];
+                sum += n * hc_sigmoid(g[r]);
+                bad = bad || !isfinite(g[r]) || !isfinite(n);
+            }
+            bad = bad || !isfinite(sum);
+            mixed[t * a.mixed + d] = sum / float(h);
+        }
+    }
+    if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+}

@@ -1,0 +1,10 @@
+run,hc,mtp,tok_s,ids_sha
+hqf-plain,HC Q8_0,False,53.83,b116d4131720
+hqf0-plain,F16,False,51.41,312144cc6f5b
+hqv-plain,HC Q8_0,False,53.06,b116d4131720
+hqv0-plain,F16,False,51.6,312144cc6f5b
+hqm-code,HC Q8_0,True,74.0,857467a44d12
+hqm0-code,F16,True,72.42,5c861dc3049e
+hqm-prose,HC Q8_0,True,59.31,b116d4131720
+hqm0-prose,F16,True,56.57,312144cc6f5b
+hqp-code,HC Q8_0,False,54.16,857467a44d12

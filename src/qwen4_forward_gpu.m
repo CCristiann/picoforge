@@ -363,13 +363,14 @@ static Qwen4Status residency(Qwen4GpuForward *f,Qwen4GpuSession *session,void *l
         return QW4_OK;
     }
     const GgufPlan *plan=gpu_weights_plan(f->store);
-    void **views=calloc(plan->view_count+3,sizeof *views); if (!views) return fail(e,QW4_OOM,"residency list");
+    void **views=calloc(plan->view_count+4,sizeof *views); if (!views) return fail(e,QW4_OOM,"residency list");
     size_t n=0;
     for (size_t i=0;i<plan->weight_count;i++) {     /* one buffer per view, however many tensors */
         void *b=gpu_weights_buffer(f->store,&plan->weights[i]); bool seen=false;
         for (size_t k=0;k<n&&!seen;k++) seen=views[k]==b;
         if (!seen) views[n++]=b;
     }
+    if (gpu_weights_overlay_buffer(f->store)) views[n++]=gpu_weights_overlay_buffer(f->store);   /* HC Q8_0 */
     Qwen4Status rc=n ? qwen4_gpu_session_use_residency(session,views,n,4ull<<30,e) : QW4_OK;
     if ((!rc || rc==QW4_UNSUPPORTED) && library && !getenv("PICOFORGE_NO_WARMUP")) warm(f,library,views,n);
     free(views);

@@ -111,6 +111,19 @@ int main(int argc, char **argv) {
             assert(qwen4_weights_cpu_span(store, &forged, &part, NULL) == QW4_OWNER);
             assert(!gpu_weights_prefix(store, &forged, 1));
         }
+        if (!real) { /* HC Q8_0: an overlay binding is a live record over the overlay's bytes */
+            const GgufBinding *whole = gpu_weights_find(store, "second");
+            unsigned char *host = gpu_weights_overlay_begin(store, page, 1);
+            for (size_t i = 0; i < page; i++) host[i] = (unsigned char)(i * 7);
+            const GgufBinding *o = gpu_weights_overlay_add(store, whole, 8, 16, page - 16);
+            assert(o->tensor.type == 8 && o->tensor.bytes == page - 16 && o->offset == 16 && !strcmp(o->tensor.name, "second"));
+            Qwen4CpuSpan span2;
+            assert(qwen4_weights_cpu_span(store, o, &span2, NULL) == QW4_OK);
+            assert(span2.bytes == page - 16 && span2.data[0] == (unsigned char)(16 * 7));
+            assert(gpu_weights_buffer(store, o) == gpu_weights_overlay_buffer(store));
+            GgufBinding forged2 = *o;
+            assert(qwen4_weights_cpu_span(store, &forged2, &span2, NULL) == QW4_OWNER);
+        }
         size_t mapped = gpu_weights_live_mapped_bytes() - initial_maps;
         size_t allocated = dev.currentAllocatedSize;
         if (real) gguf_close(&g); else assert(close(g.fd) == 0);
