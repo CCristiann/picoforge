@@ -17,7 +17,7 @@ struct QW4PackedGpu { void *device, *linear, *indexed, *lookup, *q8_0, *f16, *f3
                       *hc_tail, *hc_tail8, *hc_down, *q8_add, *gemm[3], *gemm_nax[3], *gemm_naxd[3], *grouped_gate_up[QW4_INDEXED_FAST], *grouped_down[QW4_INDEXED_FAST],
                       *grouped_nax_gate_up[QW4_INDEXED_FAST], *grouped_nax_down[QW4_INDEXED_FAST],
                       *group[4]; bool ref_linear, ref_indexed, ref_fuse, ref_gemm, prefill_half, fp32_nax;
-                      size_t gemm_min_rows, gemm_min_tiles, grouped_min_pairs; void *mma; /* verify-8 prototype, QW4_MMA=1 */ };
+                      size_t gemm_min_rows, gemm_min_tiles, grouped_min_pairs; };
 /* The fast kernels' tile (Q8_T, DENSE_T in the kernel): a threadgroup computes
  * one output row for that many rows of x, with one 32-lane simdgroup (Q8_0)
  * or dense_split(K) of them (F16, F32; at most QW4_DENSE_S). */
@@ -184,11 +184,6 @@ Qwen4Status qw4_packed_gpu_create(void *device, void *library,
         id<MTLFunction> fn=[lib newFunctionWithName:@"qw4_hc_down_rms_f16"];
         id<MTLComputePipelineState> p=fn ? [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
         ctx->hc_down=p ? fast_pipeline(p,QW4_DENSE_S) : NULL;
-    }
-    if (getenv("QW4_MMA") && !qw4_ref_kernels("exact")) { /* verify-8 prototype: Q8_0 on simdgroup matrices */
-        id<MTLFunction> fn=[lib newFunctionWithName:@"qw4_mma_q8_0"];
-        id<MTLComputePipelineState> p=fn ? [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
-        ctx->mma=p ? (__bridge_retained void *)p : NULL;
     }
     if (!qw4_ref_kernels("exact")) { /* Decode III: optional; absent -> the R2.6 kernel */
         id<MTLFunction> fn=[lib newFunctionWithName:@"qw4_hc_tail8_f16"];
@@ -381,12 +376,6 @@ static size_t gemm_min_rows(void) {
     return n<8 ? 8 : n>4096 ? 4096 : (size_t)n;
 }
 
-/* Verify-8 prototype: the simdgroup-matrix Q8_0 kernel for 1..8 rows (QW4_MMA=1). */
-enum { QW4_MMA_NT = 2, QW4_MMA_SPLIT = 8, QW4_MMA_KS = 128 };
-static bool mma_ok(const QW4PackedGpu *ctx, uint32_t type, size_t rows, size_t k) {
-    return ctx->mma && type==8 && rows>=1 && rows<=8 && k%QW4_MMA_KS==0;
-}
-
 static size_t env_size(const char *name, size_t fallback) {
     const char *v=getenv(name);
     return v && *v ? (size_t)strtoull(v,NULL,10) : fallback;
@@ -447,15 +436,6 @@ static Qwen4Status encode_linear(QW4PackedGpu *ctx, const Qwen4GpuCommand *comma
     size_t offset=binding->offset+expert*layout->expert_bytes;
     QW4PackedArgs args=wire(layout,offset,offset+layout->expert_bytes,x.dim[0],x,y,&a);
     id<MTLComputeCommandEncoder> encoder=(__bridge id<MTLComputeCommandEncoder>)command->compute_encoder;
-    if (fast && mma_ok(ctx,layout->gguf_type,x.dim[0],layout->k_logical)) {   /* verify-8 prototype */
-        id<MTLComputeCommandEncoder> enc=(__bridge id<MTLComputeCommandEncoder>)command->compute_encoder;
-        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->mma];
-        bind(enc,&a,x,y,command);
-        [enc setBytes:&args length:sizeof args atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((layout->n_out+8*QW4_MMA_NT-1)/(8*QW4_MMA_NT),1,1)
-              threadsPerThreadgroup:MTLSizeMake(QW4_SIMD*QW4_MMA_SPLIT,1,1)];
-        return qw4_b_result(err,QW4_OK,"");
-    }
     void *gemm=fast ? gemm_kernel(ctx,layout->gguf_type,x.dim[0],layout->n_out) : NULL;
     void *nax=fast ? nax_kernel(ctx,layout->gguf_type,x.dim[0],layout->n_out,layout->k_logical) : NULL;
     if (nax) gemm=nax;
@@ -901,8 +881,7 @@ Qwen4Status qw4_packed_encode_multi(QW4PackedGpu *ctx, const Qwen4GpuCommand *co
         uint32_t type=layouts[i].gguf_type;
         size_t f=type==8 ? 0 : type==1 ? 1 : type==0 ? 2 : 3;
         /* R3.1: with a GEMM for these rows, one GEMM per projection (x reads are cheap there). */
-        if (f<3 && ctx->multi[f] && !ctx->ref_linear && !gemm_kernel(ctx,type,x.dim[0],layouts[i].n_out) &&
-            !mma_ok(ctx,type,x.dim[0],layouts[i].k_logical)) group[f][size[f]++]=i;
+        if (f<3 && ctx->multi[f] && !ctx->ref_linear && !gemm_kernel(ctx,type,x.dim[0],layouts[i].n_out)) group[f][size[f]++]=i;
         else {
             Qwen4Status status=encode_linear(ctx,command,store,bindings[i],&layouts[i],0,x,y[i],false,err);
             if (status) return status;
@@ -941,7 +920,7 @@ Qwen4Status qw4_packed_encode_multi(QW4PackedGpu *ctx, const Qwen4GpuCommand *co
 
 /* Decode III Q8_0 linear + HC_ADD (qwen4_packed_internal.h). */
 bool qw4_packed_add_ready(const QW4PackedGpu *ctx, uint32_t gguf_type, size_t rows, size_t n_out) {
-    return ctx && ctx->q8_add && !ctx->mma && !ctx->ref_linear && !ctx->ref_fuse && gguf_type==8 && !gemm_kernel(ctx,8,rows,n_out);
+    return ctx && ctx->q8_add && !ctx->ref_linear && !ctx->ref_fuse && gguf_type==8 && !gemm_kernel(ctx,8,rows,n_out);
 }
 Qwen4Status qw4_packed_encode_add(QW4PackedGpu *ctx, const Qwen4GpuCommand *command, const GpuWeightStore *store,
         const GgufBinding *binding, const QW4PackedLayout *layout, Qwen4GpuF32 x, Qwen4GpuF32 y,
