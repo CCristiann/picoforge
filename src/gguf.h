@@ -84,6 +84,7 @@ uint32_t gpu_weights_stream_slots(const GpuWeightStore *store);                 
 size_t gpu_weights_pool_buffers(const GpuWeightStore *store, void *buffers[3]);           /* 3 or 0 */
 const GgufPlan *gpu_weights_plan(const GpuWeightStore *store);
 const GgufBinding *gpu_weights_find(const GpuWeightStore *store, const char *name);
+const GgufBinding *gpu_weights_prefix(const GpuWeightStore *store, const GgufBinding *b, size_t rows); /* first rows of a 2-D tensor */
 void *gpu_weights_buffer(const GpuWeightStore *store, const GgufBinding *binding);
 void gpu_weights_close(GpuWeightStore *store);
 size_t gpu_weights_live_mapped_bytes(void); /* virtual map spans, NOT physical RAM */

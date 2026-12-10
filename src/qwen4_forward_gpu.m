@@ -18,6 +18,11 @@ static double clock_s(void) {
     return (double)t.tv_sec+(double)t.tv_nsec*1e-9;
 }
 
+/* Decode VIII: LM-head rows a draft scores (PICOFORGE_MTP_VOCAB; 0 = all). Qwen4-35B, 128 tokens,
+ * same tokens at every size: all rows 51.8 / 66.5 tok/s (prose / code), 131072 53.2 / 69.0, 98304
+ * 53.7 / 69.7 but Chinese drafts accepted 8/27 instead of 20/52; 131072 keeps 20/52 (it covers
+ * 97% of the Chinese and 99.8% of the English tokens generated). bench/qwen4-35b/mtp_head_20261210. */
+#define QW4_MTP_VOCAB_DEFAULT 131072ul
 #define QW4_ACT_MAX_LAYERS 128u   /* QW4_ACT_LAYERS capacity ("all" needs every trunk layer) */
 
 typedef struct { const GgufBinding *binding; QW4PackedLayout layout; } G2Weight;
@@ -55,7 +60,9 @@ struct Qwen4GpuForward {
     bool mtp_enabled,mtp_failed; Qwen4GpuSession *mtp_session;
     /* T15c: gpu_argmax is read once at creation (`argmax` oracle: logits row + CPU scan). */
     bool gpu_argmax,want_id; void *argmax; Qwen4GpuF32 argmax_id; float *host_row;
+    uint32_t want_rows;   /* Decode VIII: rows argmaxed with want (verify ids), 0 = the last row */
     G2Weight mtp_eh; G2Hc mtp_head;
+    G2Weight draft_head; uint32_t draft_vocab;   /* Decode VIII: LM-head rows the drafts score (0: all) */
     Qwen4GpuF32 mtp_egain,mtp_hgain,mtp_en,mtp_hn,mtp_cat,mtp_proj,mtp_r;
     void *mtp_concat,*mtp_sum;
     uint64_t last_start,snapshot_serial,saved_start; size_t last_count,saved_count;
@@ -223,7 +230,7 @@ static Qwen4Status scratch(Qwen4GpuForward *f,Qwen4Error *e) {
     ALLOC(f->r,false,t,h,d); ALLOC(f->normed,false,t,h,d); ALLOC(f->gate,false,t,h,d);
     ALLOC(f->low,false,t,rank); ALLOC(f->act,false,t,rank); ALLOC(f->il,false,t,h);
     ALLOC(f->inject,false,t,h); ALLOC(f->mixed,false,t,d); ALLOC(f->block,false,t,d);
-    ALLOC(f->tokens,false,t); ALLOC(f->logits,false,f->max_logits_rows,f->c.vocab_size); ALLOC(f->argmax_id,false,1);
+    ALLOC(f->tokens,false,t); ALLOC(f->logits,false,f->max_logits_rows,f->c.vocab_size); ALLOC(f->argmax_id,false,QWEN4_VERIFY_ROWS);
     const Qwen4AttentionConfig *a=&f->c.attention;
     ALLOC(f->dw.qg,false,t,a->heads,2,a->head_dim);
     ALLOC(f->dw.k,false,t,a->kv_heads,a->head_dim); ALLOC(f->dw.v,false,t,a->kv_heads,a->head_dim);
@@ -869,7 +876,12 @@ static Qwen4Status run(Qwen4GpuForward *f,Qwen4GpuCommand *cmd,size_t t,uint32_t
     TRY(hc_read(f,cmd,QWEN4_GLOBAL_LAYER,&f->final,HC_FINAL,t,e)); emit(f,*cmd,QWEN4_GLOBAL_LAYER,QW4G_FINAL,time_view(f->mixed,t));
     if (rows) TRY(linear(f,cmd,QWEN4_GLOBAL_LAYER,"lm_head",f->head,slice(f->mixed,t-rows,rows),time_view(f->logits,rows),e));
     if (rows && f->want_id) {   /* the concurrent encoder orders only explicit barriers */
-        barrier(*cmd); argmax_encode(f->argmax,*cmd,f->logits.span,f->argmax_id.span,f->c.vocab_size);
+        barrier(*cmd);
+        for (size_t j=0;j<rows;j++) {   /* Decode VIII: one id per row (a verify reads back every row's) */
+            Qwen4GpuSpan x=f->logits.span,id=f->argmax_id.span;
+            x.offset_bytes+=j*f->logits.stride_bytes[0]; x.bytes=f->logits.stride_bytes[0]; id.offset_bytes+=j*4; id.bytes=4;
+            argmax_encode(f->argmax,*cmd,x,id,f->c.vocab_size);
+        }
     }
     return QW4_OK;
 }
@@ -931,7 +943,12 @@ static Qwen4Status forward(Qwen4GpuForward *f,const int32_t *tokens,size_t count
     if (layers>f->c.trunk_blocks) return fail(e,QW4_RANGE,"trunk depth");
     if (layers<f->c.trunk_blocks && before.next_pos) return fail(e,QW4_BAD_STATE,"prefix requires fresh graph");
     if (count>f->max_tokens || count>f->capacity-before.next_pos) return fail(e,QW4_CAPACITY,"append capacity");
-    if (want) { logits=(Qwen4F32Mut){.rank=2,.dim={1,f->c.vocab_size}}; if (!count) return fail(e,QW4_INVALID_ARGUMENT,"argmax needs a token"); }
+    const size_t want_rows=f->want_rows ? f->want_rows : 1;
+    if (want) {
+        logits=(Qwen4F32Mut){.rank=2,.dim={want_rows,f->c.vocab_size}};
+        if (!count || want_rows>count || want_rows>QWEN4_VERIFY_ROWS || want_rows>f->max_logits_rows)
+            return fail(e,QW4_INVALID_ARGUMENT,"argmax rows");
+    }
     else {
     TRY(qw4c_view(qw4c_ro(logits),e));
     if (logits.rank!=2 || logits.dim[0]>count || logits.dim[0]>f->max_logits_rows || logits.dim[1]!=f->c.vocab_size ||
@@ -1008,7 +1025,7 @@ static Qwen4Status forward(Qwen4GpuForward *f,const int32_t *tokens,size_t count
         fflush(f->act_log);
     }
     if (!rc) {
-        if (want) *want=*(int32_t *)contents(f->argmax_id);
+        if (want) memcpy(want,contents(f->argmax_id),want_rows*sizeof *want);
         else if (logits.dim[0]) memcpy(logits.data,contents(f->logits),logits.dim[0]*f->c.vocab_size*4);
         if (trace) for (size_t j=0;j<f->trace_count;j++) {
             G2Trace *r=&f->traces[j]; Qwen4F32 v={.data=contents(r->view),.capacity_bytes=r->view.span.bytes,.rank=r->view.rank};
@@ -1072,6 +1089,17 @@ static Qwen4Status mtp_create(Qwen4GpuForward *f,Qwen4Error *e) {
     ALLOC(f->mtp_en,false,t,1,d); ALLOC(f->mtp_hn,false,t,1,h*d);
     ALLOC(f->mtp_cat,false,t*(h+1),2*d); ALLOC(f->mtp_proj,false,t*(h+1),d);
     ALLOC(f->mtp_r,false,t,h,d);
+    /* Decode VIII: a draft is only a proposal (verify keeps the target's tokens), so the predictor may
+     * score fewer tokens than the vocabulary: the first PICOFORGE_MTP_VOCAB rows of the LM head (low
+     * ids are the common tokens of the BPE vocabulary). A token past them is never proposed; the
+     * output does not change, only how many drafts are accepted. 0 or the vocabulary size: all rows. */
+    { const char *v=getenv("PICOFORGE_MTP_VOCAB"); unsigned long n=v && *v ? strtoul(v,NULL,10) : QW4_MTP_VOCAB_DEFAULT;
+      if (n && n<f->c.vocab_size && f->head.binding->tensor.rank==2 && f->head.binding->tensor.shape[1]==f->c.vocab_size) {
+          const GgufBinding *b=gpu_weights_prefix(f->store,f->head.binding,n);
+          if (b && !qw4_packed_layout_init(&b->tensor,f->head.layout.k_logical,&f->draft_head.layout,NULL)) {
+              f->draft_head.binding=b; f->draft_vocab=(uint32_t)n;
+          }
+      } }
     NSString *names[]={@"qw4g_mtp_cat",@"qw4g_mtp_sum"}; void **dst[]={&f->mtp_concat,&f->mtp_sum};
     for (size_t j=0;j<2;j++) {
         id<MTLFunction> fn=[(__bridge id<MTLLibrary>)f->library newFunctionWithName:names[j]];
@@ -1107,6 +1135,24 @@ Qwen4Status qwen4_gpu_forward_verify(Qwen4GpuForward *f,const int32_t *tokens,si
     }
     f->verify_rows=(uint32_t)count;
     Qwen4Status rc=forward(f,tokens,count,f->c.trunk_blocks,logits,NULL,NULL,NULL,e);
+    if (rc) { f->verify_rows=0; return rc; }
+    f->verify_start=f->last_start; f->verify_epoch=qwen4_gpu_forward_info(f).key.epoch;
+    memcpy(f->verify_tokens,tokens,count*sizeof *tokens); return fail(e,QW4_OK,NULL);
+}
+bool qwen4_gpu_forward_has_argmax(const Qwen4GpuForward *f) { return f && f->gpu_argmax; }
+/* Decode VIII: the verify with a GPU argmax of every row; only the ids are read back. */
+Qwen4Status qwen4_gpu_forward_verify_ids(Qwen4GpuForward *f,const int32_t *tokens,size_t count,int32_t *ids,Qwen4Error *e) {
+    if (!f || !tokens || !ids) return fail(e,QW4_INVALID_ARGUMENT,"verify arguments");
+    if (!f->gpu_argmax) return fail(e,QW4_UNSUPPORTED,"verify ids need the GPU argmax");
+    if (f->busy) return fail(e,QW4_BUSY,"graph busy");
+    if (!f->mtp_enabled) return fail(e,QW4_BAD_STATE,"verify requires MTP");
+    if (count<2 || count>QWEN4_VERIFY_ROWS) return fail(e,QW4_RANGE,"verify rows");
+    for (uint32_t i=0;i<f->c.trunk_blocks;i++) if (f->layer[i].estate) {
+        Qwen4NgramState *n=f->layer[i].estate; memcpy(f->layer[i].ple_prev,n->previous,(n->store->config.order-1u)*sizeof(int32_t));
+    }
+    f->verify_rows=(uint32_t)count; f->want_rows=(uint32_t)count;
+    Qwen4Status rc=forward(f,tokens,count,f->c.trunk_blocks,(Qwen4F32Mut){0},ids,NULL,NULL,e);
+    f->want_rows=0;
     if (rc) { f->verify_rows=0; return rc; }
     f->verify_start=f->last_start; f->verify_epoch=qwen4_gpu_forward_info(f).key.epoch;
     memcpy(f->verify_tokens,tokens,count*sizeof *tokens); return fail(e,QW4_OK,NULL);
@@ -1176,7 +1222,7 @@ static void mtp_wire(Qwen4GpuForward *f,Qwen4GpuCommand cmd,size_t t,bool sum) {
     [enc setBytes:a length:sizeof a atIndex:sum ? 2 : 3];
     [enc dispatchThreads:MTLSizeMake(a[0],1,1) threadsPerThreadgroup:MTLSizeMake(MIN(a[0],p.maxTotalThreadsPerThreadgroup),1,1)]; barrier(cmd);
 }
-static Qwen4Status mtp_run(Qwen4GpuForward *f,Qwen4GpuCommand cmd,Qwen4GpuF32 src,size_t offset,size_t t,size_t rows,uint32_t pos,Qwen4Error *e) {
+static Qwen4Status mtp_run(Qwen4GpuForward *f,Qwen4GpuCommand cmd,Qwen4GpuF32 src,size_t offset,size_t t,size_t rows,uint32_t pos,bool want,Qwen4Error *e) {
     size_t d=f->c.hidden_size,h=f->c.hc.streams; QW4CGpuSpec spec={.eps=f->c.hc.rms_eps};
     TRY(qw4_packed_lookup(f->b,&cmd,f->store,f->embed.binding,&f->embed.layout,f->tokens.span,time_view(f->mixed,t),e)); barrier(cmd);
     Qwen4GpuF32 ev[]={shape(f->mixed.span,3,(size_t[]){t,1,d}),f->mtp_egain,time_view(f->mtp_en,t)};
@@ -1194,11 +1240,21 @@ static Qwen4Status mtp_run(Qwen4GpuForward *f,Qwen4GpuCommand cmd,Qwen4GpuF32 sr
     if (!rc) rc=moe(f,&cmd,i,t,&added,e);
     if (!rc && !added) rc=hc_add(f,cmd,t,e);
     if (!rc && rows) rc=hc_read(f,&cmd,QWEN4_GLOBAL_LAYER,&f->mtp_head,HC_FINAL,t,e);
-    if (!rc && rows) rc=linear(f,&cmd,QWEN4_GLOBAL_LAYER,"lm_head",f->head,slice(f->mixed,t-rows,rows),time_view(f->logits,rows),e);
+    if (!rc && rows && f->draft_head.binding) {   /* Decode VIII: the first draft_vocab logits of each row */
+        Qwen4GpuF32 y=time_view(f->logits,rows); y.dim[1]=f->draft_vocab;
+        if (f->prof_ticket) qw4g_profile_mark(f,&cmd,QWEN4_GLOBAL_LAYER,"mtp.head",f->draft_head.binding->tensor.type,f->draft_head.binding->tensor.bytes);
+        rc=qw4_packed_encode(f->b,&cmd,f->store,f->draft_head.binding,&f->draft_head.layout,0,flat(slice(f->mixed,t-rows,rows)),y,e);
+        if (!rc) barrier(cmd);
+    } else if (!rc && rows) rc=linear(f,&cmd,QWEN4_GLOBAL_LAYER,"lm_head",f->head,slice(f->mixed,t-rows,rows),time_view(f->logits,rows),e);
+    if (!rc && rows && want) {   /* Decode VIII: the draft's id on the GPU (the scored rows only) */
+        Qwen4GpuSpan x=f->logits.span,id=f->argmax_id.span;
+        x.offset_bytes+=(rows-1)*f->logits.stride_bytes[0]; x.bytes=f->logits.stride_bytes[0]; id.bytes=4;
+        argmax_encode(f->argmax,cmd,x,id,f->draft_head.binding ? f->draft_vocab : f->c.vocab_size);
+    }
     f->r=trunk; return rc;
 }
 /* One predictor append: residual rows src[offset..offset+count) paired with tokens. */
-static Qwen4Status mtp_append(Qwen4GpuForward *f,Qwen4GpuF32 src,size_t offset,const int32_t *tokens,size_t count,Qwen4F32Mut logits,Qwen4Error *e);
+static Qwen4Status mtp_append(Qwen4GpuForward *f,Qwen4GpuF32 src,size_t offset,const int32_t *tokens,size_t count,Qwen4F32Mut logits,int32_t *want,Qwen4Error *e);
 Qwen4Status qwen4_gpu_mtp(Qwen4GpuForward *f,size_t offset,const int32_t *tokens,size_t count,Qwen4F32Mut logits,Qwen4Error *e) {
     if (!f || (count && !tokens)) return fail(e,QW4_INVALID_ARGUMENT,"MTP arguments");
     if (f->busy) return fail(e,QW4_BUSY,"graph busy");
@@ -1206,14 +1262,33 @@ Qwen4Status qwen4_gpu_mtp(Qwen4GpuForward *f,size_t offset,const int32_t *tokens
     if (!before.valid) return fail(e,QW4_BAD_STATE,"MTP disabled or requires reset");
     if (offset>f->last_count || count>f->last_count-offset || before.next_pos!=f->last_start+offset)
         return fail(e,QW4_BAD_STATE,"MTP requires consecutive last-trunk residual pairs");
-    return mtp_append(f,f->r,offset,tokens,count,logits,e);
+    return mtp_append(f,f->r,offset,tokens,count,logits,NULL,e);
 }
 Qwen4Status qwen4_gpu_mtp_chain(Qwen4GpuForward *f,int32_t token,Qwen4F32Mut logits,Qwen4Error *e) {
     if (!f) return fail(e,QW4_INVALID_ARGUMENT,"MTP arguments");
     if (f->busy) return fail(e,QW4_BUSY,"graph busy");
     if (!qwen4_gpu_mtp_info(f).valid) return fail(e,QW4_BAD_STATE,"MTP disabled or requires reset");
     if (!f->mtp_last_rows) return fail(e,QW4_BAD_STATE,"MTP chain requires a predictor row");
-    return mtp_append(f,f->mtp_r,f->mtp_last_rows-1,&token,1,logits,e);
+    return mtp_append(f,f->mtp_r,f->mtp_last_rows-1,&token,1,logits,NULL,e);
+}
+/* Decode VIII: qwen4_gpu_mtp and qwen4_gpu_mtp_chain with the last row's greedy id from the GPU. */
+Qwen4Status qwen4_gpu_mtp_id(Qwen4GpuForward *f,size_t offset,const int32_t *tokens,size_t count,int32_t *id,Qwen4Error *e) {
+    if (!f || !id || !count || !tokens) return fail(e,QW4_INVALID_ARGUMENT,"MTP arguments");
+    if (!f->gpu_argmax) return fail(e,QW4_UNSUPPORTED,"MTP ids need the GPU argmax");
+    if (f->busy) return fail(e,QW4_BUSY,"graph busy");
+    Qwen4StateInfo before=qwen4_gpu_mtp_info(f);
+    if (!before.valid) return fail(e,QW4_BAD_STATE,"MTP disabled or requires reset");
+    if (offset>f->last_count || count>f->last_count-offset || before.next_pos!=f->last_start+offset)
+        return fail(e,QW4_BAD_STATE,"MTP requires consecutive last-trunk residual pairs");
+    return mtp_append(f,f->r,offset,tokens,count,(Qwen4F32Mut){0},id,e);
+}
+Qwen4Status qwen4_gpu_mtp_chain_id(Qwen4GpuForward *f,int32_t token,int32_t *id,Qwen4Error *e) {
+    if (!f || !id) return fail(e,QW4_INVALID_ARGUMENT,"MTP arguments");
+    if (!f->gpu_argmax) return fail(e,QW4_UNSUPPORTED,"MTP ids need the GPU argmax");
+    if (f->busy) return fail(e,QW4_BUSY,"graph busy");
+    if (!qwen4_gpu_mtp_info(f).valid) return fail(e,QW4_BAD_STATE,"MTP disabled or requires reset");
+    if (!f->mtp_last_rows) return fail(e,QW4_BAD_STATE,"MTP chain requires a predictor row");
+    return mtp_append(f,f->mtp_r,f->mtp_last_rows-1,&token,1,(Qwen4F32Mut){0},id,e);
 }
 Qwen4Status qwen4_gpu_mtp_rewind(Qwen4GpuForward *f,uint64_t position,Qwen4Error *e) {
     if (!f) return fail(e,QW4_INVALID_ARGUMENT,"null graph");
@@ -1224,14 +1299,15 @@ Qwen4Status qwen4_gpu_mtp_rewind(Qwen4GpuForward *f,uint64_t position,Qwen4Error
     TRY(qw4g_session_rewind(f->mtp_session,f->config,info.key.epoch,position,e));
     f->mtp_last_rows=0; return fail(e,QW4_OK,NULL);
 }
-static Qwen4Status mtp_append(Qwen4GpuForward *f,Qwen4GpuF32 src,size_t offset,const int32_t *tokens,size_t count,Qwen4F32Mut logits,Qwen4Error *e) {
+static Qwen4Status mtp_append(Qwen4GpuForward *f,Qwen4GpuF32 src,size_t offset,const int32_t *tokens,size_t count,Qwen4F32Mut logits,int32_t *want,Qwen4Error *e) {
     Qwen4StateInfo before=qwen4_gpu_mtp_info(f);
     if (count>f->capacity-before.next_pos) return fail(e,QW4_CAPACITY,"MTP capacity");
-    TRY(qw4c_view(qw4c_ro(logits),e));
+    if (want) logits=(Qwen4F32Mut){.rank=2,.dim={1,f->c.vocab_size},.stride_bytes={(size_t)f->c.vocab_size*4,4}};   /* no host row */
+    else TRY(qw4c_view(qw4c_ro(logits),e));
     if (logits.rank!=2 || logits.dim[0]>count || logits.dim[0]>f->max_logits_rows || logits.dim[1]!=f->c.vocab_size ||
         logits.stride_bytes[0]!=(size_t)f->c.vocab_size*4) return fail(e,QW4_SHAPE,"dense bounded MTP logits required");
     for (size_t j=0;j<count;j++) if (tokens[j]<0 || (uint32_t)tokens[j]>=f->c.vocab_size) return fail(e,QW4_RANGE,"MTP token outside vocabulary");
-    size_t bytes=qw4c_span(qw4c_ro(logits));
+    size_t bytes=want ? 0 : qw4c_span(qw4c_ro(logits));
     if (bytes) {
         for (id<MTLBuffer> b in (__bridge NSArray *)f->buffers)
             if (qw4c_overlap(logits.data,bytes,b.contents,b.length)) return fail(e,QW4_INVALID_ARGUMENT,"MTP logits alias storage");
@@ -1246,7 +1322,7 @@ static Qwen4Status mtp_append(Qwen4GpuForward *f,Qwen4GpuF32 src,size_t offset,c
     Qwen4GpuTicket ticket; Qwen4GpuCommand cmd; bool begun=false,submitted=false;
     Qwen4Status rc=qwen4_gpu_session_begin(f->mtp_session,f->config,before.next_pos,count,&ticket,&cmd,e); begun=!rc;
     if (!rc) rc=claim(f,f->mtp_session,&ticket,e);
-    if (!rc) rc=mtp_run(f,cmd,src,offset,count,logits.dim[0],(uint32_t)before.next_pos,e);
+    if (!rc) rc=mtp_run(f,cmd,src,offset,count,logits.dim[0],(uint32_t)before.next_pos,want!=NULL,e);
     if (!rc) { rc=qwen4_gpu_session_submit(f->mtp_session,&ticket,e); submitted=!rc; }
     double wait=clock_s(); f->stats.encode_s=wait-start;
     if (submitted) rc=qwen4_gpu_session_finish(f->mtp_session,&ticket,e);
@@ -1254,6 +1330,15 @@ static Qwen4Status mtp_append(Qwen4GpuForward *f,Qwen4GpuF32 src,size_t offset,c
     f->stats.wait_s=clock_s()-wait;
     if (submitted) f->stats.gpu_s=qwen4_gpu_session_seconds(f->mtp_session);
     if (rc) { f->valid=false; f->mtp_last_rows=0; }
+    else if (want) { f->mtp_last_rows=count; *want=*(int32_t *)contents(f->argmax_id); }
+    else if (f->draft_head.binding) {   /* the scored prefix; the rest can never be proposed */
+        f->mtp_last_rows=count;
+        const size_t n=f->draft_vocab, v=f->c.vocab_size;
+        for (size_t j=0;j<logits.dim[0];j++) {
+            float *row=logits.data+j*v; memcpy(row,(const float *)contents(f->logits)+j*v,n*4);
+            for (size_t i=n;i<v;i++) row[i]=-FLT_MAX;   /* finite: the runner checks every logit */
+        }
+    }
     else { f->mtp_last_rows=count; if (bytes) memcpy(logits.data,contents(f->logits),bytes); }
     f->busy=false; return rc ? rc : fail(e,QW4_OK,NULL);
 }

@@ -1,0 +1,11 @@
+variant,model,prompt,tok_s,accepted,proposed,ids_sha
+before (logits rows read back),qwen4-35b-q4,prose,55.01,45,86,312144cc6f5b
+before (logits rows read back),qwen4-35b-q4,code,70.62,67,75,5c861dc3049e
+before (logits rows read back),qwen3.8-q2,prose,35.77,51,87,009f8a98ed18
+before (logits rows read back),qwen3.8-q2,code,42.49,73,93,47ae9c4efb2e
+after (GPU ids),qwen4-35b-q4,prose,57.07,45,86,312144cc6f5b
+after (GPU ids),qwen4-35b-q4,code,72.34,67,75,5c861dc3049e
+after (GPU ids),qwen4-35b-q4,count,77.33,78,84,782e69d3d816
+after (GPU ids),qwen3.8-q2,prose,36.58,51,87,009f8a98ed18
+after (GPU ids),qwen3.8-q2,code,43.03,73,93,47ae9c4efb2e
+after (GPU ids),qwen3.8-q2,count,52.96,95,95,782e69d3d816

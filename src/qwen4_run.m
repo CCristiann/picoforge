@@ -134,7 +134,11 @@ static void append(QW4Run *r,const int32_t *ids,size_t n,const char *phase,int32
  * and the per-token predictor catch-up (0.03), all in decode appends. Priors
  * start optimistic so drafting is tried. */
 void qw4_policy_init(QW4Policy *p,const char *value,const char *costs) {
-    *p=(QW4Policy){.fixed=-1,.cost={0,1,1.27,1.56,1.91},.delta=0.095,.mu=0.03,.alpha={0.9,0.9,0.9}};
+    /* Decode VIII: costs measured again on 2026-12-10 (bench/qwen4-35b/mtp_policy_20261210): an n-row
+     * verify against one decode token, Qwen4-35B 1.30 / 1.69 / 2.10, Qwen3.8 Q2 1.29 / 1.73 / 2.18;
+     * a draft 0.08-0.10 (prefix head), keeping the predictor aligned 0.04-0.05. The old costs (1.27 /
+     * 1.56 / 1.91, measured on 2026-11-03 when one decode token was slower) chose too many drafts. */
+    *p=(QW4Policy){.fixed=-1,.cost={0,1,1.30,1.71,2.14},.delta=0.09,.mu=0.045,.alpha={0.9,0.9,0.9}};
     if (value && *value && strcmp(value,"auto")) p->fixed=(int)number(value,0,QWEN4_VERIFY_ROWS-1,"--mtp-draft");
     if (costs && *costs) {
         double v[5]={0,0,0,0,p->mu}; char tail; int n=sscanf(costs,"%lf,%lf,%lf,%lf,%lf%c",v,v+1,v+2,v+3,v+4,&tail);
@@ -143,14 +147,19 @@ void qw4_policy_init(QW4Policy *p,const char *value,const char *costs) {
         p->cost[2]=v[0]; p->cost[3]=v[1]; p->cost[4]=v[2]; p->delta=v[3]; p->mu=v[4];
     }
 }
-/* k maximizing (1 + sum_j prod_{i<=j} alpha_i) / (cost[1+k] + mu + k*delta); ties keep the smaller k. */
+/* k maximizing (1 + sum_j prod_{i<=j} alpha_i) / (cost[1+k] + mu + k*delta); ties keep the smaller k.
+ * Decode VIII: at least one draft while the first is accepted at least QW4_POLICY_FLOOR of the time.
+ * Break-even is ~0.37, but k = 0 still pays the predictor and learns alpha only from a probe every
+ * 8 tokens, so a dip of the average stuck there: Qwen4 prose chose k = 0 in 11 of 86 cycles. */
+#define QW4_POLICY_FLOOR 0.25
 size_t qw4_policy_choose(const QW4Policy *p,size_t kmax) {
     if (p->fixed>=0) return MIN((size_t)p->fixed,kmax);
     size_t best=0; double best_v=1/(p->cost[1]+p->mu),tokens=1,chain=1;
+    const size_t floor=kmax && p->alpha[0]>=QW4_POLICY_FLOOR ? 1 : 0;
     for (size_t k=1;k<=kmax;k++) {
         chain*=p->alpha[k-1]; tokens+=chain;
         double v=tokens/(p->cost[k+1]+p->mu+(double)k*p->delta);
-        if (v>best_v*(1+1e-9)) { best=k; best_v=v; }
+        if (v>best_v*(1+1e-9) || k==floor) { best=k; best_v=v; }
     }
     return best;
 }
@@ -214,7 +223,8 @@ static void turn(QW4Run *r,const int32_t *tokens,size_t count,QW4TurnOptions o,i
      * keep the accepted prefix (no replay) and emit it. k=0 is an ordinary append;
      * the predictor still advances so later cycles can draft. */
     QW4Policy *pol=&r->policy; const uint32_t vocab=c->vocab_size;
-    bool have_id=use_id; size_t pend_off=residual_offset,pend_n=0; int32_t pend[QWEN4_VERIFY_ROWS],probe=-1;
+    bool have_id=use_id; size_t pend_off=residual_offset,pend_n=0; int32_t pend[QWEN4_VERIFY_ROWS],probe=-1,draft0=-1;
+    const bool gpu_ids=use_id && qwen4_gpu_forward_has_argmax(graph);   /* Decode VIII: drafts and verifies as ids */
     uint64_t mtp_done=r->mtp ? qwen4_gpu_mtp_info(graph).next_pos : 0;
     double step_mark=qw4_now();
     for (uint32_t step=0;step<MAX(o.max_new,1u) && !qw4_stopped;step++) {
@@ -247,10 +257,12 @@ static void turn(QW4Run *r,const int32_t *tokens,size_t count,QW4TurnOptions o,i
             int32_t pairs[QWEN4_VERIFY_ROWS+1]; memcpy(pairs,pend,pend_n*sizeof *pend); pairs[pend_n]=id;
             Qwen4F32Mut row=*y; row.dim[0]=k || probing ? 1 : 0; double part=qw4_now();
             qw4_check(qwen4_gpu_mtp_rewind(graph,mtp_done,&e),&e);
-            qw4_check(qwen4_gpu_mtp(graph,pend_off,pairs,pend_n+1,row,&e),&e);
+            /* Decode VIII: greedy drafts and verifies read back ids, not logits rows */
+            if (gpu_ids && row.dim[0]) qw4_check(qwen4_gpu_mtp_id(graph,pend_off,pairs,pend_n+1,&draft0,&e),&e);
+            else { qw4_check(qwen4_gpu_mtp(graph,pend_off,pairs,pend_n+1,row,&e),&e); if (row.dim[0]) draft0=greedy(logits,vocab); }
             t->draft_s+=qw4_now()-part; accumulate(&t->mtp,graph);
             pend_n=0; mtp_done=qwen4_gpu_mtp_info(graph).next_pos;
-            if (probing) { probe=greedy(logits,vocab); pol->idle=0; }
+            if (probing) { probe=draft0; pol->idle=0; }
             if (qw4_stopped) break;
         }
         t->depth[k]++;
@@ -259,9 +271,10 @@ static void turn(QW4Run *r,const int32_t *tokens,size_t count,QW4TurnOptions o,i
             t->target_appends++; pend_off=0; continue;
         }
         int32_t d[QWEN4_VERIFY_ROWS]; size_t nd=0; double part=qw4_now();
-        d[nd++]=greedy(logits,vocab);
+        d[nd++]=draft0;
         while (nd<k && !qwen4_token_is_stop(r->tok,d[nd-1])) {
             Qwen4F32Mut row=*y; row.dim[0]=1;
+            if (gpu_ids) { qw4_check(qwen4_gpu_mtp_chain_id(graph,d[nd-1],&d[nd],&e),&e); accumulate(&t->mtp,graph); nd++; continue; }
             qw4_check(qwen4_gpu_mtp_chain(graph,d[nd-1],row,&e),&e); accumulate(&t->mtp,graph);
             d[nd++]=greedy(logits,vocab);
         }
@@ -270,14 +283,18 @@ static void turn(QW4Run *r,const int32_t *tokens,size_t count,QW4TurnOptions o,i
         size_t live=nd; bool stop_draft=qwen4_token_is_stop(r->tok,d[nd-1]); if (stop_draft) live=nd-1;
         int32_t rows_ids[QWEN4_VERIFY_ROWS]={id}; memcpy(rows_ids+1,d,live*sizeof *d);
         size_t rows=1+live; y->dim[0]=rows; part=qw4_now();
+        int32_t ids[QWEN4_VERIFY_ROWS]; bool verify_ids=gpu_ids && rows>1;
         if (rows>1) {
             qw4_profile_begin_append(r->profile,"decode",at);
-            qw4_check(qwen4_gpu_forward_verify(graph,rows_ids,rows,*y,&e),&e); accumulate(&t->decode,graph);
+            if (verify_ids) qw4_check(qwen4_gpu_forward_verify_ids(graph,rows_ids,rows,ids,&e),&e);
+            else qw4_check(qwen4_gpu_forward_verify(graph,rows_ids,rows,*y,&e),&e);
+            accumulate(&t->decode,graph);
         } else append(r,rows_ids,1,"decode",NULL,&t->decode);
         y->dim[0]=1; t->verify_s+=qw4_now()-part; t->verified_tokens+=rows; t->target_appends++;
-        /* Exact for sampling too (qwen4_sample.h): draw from each row, keep while it equals the draft. */
-        size_t m=0; int32_t target=pick(r,logits,vocab);
-        while (m<live && target==d[m]) { m++; target=pick(r,logits+m*vocab,vocab); }
+        /* Exact for sampling too (qwen4_sample.h): draw from each row, keep while it equals the draft.
+         * Greedy: the GPU's per-row argmax, greedy() bit for bit. */
+        size_t m=0; int32_t target=verify_ids ? ids[0] : pick(r,logits,vocab);
+        while (m<live && target==d[m]) { m++; target=verify_ids ? ids[m] : pick(r,logits+m*vocab,vocab); }
         bool stop_ok=stop_draft && m==live && target==d[live];
         for (size_t j=0;j<nd && j<=m;j++) {   /* each draft whose predecessors were all accepted */
             bool ok=j<m || (j==live && stop_ok);

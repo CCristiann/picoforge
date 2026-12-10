@@ -14,7 +14,9 @@
 /* R5.1b: pool[m] are the expert-pool regions (gate, up, down) as no-copy buffers, listed after
  * the file views as buffer ids view_count+m; streamed[] are the virtual bindings of the streamed
  * expert tensors into them (slot s of a tensor at s * expert bytes). */
-struct GpuWeightStore { GgufPlan plan; void **buffers; void *device; void *pool[3]; GgufBinding *streamed; uint32_t slots; };
+enum { GPU_WEIGHTS_PREFIX_MAX = 4 };
+struct GpuWeightStore { GgufPlan plan; void **buffers; void *device; void *pool[3]; GgufBinding *streamed; uint32_t slots;
+                        GgufBinding prefix[GPU_WEIGHTS_PREFIX_MAX]; size_t prefix_count; };
 static _Atomic size_t live_mapped_bytes;
 
 size_t gpu_weights_live_mapped_bytes(void) { return atomic_load(&live_mapped_bytes); }
@@ -91,6 +93,27 @@ void gpu_weights_attach_pool(GpuWeightStore *s, void *const region[3], const siz
     }
     s->slots = slots;
 }
+/* Decode VIII: the first `rows` rows of a resident 2-D tensor (GGUF shape [k, n]: rows of k
+ * elements, n of them, each row_bytes = bytes / n) as a binding of its own, in the same buffer at
+ * the same offset; the MTP drafts read a prefix of the LM head through it. The record lives in the
+ * store (a short append-only list), so qwen4_weights_cpu_span accepts it like a catalog entry. The
+ * same tensor and rows return the same record. NULL: not a live resident 2-D tensor, rows not in
+ * [1, n), or the list is full. */
+const GgufBinding *gpu_weights_prefix(const GpuWeightStore *cs, const GgufBinding *b, size_t rows) {
+    GpuWeightStore *s = (GpuWeightStore *)cs;   /* the list is bookkeeping, the weights stay read-only */
+    bool live = false;
+    for (size_t i = 0; s && b && i < s->plan.weight_count; i++) if (b == &s->plan.weights[i]) live = true;
+    if (!live || b->tensor.rank != 2 || !rows || rows >= b->tensor.shape[1] || b->tensor.bytes % b->tensor.shape[1])
+        return NULL;
+    const size_t row_bytes = b->tensor.bytes / b->tensor.shape[1];
+    for (size_t i = 0; i < s->prefix_count; i++)
+        if (!strcmp(s->prefix[i].tensor.name, b->tensor.name) && s->prefix[i].tensor.shape[1] == rows) return &s->prefix[i];
+    if (s->prefix_count == GPU_WEIGHTS_PREFIX_MAX) return NULL;
+    GgufBinding *p = &s->prefix[s->prefix_count++];
+    *p = *b;
+    p->tensor.shape[1] = rows; p->tensor.bytes = rows * row_bytes;
+    return p;
+}
 const GgufBinding *gpu_weights_streamed(const GpuWeightStore *s, const char *name) {
     for (size_t i = 0; s->streamed && i < s->plan.streamed_count; i++)
         if (!strcmp(s->streamed[i].tensor.name, name)) return &s->streamed[i];
@@ -130,6 +153,8 @@ Qwen4Status qwen4_weights_cpu_span(const GpuWeightStore *s,
             if (b == &s->plan.weights[i]) { found = true; break; }
         for (size_t i = 0; s->streamed && !found && i < s->plan.streamed_count; i++)
             if (b == &s->streamed[i]) found = true;   /* R5.1b: a virtual binding into the expert pool */
+        for (size_t i = 0; !found && i < s->prefix_count; i++)
+            if (b == &s->prefix[i]) found = true;     /* Decode VIII: a row prefix of a resident tensor */
         if (!found) status = QW4_OWNER;
         else if (b->buffer_id >= s->plan.view_count && b->buffer_id < s->plan.view_count + 3 && s->pool[0]) {
             id<MTLBuffer> pool = (__bridge id<MTLBuffer>)s->pool[b->buffer_id - s->plan.view_count];

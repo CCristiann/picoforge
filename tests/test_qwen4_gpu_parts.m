@@ -350,7 +350,7 @@ static void check_qsa(uint32_t layer, size_t total, size_t chunk, uint32_t budge
         qw4d_last_query(work,&cq,&cg,&ci,&cs,&ci_ids);
         size_t end=start+n,blocks=end/c.ratio,selected=MIN(blocks,c.token_budget/c.ratio)*c.ratio+end%c.ratio;
         /* R3.3: a batched append keeps per-token scores and ids; the last token's rows are checked */
-        const bool batched=n>=QW4D_BATCH_MIN_TOKENS;
+        const bool batched=qw4d_layer_batched(dg,&c,(uint32_t)start,(uint32_t)n,&l);
         const float *last_scores=batched ? (float *)bsc.contents+(n-1)*(cap/c.ratio) : (float *)sc.contents;
         const uint32_t *last_ids=batched ? (uint32_t *)bid.contents+(n-1)*(c.token_budget+c.ratio-1) : (uint32_t *)ids.contents;
         const float *got[]={bo.contents,(float *)qr.contents+(n-1)*h*d,(float *)gt.contents+(n-1)*h*d,

@@ -65,6 +65,8 @@ greedily.
 | `PICOFORGE_KV_CACHE` | Folder for server checkpoints. |
 | `PICOFORGE_PREFILL_PRECISION` | `fp32` or `half`. Same as `--prefill-precision`, read by every program. |
 | `PICOFORGE_NGRAM_ADVISE` | `0` disables the read-ahead advice for Qwen's n-gram table. On by default. |
+| `PICOFORGE_MTP_DRAFT` | MTP drafts per verify for Qwen: `auto` (default), or 0 to 3. |
+| `PICOFORGE_MTP_VOCAB` | Rows of the LM head that score an MTP draft. Default 131072, 0 for all. The output does not change, only how many drafts are accepted. |
 | `PICOFORGE_INK2_DRAFT` | DSpark for Inkling: `auto`, or 0 to 7. |
 | `PICOFORGE_INK2_DENSE8` | `1` rounds Inkling's dense weights to 8 bits at load. A model change, off by default. |
 | `PICOFORGE_INK2_CHUNK` | Tokens in one Inkling prefill block. Default 2048. |

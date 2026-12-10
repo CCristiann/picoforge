@@ -18,7 +18,7 @@ int main(int argc, char **argv) {
     Gguf g = {0};
     GgufTensor fixture[] = {
         {.name="first", .type=0, .rank=1, .shape={page/4}, .file_offset=page+32, .bytes=page},
-        {.name="second", .type=0, .rank=1, .shape={page/2}, .file_offset=3*page, .bytes=2*page},
+        {.name="second", .type=0, .rank=2, .shape={page/8, 4}, .file_offset=3*page, .bytes=2*page},
         {.name="per_layer_token_embd.weight", .type=30, .rank=2, .shape={8,page/8}, .file_offset=5*page, .bytes=2*page},
         {.name="third", .type=0, .rank=1, .shape={page/4}, .file_offset=7*page, .bytes=page}
     };
@@ -96,6 +96,21 @@ int main(int argc, char **argv) {
             [encoder dispatchThreads:MTLSizeMake(3,1,1) threadsPerThreadgroup:MTLSizeMake(3,1,1)];
         }
         [encoder endEncoding];
+        if (!real) { /* Decode VIII: a row prefix of a 2-D tensor is a live record over the same bytes */
+            const GgufBinding *whole = gpu_weights_find(store, "second"), *first = &plan->weights[0];
+            const GgufBinding *half = gpu_weights_prefix(store, whole, 2);
+            assert(half && half->tensor.shape[1] == 2 && half->tensor.bytes == page && half->offset == whole->offset);
+            assert(gpu_weights_prefix(store, whole, 2) == half);   /* the same record again */
+            assert(!gpu_weights_prefix(store, whole, 0) && !gpu_weights_prefix(store, whole, 4));
+            assert(!gpu_weights_prefix(store, first, 1));           /* rank 1 */
+            Qwen4CpuSpan all, part;
+            assert(qwen4_weights_cpu_span(store, whole, &all, NULL) == QW4_OK);
+            assert(qwen4_weights_cpu_span(store, half, &part, NULL) == QW4_OK);
+            assert(part.data == all.data && part.bytes == page);
+            GgufBinding forged = *half;
+            assert(qwen4_weights_cpu_span(store, &forged, &part, NULL) == QW4_OWNER);
+            assert(!gpu_weights_prefix(store, &forged, 1));
+        }
         size_t mapped = gpu_weights_live_mapped_bytes() - initial_maps;
         size_t allocated = dev.currentAllocatedSize;
         if (real) gguf_close(&g); else assert(close(g.fd) == 0);

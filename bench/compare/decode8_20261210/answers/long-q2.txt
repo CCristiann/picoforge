@@ -1,0 +1,2 @@
+*   **Project Evolution & Archive:** The project transitioned from a custom Qwen3 engine (Phases 0–4, including speculative decoding and MoE optimizations) to focusing on Qwen3.8-Flash-Next; the original Qwen3 code was archived in November 2026, with its measurement protocols and benchmarks preserved for reference.
+*   **Model Selection Strategy:** Qwen3.8-Flash-Next was chosen for a 64 GiB Mac environment, utilizing a DwarfStar Q2 quantization that keeps 41.73 GiB of main weights resident while selectively reading
