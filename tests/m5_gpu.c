@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
     const M5Config *c = &m.c;
     M5Gpu *g;
     double t0 = now();
-    if (m5_gpu_open(&g, &m, argv[2], 2048, slots, err, sizeof err)) { fprintf(stderr, "%s\n", err); return 1; }
+    if (m5_gpu_open(&g, &m, argv[2], n + new_tokens + 16, slots, err, sizeof err)) { fprintf(stderr, "%s\n", err); return 1; }
     fprintf(stderr, "open %.2f s\n", now() - t0);
     float *logits = malloc((size_t)c->vocab * sizeof(float));
     float *trace = malloc((size_t)c->blocks * c->streams * c->hidden * sizeof(float));
