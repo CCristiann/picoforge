@@ -18,7 +18,8 @@ typedef struct { uint64_t hits, misses, evictions, bytes_read, acquire_ns; } M5P
 M5Pool *m5_pool_create(int fd, const uint64_t *offsets, uint32_t layers, uint32_t experts,
                        const size_t bytes[2], uint32_t slots);
 void m5_pool_destroy(M5Pool *);
-/* Makes the n experts of `layer` resident and pins them; slots[i] is where experts[i] lives.
+/* Makes the n experts of `layer` resident and pins them; slots[i] is where experts[i] lives
+ * (n is at most the slot count).
  * Returns 0, or -1 when no slot can be freed or a read fails (nothing stays pinned). */
 int m5_pool_acquire(M5Pool *, uint32_t layer, const int32_t *experts, size_t n, uint32_t *slots);
 void m5_pool_release(M5Pool *, const uint32_t *slots, size_t n);

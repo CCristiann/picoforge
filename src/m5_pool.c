@@ -92,9 +92,9 @@ static void read_one(void *ctx, size_t i) {
 int m5_pool_acquire(M5Pool *p, uint32_t layer, const int32_t *experts, size_t n, uint32_t *slots) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    uint32_t miss_slot[64], miss_expert[64];
+    uint32_t *miss_slot = malloc((n ? n : 1) * sizeof(uint32_t)), *miss_expert = malloc((n ? n : 1) * sizeof(uint32_t));
     size_t misses = 0, pinned = 0;
-    if (n > 64) return -1;
+    if (!miss_slot || !miss_expert) { free(miss_slot); free(miss_expert); return -1; }
     for (size_t i = 0; i < n; i++) {
         const uint32_t e = (uint32_t)experts[i], key = layer * p->experts + e;
         uint32_t s = p->where[key];
@@ -127,9 +127,11 @@ int m5_pool_acquire(M5Pool *p, uint32_t layer, const int32_t *experts, size_t n,
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     p->stats.acquire_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+    free(miss_slot); free(miss_expert);
     return 0;
 fail:
     m5_pool_release(p, slots, pinned);
+    free(miss_slot); free(miss_expert);
     return -1;
 }
 

@@ -18,6 +18,9 @@ void m5_gpu_close(M5Gpu *g);
 /* Decodes `token` at the next position. logits (vocab floats) and trace ([blocks, streams, hidden])
  * may be NULL; greedy receives the argmax. Returns 0, or -1 (error text in err). */
 int m5_gpu_token(M5Gpu *g, int32_t token, float *logits, float *trace, int32_t *greedy, char *err, size_t cap);
+/* Decodes n prompt tokens in commands of up to 128 (dense products as GEMMs, routed experts grouped
+ * so each is read once per command); logits and greedy as for the last token of m5_gpu_token. */
+int m5_gpu_prefill(M5Gpu *g, const int32_t *tokens, uint32_t n, float *logits, int32_t *greedy, char *err, size_t cap);
 void m5_gpu_reset(M5Gpu *g);
 uint32_t m5_gpu_pos(const M5Gpu *g);
 M5PoolStats m5_gpu_pool_stats(const M5Gpu *g);

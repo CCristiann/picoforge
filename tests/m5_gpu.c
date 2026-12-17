@@ -43,13 +43,18 @@ int main(int argc, char **argv) {
     float *trace = malloc((size_t)c->blocks * c->streams * c->hidden * sizeof(float));
     int32_t next = 0;
     t0 = now();
-    for (uint32_t t = 0; t < n; t++) {
-        const int last = t + 1 == n;
-        if (m5_gpu_token(g, ids[t], last ? logits : NULL, last ? trace : NULL, &next, err, sizeof err)) {
-            fprintf(stderr, "%s\n", err); return 1;
+    if (getenv("M5_TOKEN_BY_TOKEN")) {                /* the decode kernels, with the per-block trace */
+        for (uint32_t t = 0; t < n; t++) {
+            const int last = t + 1 == n;
+            if (m5_gpu_token(g, ids[t], last ? logits : NULL, last ? trace : NULL, &next, err, sizeof err)) {
+                fprintf(stderr, "%s\n", err); return 1;
+            }
         }
+    } else if (m5_gpu_prefill(g, ids, n, logits, &next, err, sizeof err)) {
+        fprintf(stderr, "%s\n", err); return 1;
     }
-    fprintf(stderr, "prompt %u tokens %.2f s\n", n, now() - t0);
+    const double pre = now() - t0;
+    fprintf(stderr, "prompt %u tokens %.2f s (%.1f tok/s)\n", n, pre, n / pre);
     save(argv[4], "logits.f32", logits, (size_t)c->vocab * sizeof(float));
     save(argv[4], "trace.f32", trace, (size_t)c->blocks * c->streams * c->hidden * sizeof(float));
     printf("greedy:");
