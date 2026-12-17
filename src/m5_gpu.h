@@ -21,5 +21,6 @@ int m5_gpu_token(M5Gpu *g, int32_t token, float *logits, float *trace, int32_t *
 void m5_gpu_reset(M5Gpu *g);
 uint32_t m5_gpu_pos(const M5Gpu *g);
 M5PoolStats m5_gpu_pool_stats(const M5Gpu *g);
+uint32_t m5_gpu_pool_slots(const M5Gpu *g);
 double m5_gpu_last_seconds(const M5Gpu *g);   /* GPU time of the last token */
 #endif

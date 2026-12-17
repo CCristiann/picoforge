@@ -248,6 +248,7 @@ void m5_gpu_reset(M5Gpu *g) {
 
 uint32_t m5_gpu_pos(const M5Gpu *g) { return g->pos; }
 M5PoolStats m5_gpu_pool_stats(const M5Gpu *g) { return m5_pool_stats(g->pool); }
+uint32_t m5_gpu_pool_slots(const M5Gpu *g) { return m5_pool_slots(g->pool); }
 double m5_gpu_last_seconds(const M5Gpu *g) { return g->last_seconds; }
 
 /* ---------------------------------------------------------------- encoding helpers */
