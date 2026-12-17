@@ -1,0 +1,434 @@
+/* Mistral 5 Nano (nemochonk) decode kernels, one token per command. Every kernel is the GPU form
+ * of one operation of src/m5_cpu.c and is checked against it (principle 2); sums may be reordered
+ * (simdgroup reductions), the tolerance is measured on the logits.
+ *
+ * Formats: Q8_0 (34-byte blocks: fp16 d, 32 int8), MXFP4 (17-byte blocks: E8M0 exponent, 16 bytes
+ * of E2M1 codes, column j in the low nibble of byte j and 16 + j in the high one), F32. */
+#include <metal_stdlib>
+using namespace metal;
+
+constant float M5_E2M1[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                              -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+
+static inline float m5_half(device const uchar *p) {
+    return float(as_type<half>(ushort(uint(p[0]) | (uint(p[1]) << 8))));
+}
+
+static inline float m5_e8m0(uint e) {           /* 2^(e-127); e = 0 is subnormal (flushed), 255 NaN */
+    return e == 0 ? 0.0f : e == 255 ? NAN : as_type<float>(e << 23);
+}
+
+static inline float m5_sq_relu(float x, float limit) {
+    if (limit > 0.0f) x = limit * precise::tanh(x / limit);
+    return x > 0.0f ? x * x : 0.0f;
+}
+
+static inline float m5_silu(float x) { return x / (1.0f + precise::exp(-x)); }
+static inline float m5_sigmoid(float x) { return 1.0f / (1.0f + precise::exp(-x)); }
+
+/* ------------------------------------------------------------------ dense products */
+
+struct MvArgs { uint rows, cols, act, accumulate; float clamp; };
+
+/* One Q8_0 block of 32 columns dotted with x (FP32): lane-local. */
+static inline float q8_block(device const uchar *b, device const float *x) {
+    const float d = m5_half(b);
+    device const packed_char4 *q = (device const packed_char4 *)(b + 2);
+    device const float4 *xv = (device const float4 *)x;
+    float s = 0.0f;
+    for (uint i = 0; i < 8; i++) s += dot(float4(char4(q[i])), xv[i]);
+    return s * d;
+}
+
+/* y[r] (+)= act(W[r] . x), W in Q8_0. A simdgroup takes two rows; lane l takes blocks l, l+32, ... */
+kernel void m5_mv_q8(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                     device float *y [[buffer(2)]], constant MvArgs &a [[buffer(3)]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint tg [[threadgroup_position_in_grid]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint r0 = (tg * sgs + sg) * 2;
+    if (r0 >= a.rows) return;
+    const uint nb = a.cols / 32;
+    const bool two = r0 + 1 < a.rows;
+    device const uchar *w0 = w + ulong(r0) * nb * 34, *w1 = w0 + ulong(nb) * 34;
+    float s0 = 0.0f, s1 = 0.0f;
+    for (uint b = lane; b < nb; b += 32) {
+        s0 += q8_block(w0 + ulong(b) * 34, x + b * 32);
+        if (two) s1 += q8_block(w1 + ulong(b) * 34, x + b * 32);
+    }
+    s0 = simd_sum(s0);
+    s1 = simd_sum(s1);
+    if (lane == 0) {
+        if (a.act == 1) { s0 = m5_sq_relu(s0, a.clamp); s1 = m5_sq_relu(s1, a.clamp); }
+        if (a.accumulate) { y[r0] += s0; if (two) y[r0 + 1] += s1; }
+        else { y[r0] = s0; if (two) y[r0 + 1] = s1; }
+    }
+}
+
+/* y[r] = W[r] . x, W in F32 (router, decay, beta, indexer weights). */
+kernel void m5_mv_f32(device const float *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                      device float *y [[buffer(2)]], constant MvArgs &a [[buffer(3)]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                      uint tg [[threadgroup_position_in_grid]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint r = tg * sgs + sg;
+    if (r >= a.rows) return;
+    device const float4 *row = (device const float4 *)(w + ulong(r) * a.cols);
+    device const float4 *xv = (device const float4 *)x;
+    float s = 0.0f;
+    for (uint i = lane; i < a.cols / 4; i += 32) s += dot(row[i], xv[i]);
+    s = simd_sum(s);
+    if (lane == 0) y[r] = s;
+}
+
+/* ------------------------------------------------------------------ embedding, residual streams */
+
+struct VecArgs { uint n, streams; float eps; uint pad; };
+
+kernel void m5_embed(device const uchar *table [[buffer(0)]], device const int *token [[buffer(1)]],
+                     device float *streams [[buffer(2)]], constant VecArgs &a [[buffer(3)]],
+                     uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) return;
+    device const uchar *b = table + (ulong(token[0]) * (a.n / 32) + i / 32) * 34;
+    const float v = m5_half(b) * float(as_type<char>(b[2 + i % 32]));
+    for (uint s = 0; s < a.streams; s++) streams[s * a.n + i] = v;
+}
+
+/* out = rms(sum_s read[s] stream[s]) * norm, for up to two (read, norm, out) triples at once:
+ * one threadgroup of 1024 threads. */
+static inline float tg_sum(float v, threadgroup float *tmp, uint t, uint n_sg) {
+    v = simd_sum(v);
+    if (t % 32 == 0) tmp[t / 32] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.0f;
+    for (uint i = 0; i < n_sg; i++) s += tmp[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return s;
+}
+
+kernel void m5_read(device const float *streams [[buffer(0)]], device const float *read [[buffer(1)]],
+                    device const float *norm [[buffer(2)]], device float *out [[buffer(3)]],
+                    device const float *read2 [[buffer(4)]], device const float *norm2 [[buffer(5)]],
+                    device float *out2 [[buffer(6)]], constant VecArgs &a [[buffer(7)]],
+                    uint t [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32];
+    const bool second = a.pad != 0;
+    float ss = 0.0f, ss2 = 0.0f;
+    for (uint i = t; i < a.n; i += nt) {
+        float v = 0.0f, v2 = 0.0f;
+        for (uint s = 0; s < a.streams; s++) {
+            const float x = streams[s * a.n + i];
+            v += x * read[s];
+            if (second) v2 += x * read2[s];
+        }
+        out[i] = v;
+        ss += v * v;
+        if (second) { out2[i] = v2; ss2 += v2 * v2; }
+    }
+    ss = tg_sum(ss, tmp, t, nt / 32);
+    ss2 = second ? tg_sum(ss2, tmp, t, nt / 32) : 0.0f;
+    const float inv = 1.0f / precise::sqrt(ss / float(a.n) + a.eps);
+    const float inv2 = second ? 1.0f / precise::sqrt(ss2 / float(a.n) + a.eps) : 0.0f;
+    for (uint i = t; i < a.n; i += nt) {
+        out[i] = out[i] * inv * norm[i];
+        if (second) out2[i] = out2[i] * inv2 * norm2[i];
+    }
+}
+
+/* stream[s] = stream[s] * retain[s] + update * write[s] */
+kernel void m5_write(device float *streams [[buffer(0)]], device const float *retain [[buffer(1)]],
+                     device const float *write [[buffer(2)]], device const float *update [[buffer(3)]],
+                     constant VecArgs &a [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) return;
+    const float u = update[i];
+    for (uint s = 0; s < a.streams; s++) streams[s * a.n + i] = streams[s * a.n + i] * retain[s] + u * write[s];
+}
+
+/* ------------------------------------------------------------------ Gated DeltaProduct */
+
+struct GdpArgs { uint heads, dk, dv, steps, taps, channels; float eps; uint pad; };
+
+/* Causal depthwise convolution of the projected q, k, v (tap taps-1 = this token), SiLU, and the
+ * shift of the window. window [taps-1, channels]. */
+kernel void m5_gdp_conv(device const float *cur [[buffer(0)]], device float *window [[buffer(1)]],
+                        device const float *w [[buffer(2)]], device float *mixed [[buffer(3)]],
+                        constant GdpArgs &a [[buffer(4)]], uint ch [[thread_position_in_grid]]) {
+    if (ch >= a.channels) return;
+    float acc = 0.0f;
+    for (uint j = 0; j + 1 < a.taps; j++) acc += window[j * a.channels + ch] * w[ch * a.taps + j];
+    acc += cur[ch] * w[ch * a.taps + a.taps - 1];
+    mixed[ch] = m5_silu(acc);
+    for (uint j = 0; j + 2 < a.taps; j++) window[j * a.channels + ch] = window[(j + 1) * a.channels + ch];
+    window[(a.taps - 2) * a.channels + ch] = cur[ch];
+}
+
+/* L2 normalisation of q (heads vectors, also scaled by dk^-0.5) and k (steps*heads vectors):
+ * one simdgroup per vector of dk values. */
+kernel void m5_gdp_qk_norm(device float *mixed [[buffer(0)]], constant GdpArgs &a [[buffer(1)]],
+                           uint v [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint n_q = a.heads;
+    if (v >= n_q + a.steps * a.heads) return;
+    device float *x = mixed + v * a.dk;
+    float ss = 0.0f;
+    for (uint i = lane; i < a.dk; i += 32) ss += x[i] * x[i];
+    ss = simd_sum(ss);
+    float f = 1.0f / precise::sqrt(ss + 1e-6f);
+    if (v < n_q) f /= precise::sqrt(float(a.dk));
+    for (uint i = lane; i < a.dk; i += 32) x[i] *= f;
+}
+
+/* One decode step of the state: simdgroup (head h, value row j) holds row j of S_h ([dv, dk]) in
+ * registers, dk/32 columns per lane. S *= g; for each step r: S += k_r ((v_r - S k_r) beta_r); y = S q. */
+kernel void m5_gdp_scan(device const float *mixed [[buffer(0)]], device float *state [[buffer(1)]],
+                        device const float *decay [[buffer(2)]], device const float *beta [[buffer(3)]],
+                        device const float *a_log [[buffer(4)]], device const float *dt_bias [[buffer(5)]],
+                        device float *y [[buffer(6)]], constant GdpArgs &a [[buffer(7)]],
+                        uint2 pos [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint h = pos.y, j = pos.x * sgs + sg;
+    if (j >= a.dv) return;
+    const uint per = a.dk / 32;                     /* <= 8 */
+    device float *S = state + (ulong(h) * a.dv + j) * a.dk;
+    float s[8];
+    for (uint i = 0; i < per; i++) s[i] = S[lane * per + i];
+    const float x = decay[h] + dt_bias[h];
+    const float sp = x > 20.0f ? x : precise::log(1.0f + precise::exp(x));
+    const float g = precise::exp(-precise::exp(a_log[h]) * sp);
+    for (uint i = 0; i < per; i++) s[i] *= g;
+    device const float *q = mixed + h * a.dk;
+    device const float *k = mixed + a.heads * a.dk;
+    device const float *v = mixed + a.heads * a.dk + a.steps * a.heads * a.dk;
+    for (uint r = 0; r < a.steps; r++) {
+        device const float *kr = k + (r * a.heads + h) * a.dk + lane * per;
+        float mem = 0.0f;
+        for (uint i = 0; i < per; i++) mem += s[i] * kr[i];
+        mem = simd_sum(mem);
+        const float delta = (v[(r * a.heads + h) * a.dv + j] - mem) * m5_sigmoid(beta[r * a.heads + h]);
+        for (uint i = 0; i < per; i++) s[i] += kr[i] * delta;
+    }
+    float o = 0.0f;
+    for (uint i = 0; i < per; i++) o += s[i] * q[lane * per + i];
+    o = simd_sum(o);
+    for (uint i = 0; i < per; i++) S[lane * per + i] = s[i];
+    if (lane == 0) y[h * a.dv + j] = o;
+}
+
+/* y = rms_head(y * silu(gate)) * o_norm: one simdgroup per head of dv values. */
+kernel void m5_gdp_out(device float *y [[buffer(0)]], device const float *gate [[buffer(1)]],
+                       device const float *o_norm [[buffer(2)]], constant GdpArgs &a [[buffer(3)]],
+                       uint h [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (h >= a.heads) return;
+    device float *x = y + h * a.dv;
+    float ss = 0.0f;
+    for (uint i = lane; i < a.dv; i += 32) {
+        const float v = x[i] * m5_silu(gate[h * a.dv + i]);
+        x[i] = v;
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    const float inv = 1.0f / precise::sqrt(ss / float(a.dv) + a.eps);
+    for (uint i = lane; i < a.dv; i += 32) x[i] = x[i] * inv * o_norm[h * a.dv + i];
+}
+
+/* ------------------------------------------------------------------ attention */
+
+struct AttArgs { uint heads, dim, n, pos; float scale, eps; uint idim, pad; };
+
+/* LayerNorm of n values with weight and bias (the indexer's key): one threadgroup. */
+kernel void m5_layer_norm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                          device const float *b [[buffer(2)]], device float *out [[buffer(3)]],
+                          constant VecArgs &a [[buffer(4)]], uint t [[thread_position_in_threadgroup]],
+                          uint nt [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32];
+    float s = 0.0f;
+    for (uint i = t; i < a.n; i += nt) s += x[i];
+    const float mu = tg_sum(s, tmp, t, nt / 32) / float(a.n);
+    float v = 0.0f;
+    for (uint i = t; i < a.n; i += nt) v += (x[i] - mu) * (x[i] - mu);
+    const float inv = 1.0f / precise::sqrt(tg_sum(v, tmp, t, nt / 32) / float(a.n) + a.eps);
+    for (uint i = t; i < a.n; i += nt) out[i] = (x[i] - mu) * inv * w[i] + b[i];
+}
+
+/* Decode attention of one head over positions 0..n-1 with one shared K/V head (MQA), no position
+ * encoding: one threadgroup per head; each simdgroup scores a strided set of positions with an
+ * online softmax, then the simdgroups merge. sel (when not all) lists the kept positions. */
+kernel void m5_attend(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
+                      device const float *vc [[buffer(2)]], device float *out [[buffer(3)]],
+                      device const uint *sel [[buffer(4)]], constant AttArgs &a [[buffer(5)]],
+                      uint h [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    threadgroup float m_s[16], l_s[16];
+    threadgroup float acc_s[16 * 256];           /* at most 16 simdgroups of a 256-wide head */
+    const uint per = a.dim / 32;                    /* 8 for dim 256 */
+    float qv[8], acc[8];
+    for (uint i = 0; i < per; i++) { qv[i] = q[h * a.dim + lane * per + i]; acc[i] = 0.0f; }
+    float m = -INFINITY, l = 0.0f;
+    for (uint j = sg; j < a.n; j += sgs) {
+        const uint p = a.pad ? sel[j] : j;
+        device const float *k = kc + ulong(p) * a.dim + lane * per;
+        float d = 0.0f;
+        for (uint i = 0; i < per; i++) d += qv[i] * k[i];
+        d = simd_sum(d) * a.scale;
+        const float mn = max(m, d), c = precise::exp(m - mn), e = precise::exp(d - mn);
+        device const float *v = vc + ulong(p) * a.dim + lane * per;
+        for (uint i = 0; i < per; i++) acc[i] = acc[i] * c + e * v[i];
+        l = l * c + e;
+        m = mn;
+    }
+    if (lane == 0) { m_s[sg] = m; l_s[sg] = l; }
+    for (uint i = 0; i < per; i++) acc_s[sg * a.dim + lane * per + i] = acc[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    float M = -INFINITY;
+    for (uint s = 0; s < sgs; s++) M = max(M, m_s[s]);
+    float L = 0.0f;
+    for (uint s = 0; s < sgs; s++) L += l_s[s] * (m_s[s] == -INFINITY ? 0.0f : precise::exp(m_s[s] - M));
+    for (uint i = 0; i < per; i++) {
+        float o = 0.0f;
+        for (uint s = 0; s < sgs; s++)
+            o += acc_s[s * a.dim + lane * per + i] * (m_s[s] == -INFINITY ? 0.0f : precise::exp(m_s[s] - M));
+        out[h * a.dim + lane * per + i] = o / L;
+    }
+}
+
+/* ------------------------------------------------------------------ mixture of experts */
+
+struct RouteArgs { uint experts, used, normalize, bias_on_logits; float scale; uint pad[3]; };
+
+/* Top-k experts by sigmoid(logit) + bias (lowest index on ties), weights sigmoid / sum * scale.
+ * One threadgroup of `experts` threads (<= 1024). */
+kernel void m5_route(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
+                     device int *ids [[buffer(2)]], device float *weights [[buffer(3)]],
+                     constant RouteArgs &a [[buffer(4)]], uint t [[thread_position_in_threadgroup]]) {
+    threadgroup float val[1024];
+    threadgroup uint best_i[32];
+    threadgroup float best_v[32];
+    threadgroup float chosen_w[16];
+    threadgroup int chosen[16];
+    const float p = t < a.experts ? m5_sigmoid(logits[t]) : 0.0f;
+    float v = t < a.experts ? (a.bias_on_logits ? logits[t] : p) + bias[t] : -INFINITY;
+    val[t] = v;
+    for (uint k = 0; k < a.used; k++) {
+        /* argmax over val, lowest index on ties */
+        float bv = val[t];
+        uint bi = t;
+        for (uint off = 16; off > 0; off /= 2) {
+            const float ov = simd_shuffle_down(bv, off);
+            const uint oi = simd_shuffle_down(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (t % 32 == 0) { best_v[t / 32] = bv; best_i[t / 32] = bi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t == 0) {
+            float gv = best_v[0];
+            uint gi = best_i[0];
+            for (uint s = 1; s < (a.experts + 31) / 32; s++)
+                if (best_v[s] > gv || (best_v[s] == gv && best_i[s] < gi)) { gv = best_v[s]; gi = best_i[s]; }
+            chosen[k] = int(gi);
+            val[gi] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t == uint(chosen[k])) chosen_w[k] = p;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (t == 0) {
+        float total = 0.0f;
+        for (uint k = 0; k < a.used; k++) total += chosen_w[k];
+        for (uint k = 0; k < a.used; k++) {
+            ids[k] = chosen[k];
+            weights[k] = (a.normalize ? chosen_w[k] / (total + 1e-20f) : chosen_w[k]) * a.scale;
+        }
+    }
+}
+
+struct ExpArgs { uint rows, cols, used, slot_base; float clamp; uint act, pad[2]; };
+
+/* One MXFP4 row (cols/32 blocks) dotted with x, lane l taking blocks l, l+32, ... */
+static inline float mx4_row(device const uchar *row, device const float *x, uint nb, uint lane) {
+    float s = 0.0f;
+    for (uint b = lane; b < nb; b += 32) {
+        device const uchar *blk = row + ulong(b) * 17;
+        const float scale = m5_e8m0(blk[0]);
+        device const float *xb = x + b * 32;
+        float t = 0.0f;
+        for (uint i = 0; i < 16; i++) {
+            const uint c = blk[1 + i];
+            t += M5_E2M1[c & 15u] * xb[i] + M5_E2M1[c >> 4] * xb[16 + i];
+        }
+        s += t * scale;
+    }
+    return simd_sum(s);
+}
+
+/* h[j][r] = act(W_e[r] . x_j) for the used experts e = slot of ids[j]: grid (rows/sgs, used).
+ * slots: the pool's slot for each used expert ([used], written by the host before this runs), or
+ * NULL-equivalent (slot_base = 0xffffffff) to read expert ids[j] of the full tensor. x_j = x (shared). */
+kernel void m5_expert_up(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                         device float *h [[buffer(2)]], device const int *ids [[buffer(3)]],
+                         device const uint *slots [[buffer(4)]], constant ExpArgs &a [[buffer(5)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint r = tg.x * sgs + sg, j = tg.y;
+    if (r >= a.rows) return;
+    const uint nb = a.cols / 32;
+    const uint e = a.slot_base == 0xffffffffu ? uint(ids[j]) : slots[a.slot_base + j];
+    device const uchar *row = w + (ulong(e) * a.rows + r) * nb * 17;
+    float s = mx4_row(row, x, nb, lane);
+    if (lane == 0) h[j * a.rows + r] = a.act ? m5_sq_relu(s, a.clamp) : s;
+}
+
+/* y[j][r] = weight_j * (W_e[r] . h_j): the down projection of each used expert, input h_j. */
+kernel void m5_expert_down(device const uchar *w [[buffer(0)]], device const float *h [[buffer(1)]],
+                           device float *y [[buffer(2)]], device const int *ids [[buffer(3)]],
+                           device const uint *slots [[buffer(4)]], device const float *weights [[buffer(5)]],
+                           constant ExpArgs &a [[buffer(6)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint r = tg.x * sgs + sg, j = tg.y;
+    if (r >= a.rows) return;
+    const uint nb = a.cols / 32;
+    const uint e = a.slot_base == 0xffffffffu ? uint(ids[j]) : slots[a.slot_base + j];
+    device const uchar *row = w + (ulong(e) * a.rows + r) * nb * 17;
+    float s = mx4_row(row, h + j * a.cols, nb, lane);
+    if (lane == 0) y[j * a.rows + r] = s * weights[j];
+}
+
+/* acc = rms(sum_j y[j]) * norm over n latent values: one threadgroup. */
+kernel void m5_expert_sum(device const float *y [[buffer(0)]], device const float *norm [[buffer(1)]],
+                          device float *out [[buffer(2)]], constant VecArgs &a [[buffer(3)]],
+                          uint t [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32];
+    float ss = 0.0f;
+    for (uint i = t; i < a.n; i += nt) {
+        float v = 0.0f;
+        for (uint j = 0; j < a.streams; j++) v += y[j * a.n + i];       /* streams = used experts */
+        out[i] = v;
+        ss += v * v;
+    }
+    ss = tg_sum(ss, tmp, t, nt / 32);
+    const float inv = 1.0f / precise::sqrt(ss / float(a.n) + a.eps);
+    for (uint i = t; i < a.n; i += nt) out[i] = out[i] * inv * norm[i];
+}
+
+/* ------------------------------------------------------------------ output */
+
+/* Greedy pick: the index of the largest logit (lowest index on ties). One threadgroup of 1024. */
+kernel void m5_argmax(device const float *x [[buffer(0)]], device int *out [[buffer(1)]],
+                      constant VecArgs &a [[buffer(2)]], uint t [[thread_position_in_threadgroup]]) {
+    threadgroup float bv_s[32];
+    threadgroup uint bi_s[32];
+    float bv = -INFINITY;
+    uint bi = 0xffffffffu;
+    for (uint i = t; i < a.n; i += 1024)
+        if (x[i] > bv) { bv = x[i]; bi = i; }
+    for (uint off = 16; off > 0; off /= 2) {
+        const float ov = simd_shuffle_down(bv, off);
+        const uint oi = simd_shuffle_down(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (t % 32 == 0) { bv_s[t / 32] = bv; bi_s[t / 32] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        for (uint s = 1; s < 32; s++)
+            if (bv_s[s] > bv_s[0] || (bv_s[s] == bv_s[0] && bi_s[s] < bi_s[0])) { bv_s[0] = bv_s[s]; bi_s[0] = bi_s[s]; }
+        out[0] = int(bi_s[0]);
+    }
+}
