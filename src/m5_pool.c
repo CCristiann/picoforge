@@ -1,0 +1,149 @@
+/* m5_pool.c — see m5_pool.h. One owner per slot, a direct (layer, expert) -> slot table, an LRU
+ * list of unpinned slots. */
+#include "m5_pool.h"
+#include <dispatch/dispatch.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#define NONE 0xffffffffu
+
+struct M5Pool {
+    int fd;
+    uint32_t layers, experts, slots;
+    const uint64_t *offsets;
+    uint64_t *offset_copy;
+    size_t bytes[2], region_bytes[2];
+    uint8_t *region[2];
+    uint32_t *where;              /* [layers * experts] -> slot, NONE if absent */
+    uint32_t *owner;              /* [slots] -> layer * experts + expert, NONE if free */
+    uint32_t *pins;               /* [slots] */
+    uint32_t *prev, *next;        /* LRU list of unpinned slots; head = least recent */
+    uint32_t head, tail;
+    M5PoolStats stats;
+};
+
+static void lru_remove(M5Pool *p, uint32_t s) {
+    if (p->prev[s] != NONE) p->next[p->prev[s]] = p->next[s]; else if (p->head == s) p->head = p->next[s];
+    if (p->next[s] != NONE) p->prev[p->next[s]] = p->prev[s]; else if (p->tail == s) p->tail = p->prev[s];
+    p->prev[s] = p->next[s] = NONE;
+}
+
+static void lru_push(M5Pool *p, uint32_t s) {            /* most recent at the tail */
+    p->prev[s] = p->tail;
+    p->next[s] = NONE;
+    if (p->tail != NONE) p->next[p->tail] = s; else p->head = s;
+    p->tail = s;
+}
+
+M5Pool *m5_pool_create(int fd, const uint64_t *offsets, uint32_t layers, uint32_t experts,
+                       const size_t bytes[2], uint32_t slots) {
+    M5Pool *p = calloc(1, sizeof *p);
+    if (!p || !slots) { free(p); return NULL; }
+    p->fd = fd; p->layers = layers; p->experts = experts; p->slots = slots;
+    p->offset_copy = malloc((size_t)layers * 2 * sizeof(uint64_t));
+    p->where = malloc((size_t)layers * experts * sizeof(uint32_t));
+    p->owner = malloc(slots * sizeof(uint32_t));
+    p->pins = calloc(slots, sizeof(uint32_t));
+    p->prev = malloc(slots * sizeof(uint32_t));
+    p->next = malloc(slots * sizeof(uint32_t));
+    if (!p->offset_copy || !p->where || !p->owner || !p->pins || !p->prev || !p->next) { m5_pool_destroy(p); return NULL; }
+    memcpy(p->offset_copy, offsets, (size_t)layers * 2 * sizeof(uint64_t));
+    p->offsets = p->offset_copy;
+    const size_t page = (size_t)getpagesize();
+    for (int m = 0; m < 2; m++) {
+        p->bytes[m] = bytes[m];
+        p->region_bytes[m] = (bytes[m] * slots + page - 1) / page * page;
+        void *r = mmap(NULL, p->region_bytes[m], PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (r == MAP_FAILED) { m5_pool_destroy(p); return NULL; }
+        p->region[m] = r;
+    }
+    memset(p->where, 0xff, (size_t)layers * experts * sizeof(uint32_t));
+    p->head = p->tail = NONE;
+    for (uint32_t s = 0; s < slots; s++) { p->owner[s] = NONE; p->prev[s] = p->next[s] = NONE; lru_push(p, s); }
+    return p;
+}
+
+void m5_pool_destroy(M5Pool *p) {
+    if (!p) return;
+    for (int m = 0; m < 2; m++) if (p->region[m]) munmap(p->region[m], p->region_bytes[m]);
+    free(p->offset_copy); free(p->where); free(p->owner); free(p->pins); free(p->prev); free(p->next);
+    free(p);
+}
+
+typedef struct { M5Pool *p; uint32_t layer; const uint32_t *slot, *expert; size_t n; int failed; } Reads;
+
+static void read_one(void *ctx, size_t i) {
+    Reads *r = ctx;
+    const size_t m = i % 2, k = i / 2;
+    M5Pool *p = r->p;
+    uint8_t *dst = p->region[m] + (size_t)r->slot[k] * p->bytes[m];
+    const uint64_t src = p->offsets[r->layer * 2 + m] + (uint64_t)r->expert[k] * p->bytes[m];
+    size_t done = 0;
+    while (done < p->bytes[m]) {
+        const ssize_t got = pread(p->fd, dst + done, p->bytes[m] - done, (off_t)(src + done));
+        if (got <= 0) { __atomic_store_n(&r->failed, 1, __ATOMIC_RELAXED); return; }
+        done += (size_t)got;
+    }
+}
+
+int m5_pool_acquire(M5Pool *p, uint32_t layer, const int32_t *experts, size_t n, uint32_t *slots) {
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    uint32_t miss_slot[64], miss_expert[64];
+    size_t misses = 0, pinned = 0;
+    if (n > 64) return -1;
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t e = (uint32_t)experts[i], key = layer * p->experts + e;
+        uint32_t s = p->where[key];
+        if (s == NONE) {
+            s = p->head;                                  /* least recently used unpinned slot */
+            if (s == NONE) goto fail;
+            lru_remove(p, s);
+            if (p->owner[s] != NONE) { p->where[p->owner[s]] = NONE; p->stats.evictions++; }
+            p->owner[s] = key;
+            p->where[key] = s;
+            miss_slot[misses] = s;
+            miss_expert[misses++] = e;
+            p->stats.misses++;
+        } else {
+            if (!p->pins[s]) lru_remove(p, s);
+            p->stats.hits++;
+        }
+        p->pins[s]++;
+        slots[i] = s;
+        pinned = i + 1;
+    }
+    if (misses) {
+        Reads r = {p, layer, miss_slot, miss_expert, misses, 0};
+        dispatch_apply_f(misses * 2, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &r, read_one);
+        p->stats.bytes_read += misses * (p->bytes[0] + p->bytes[1]);
+        if (r.failed) {
+            for (size_t i = 0; i < misses; i++) { p->where[p->owner[miss_slot[i]]] = NONE; p->owner[miss_slot[i]] = NONE; }
+            goto fail;
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    p->stats.acquire_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+    return 0;
+fail:
+    m5_pool_release(p, slots, pinned);
+    return -1;
+}
+
+void m5_pool_release(M5Pool *p, const uint32_t *slots, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t s = slots[i];
+        if (p->pins[s] && --p->pins[s] == 0) lru_push(p, s);
+    }
+}
+
+void *m5_pool_region(const M5Pool *p, int matrix, size_t *bytes) {
+    if (bytes) *bytes = p->region_bytes[matrix];
+    return p->region[matrix];
+}
+
+uint32_t m5_pool_slots(const M5Pool *p) { return p->slots; }
+M5PoolStats m5_pool_stats(const M5Pool *p) { return p->stats; }

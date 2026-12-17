@@ -184,3 +184,4 @@ test-qwen4-contracts:
 include tools/qwen4.mk
 include tools/quant.mk
 include tools/ink2.mk
+include tools/m5.mk

@@ -1,0 +1,25 @@
+/* The Mistral 5 Nano forward on Metal (decode, one token per command). Dense weights are copied
+ * once into one GPU buffer; the routed experts live in m5_pool (read from the GGUF on a miss).
+ * Each MoE block's command stops on a shared event after its router: the host reads the chosen
+ * experts, makes them resident and lets the GPU go on. The router reads the streams of before the
+ * mixer (the "shortcut"), so the mixer and the shared expert run while the host reads. */
+#ifndef PICOFORGE_M5_GPU_H
+#define PICOFORGE_M5_GPU_H
+#include "m5_model.h"
+#include "m5_pool.h"
+
+typedef struct M5Gpu M5Gpu;
+
+/* pool_slots: experts kept in memory (0: a default from the GPU's working set). kernels: a
+ * .metallib, or the .metal source compiled at open. */
+int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_ctx, uint32_t pool_slots,
+                char *err, size_t cap);
+void m5_gpu_close(M5Gpu *g);
+/* Decodes `token` at the next position. logits (vocab floats) and trace ([blocks, streams, hidden])
+ * may be NULL; greedy receives the argmax. Returns 0, or -1 (error text in err). */
+int m5_gpu_token(M5Gpu *g, int32_t token, float *logits, float *trace, int32_t *greedy, char *err, size_t cap);
+void m5_gpu_reset(M5Gpu *g);
+uint32_t m5_gpu_pos(const M5Gpu *g);
+M5PoolStats m5_gpu_pool_stats(const M5Gpu *g);
+double m5_gpu_last_seconds(const M5Gpu *g);   /* GPU time of the last token */
+#endif
