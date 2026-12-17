@@ -231,7 +231,7 @@ int m5_cli(int argc, char **argv) {
     float temp = 0.7f, top_p = 0.95f, min_p = 0.005f;   /* min-p 0.005: Mistral's default for Mistral 5 */
     uint32_t top_k = QW4_SAMPLE_MAX_K;
     uint64_t seed = (uint64_t)time(NULL);
-    r.n_ctx = 2048;
+    r.n_ctx = 32768;
     r.effort = r.on_effort = "high";
     r.show_think = 1;
     r.power = 100;
@@ -273,7 +273,7 @@ int m5_cli(int argc, char **argv) {
     const double t0 = qw4_now();
     if (m5_model_open(r.path, &r.m, err, sizeof err)) die("%s", err);
     if (m5_tokenizer_load(&r.m.g, &r.tok, err, sizeof err)) die("%s", err);
-    if (r.n_ctx > r.m.c.dsa_topk) die("pf: contexts past %u tokens need the sparse indexer on the GPU (not yet)", r.m.c.dsa_topk);
+    if (r.n_ctx > r.m.c.ctx) die("pf: the model's context is %u tokens", r.m.c.ctx);
     qw4_sampler_init(&r.sampler, temp, top_k, top_p, min_p, seed ? seed : 1);
     r.logits = malloc(r.m.c.vocab * sizeof *r.logits);
     r.ids = malloc(r.n_ctx * sizeof *r.ids);
@@ -300,7 +300,7 @@ int m5_cli(int argc, char **argv) {
             if (r.runs_path) write_run(&r, &s);
         } else rc = 1;
     } else {
-        chat_loop(&(ChatEngine){.ctx = &r, .min_context = 64, .max_context = r.m.c.dsa_topk, .power = &r.power,
+        chat_loop(&(ChatEngine){.ctx = &r, .min_context = 64, .max_context = r.m.c.ctx, .power = &r.power,
             .summary = chat_summary, .message = chat_message, .think = chat_think, .reset = chat_reset,
             .resize = chat_resize, .power_changed = chat_power_changed, .command = NULL, .help = NULL});
     }

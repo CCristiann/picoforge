@@ -23,11 +23,12 @@ static const char *const KERNELS[] = {
     "m5_expert_down", "m5_expert_sum", "m5_argmax",
     "m5_mm_q8", "m5_mm_f32", "m5_embed_t", "m5_read_t", "m5_write_t", "m5_gdp_conv_t", "m5_gdp_qk_norm_t",
     "m5_gdp_scan_t", "m5_gdp_out_t", "m5_layer_norm_t", "m5_attend_t", "m5_route_t", "m5_expert_up_g",
-    "m5_expert_down_g", "m5_expert_sum_t"};
+    "m5_expert_down_g", "m5_expert_sum_t", "m5_idx_scores_t", "m5_topk_t", "m5_attend_sel_t"};
 enum { K_MV_Q8, K_MV_F32, K_EMBED, K_READ, K_WRITE, K_CONV, K_QKNORM, K_SCAN, K_GOUT, K_LNORM, K_ATTEND,
        K_ROUTE, K_EUP, K_EDOWN, K_ESUM, K_ARGMAX,
        K_MM_Q8, K_MM_F32, K_EMBED_T, K_READ_T, K_WRITE_T, K_CONV_T, K_QKNORM_T, K_SCAN_T, K_GOUT_T, K_LNORM_T,
-       K_ATTEND_T, K_ROUTE_T, K_EUP_G, K_EDOWN_G, K_ESUM_T, K_COUNT };
+       K_ATTEND_T, K_ROUTE_T, K_EUP_G, K_EDOWN_G, K_ESUM_T, K_IDX_SCORES, K_TOPK, K_ATTEND_SEL, K_COUNT };
+typedef struct { uint32_t heads, dim, tokens, pos; float wscale; uint32_t topk, ld, pad; } IdxArgs;
 enum { TMAX = 128 };                              /* tokens of one prefill command */
 typedef struct { uint32_t rows, cols, tokens, act, accumulate; float clamp; uint32_t ldx, ldy; } MmArgs;
 typedef struct { uint32_t rows, cols, groups, used; float clamp; uint32_t act, pad[2]; } GroupArgs;
@@ -57,8 +58,9 @@ struct M5Gpu {
     /* prefill: activations for TMAX tokens, the tokens, per MoE layer its routes, expert groups,
      * routed pairs and the indirect grids of the grouped expert kernels */
     id<MTLBuffer> pact, ptok, proutes, pgroups, ppairs, pgrid;
+    id<MTLBuffer> scores, sel;                    /* the indexer: [TMAX][n_ctx] scores, [TMAX][top_k] positions */
     size_t p_streams, p_cur, p_short, p_upd, p_qkv, p_mixed, p_y, p_gate, p_decay, p_beta, p_q, p_o, p_tmp, p_h,
-           p_logit_e, p_lat, p_eh, p_ey, p_acc;
+           p_logit_e, p_lat, p_eh, p_ey, p_acc, p_xn, p_qi, p_iw;
 };
 
 static int fail(char *err, size_t cap, const char *fmt, ...) {
@@ -232,12 +234,17 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
         g->p_eh = region(&pt, T * U * c->expert_hidden);
         g->p_ey = region(&pt, T * U * c->latent);
         g->p_acc = region(&pt, T * c->latent);
+        g->p_xn = region(&pt, T * D);
+        g->p_qi = region(&pt, T * c->dsa_heads * c->dsa_dim);
+        g->p_iw = region(&pt, T * c->dsa_heads);
         g->pact = [g->dev newBufferWithLength:pt * sizeof(float) options:MTLResourceStorageModePrivate];
         g->ptok = [g->dev newBufferWithLength:T * sizeof(int32_t) options:MTLResourceStorageModeShared];
         g->proutes = [g->dev newBufferWithLength:(size_t)g->n_moe * T * U * 8 options:MTLResourceStorageModeShared];
         g->pgroups = [g->dev newBufferWithLength:(size_t)g->n_moe * T * U * 3 * 4 options:MTLResourceStorageModeShared];
         g->ppairs = [g->dev newBufferWithLength:(size_t)g->n_moe * T * U * 4 options:MTLResourceStorageModeShared];
         g->pgrid = [g->dev newBufferWithLength:(size_t)g->n_moe * 6 * 4 options:MTLResourceStorageModeShared];
+        g->scores = [g->dev newBufferWithLength:T * n_ctx * sizeof(float) options:MTLResourceStorageModePrivate];
+        g->sel = [g->dev newBufferWithLength:T * c->dsa_topk * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
         size_t st = 0, kv = 0;
         for (uint32_t b = 0; b < c->blocks; b++) {
             if (c->mixer[b] == 'M') {
@@ -256,7 +263,7 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
         g->ids_host = [g->dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
         g->event = [g->dev newSharedEvent];
         if (!g->act || !g->state || !g->kv || !g->table || !g->routes || !g->event || !g->pact || !g->ptok ||
-            !g->proutes || !g->pgroups || !g->ppairs || !g->pgrid) {
+            !g->proutes || !g->pgroups || !g->ppairs || !g->pgrid || !g->scores || !g->sel) {
             m5_gpu_close(g);
             return fail(err, cap, "m5 gpu: cannot allocate the state for %u positions", n_ctx);
         }
@@ -271,7 +278,7 @@ void m5_gpu_close(M5Gpu *g) {
     @autoreleasepool {
         for (int k = 0; k < K_COUNT; k++) g->pso[k] = nil;
         g->dense = g->act = g->state = g->kv = g->table = g->routes = g->ids_host = nil;
-        g->pact = g->ptok = g->proutes = g->pgroups = g->ppairs = g->pgrid = nil;
+        g->pact = g->ptok = g->proutes = g->pgroups = g->ppairs = g->pgrid = g->scores = g->sel = nil;
         g->pool_buf[0] = g->pool_buf[1] = nil;
         g->event = nil;
         g->queue = nil;
@@ -341,6 +348,8 @@ static void new_encoder(Enc *E) {
 
 /* ---------------------------------------------------------------- mixers */
 
+static void select_positions(Enc *E, uint32_t b, Buf x, uint32_t T);
+
 static void enc_gdp(Enc *E, uint32_t b) {
     M5Gpu *g = E->g;
     const M5Config *c = &g->m->c;
@@ -382,10 +391,18 @@ static void enc_attention(Enc *E, uint32_t b) {
     bind(E, A(g, g->a_tmp), 0); bind(E, W(g, k->ik_norm_w), 1); bind(E, W(g, k->ik_norm_b), 2);
     bind(E, (Buf){g->kv, (g->ik_off[b] + (size_t)g->pos * c->dsa_dim) * 4}, 3); args(E, &la, sizeof la, 4);
     grid(E, K_LNORM, MTLSizeMake(1, 1, 1), 128);
-    AttArgs aa = {c->heads, hd, g->pos + 1, g->pos, 1.0f / sqrtf((float)hd), 0, c->dsa_dim, 0};
-    bind(E, A(g, g->a_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4}, 2);
-    bind(E, A(g, g->a_o), 3); bind(E, A(g, g->a_tmp), 4); args(E, &aa, sizeof aa, 5);
-    grid(E, K_ATTEND, MTLSizeMake(c->heads, 1, 1), 512);
+    if (g->pos + 1 > c->dsa_topk) {               /* the indexer's top_k positions only */
+        select_positions(E, b, A(g, g->a_cur), 1);
+        AttArgs sa = {c->heads, hd, c->dsa_topk, g->pos, 1.0f / sqrtf((float)hd), 0, c->dsa_dim, 0};
+        bind(E, A(g, g->a_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4}, 2);
+        bind(E, A(g, g->a_o), 3); bind(E, (Buf){g->sel, 0}, 4); args(E, &sa, sizeof sa, 5);
+        grid(E, K_ATTEND_SEL, MTLSizeMake(c->heads, 1, 1), 512);
+    } else {
+        AttArgs aa = {c->heads, hd, g->pos + 1, g->pos, 1.0f / sqrtf((float)hd), 0, c->dsa_dim, 0};
+        bind(E, A(g, g->a_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4}, 2);
+        bind(E, A(g, g->a_o), 3); bind(E, A(g, g->a_tmp), 4); args(E, &aa, sizeof aa, 5);
+        grid(E, K_ATTEND, MTLSizeMake(c->heads, 1, 1), 512);
+    }
     mv(E, &k->ao, A(g, g->a_o), A(g, g->a_upd), 0, 0);
 }
 
@@ -401,7 +418,6 @@ int m5_gpu_token(M5Gpu *g, int32_t token, float *logits, float *trace, int32_t *
     const M5Model *m = g->m;
     const M5Config *c = &m->c;
     if (g->pos >= g->n_ctx) return fail(err, cap, "m5 gpu: context full (%u)", g->n_ctx);
-    if (g->pos + 1 > c->dsa_topk) return fail(err, cap, "m5 gpu: positions past %u need the indexer (not yet on the GPU)", c->dsa_topk);
     @autoreleasepool {
         const uint32_t D = c->hidden, S = c->streams, U = c->used;
         ((int32_t *)g->ids_host.contents)[0] = token;
@@ -580,10 +596,18 @@ static void attention_t(Enc *E, uint32_t b, uint32_t T) {
     bind(E, P(g, g->p_tmp), 0); bind(E, W(g, k->ik_norm_w), 1); bind(E, W(g, k->ik_norm_b), 2);
     bind(E, (Buf){g->kv, (g->ik_off[b] + (size_t)g->pos * c->dsa_dim) * 4}, 3); args(E, &la, sizeof la, 4);
     grid(E, K_LNORM_T, MTLSizeMake(T, 1, 1), 128);
-    AttArgs aa = {c->heads, hd, 0, g->pos, 1.0f / sqrtf((float)hd), 0, c->dsa_dim, 0};
-    bind(E, P(g, g->p_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4}, 2);
-    bind(E, P(g, g->p_o), 3); args(E, &aa, sizeof aa, 4);
-    grid(E, K_ATTEND_T, MTLSizeMake(c->heads, T, 1), 512);
+    if (g->pos + 1 > c->dsa_topk) {               /* the whole command is past top_k (prefill splits there) */
+        select_positions(E, b, cur, T);
+        AttArgs sa = {c->heads, hd, c->dsa_topk, g->pos, 1.0f / sqrtf((float)hd), 0, c->dsa_dim, 0};
+        bind(E, P(g, g->p_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4}, 2);
+        bind(E, P(g, g->p_o), 3); bind(E, (Buf){g->sel, 0}, 4); args(E, &sa, sizeof sa, 5);
+        grid(E, K_ATTEND_SEL, MTLSizeMake(c->heads, T, 1), 512);
+    } else {
+        AttArgs aa = {c->heads, hd, 0, g->pos, 1.0f / sqrtf((float)hd), 0, c->dsa_dim, 0};
+        bind(E, P(g, g->p_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4}, 2);
+        bind(E, P(g, g->p_o), 3); args(E, &aa, sizeof aa, 4);
+        grid(E, K_ATTEND_T, MTLSizeMake(c->heads, T, 1), 512);
+    }
     mm(E, &k->ao, P(g, g->p_o), Q, P(g, g->p_upd), D, T, 0, 0);
 }
 
@@ -745,14 +769,38 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
 int m5_gpu_prefill(M5Gpu *g, const int32_t *tokens, uint32_t n, float *logits, int32_t *greedy, char *err, size_t cap) {
     const M5Config *c = &g->m->c;
     if (g->pos + n > g->n_ctx) return fail(err, cap, "m5 gpu: context full (%u)", g->n_ctx);
-    if (g->pos + n > c->dsa_topk) return fail(err, cap, "m5 gpu: positions past %u need the indexer (not yet on the GPU)", c->dsa_topk);
     @autoreleasepool {
         for (uint32_t done = 0; done < n;) {
-            const uint32_t T = n - done < TMAX ? n - done : TMAX;
+            uint32_t T = n - done < TMAX ? n - done : TMAX;
+            /* a command is all dense or all sparse attention: split at position top_k */
+            if (g->pos < c->dsa_topk && g->pos + T > c->dsa_topk) T = c->dsa_topk - g->pos;
             const int last = done + T == n;
             if (prefill_chunk(g, tokens + done, T, last ? logits : NULL, last ? greedy : NULL, err, cap)) return -1;
             done += T;
         }
     }
     return 0;
+}
+
+/* The indexer for T token rows of x (positions pos..pos+T-1, keys already in the cache): their
+ * scores over every earlier position, then the top_k of each into sel. Uses the prefill regions
+ * p_xn, p_qi, p_iw (T <= TMAX). */
+static void select_positions(Enc *E, uint32_t b, Buf x, uint32_t T) {
+    M5Gpu *g = E->g;
+    const M5Config *c = &g->m->c;
+    const M5Block *k = &g->m->b[b];
+    const uint32_t D = c->hidden, ih = c->dsa_heads, id = c->dsa_dim;
+    VecArgs la = {D, 1, c->dsa_eps, 0};
+    bind(E, x, 0); bind(E, W(g, k->iq_norm_w), 1); bind(E, W(g, k->iq_norm_b), 2); bind(E, P(g, g->p_xn), 3);
+    args(E, &la, sizeof la, 4);
+    grid(E, K_LNORM_T, MTLSizeMake(T, 1, 1), 1024);
+    mm(E, &k->iq, P(g, g->p_xn), D, P(g, g->p_qi), ih * id, T, 0, 0);
+    mm(E, &k->iw, x, D, P(g, g->p_iw), ih, T, 0, 0);
+    IdxArgs ia = {ih, id, T, g->pos, 1.0f / sqrtf((float)(id * ih)), c->dsa_topk, g->n_ctx, 0};
+    bind(E, P(g, g->p_qi), 0); bind(E, P(g, g->p_iw), 1); bind(E, (Buf){g->kv, g->ik_off[b] * 4}, 2);
+    bind(E, (Buf){g->scores, 0}, 3); args(E, &ia, sizeof ia, 4);
+    [E->e setComputePipelineState:g->pso[K_IDX_SCORES]];
+    [E->e dispatchThreads:MTLSizeMake(g->pos + T, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    bind(E, (Buf){g->scores, 0}, 0); bind(E, (Buf){g->sel, 0}, 1); args(E, &ia, sizeof ia, 2);
+    grid(E, K_TOPK, MTLSizeMake(T, 1, 1), 1024);
 }

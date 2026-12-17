@@ -858,3 +858,140 @@ kernel void m5_expert_sum_t(device const float *y [[buffer(0)]], device const fl
     const float inv = 1.0f / precise::sqrt(ss / float(a.n) + a.eps);
     for (uint i = t; i < a.n; i += nt) o[i] = o[i] * inv * norm[i];
 }
+
+/* ================================================================== sparse attention: the indexer
+ * Past dsa.top_k positions, each token attends only to the top_k positions with the highest
+ * indexer score sum_h relu(q_h . k_s) * w_h (ties: the lowest position), as src/m5_cpu.c. */
+
+struct IdxArgs { uint heads, dim, tokens, pos; float wscale; uint topk, ld, pad; };
+
+/* scores[t][s] for s <= pos + t (one thread per position and token). qi [T][heads*dim], w [T][heads]. */
+kernel void m5_idx_scores_t(device const float *qi [[buffer(0)]], device const float *w [[buffer(1)]],
+                            device const float *ik [[buffer(2)]], device float *scores [[buffer(3)]],
+                            constant IdxArgs &a [[buffer(4)]], uint2 p [[thread_position_in_grid]]) {
+    const uint s = p.x, t = p.y;
+    if (t >= a.tokens || s > a.pos + t) return;
+    device const float *k = ik + ulong(s) * a.dim;
+    float score = 0.0f;
+    for (uint h = 0; h < a.heads; h++) {
+        device const float *q = qi + (ulong(t) * a.heads + h) * a.dim;
+        float d = 0.0f;
+        for (uint i = 0; i < a.dim; i++) d += q[i] * k[i];
+        score += max(d, 0.0f) * (w[t * a.heads + h] * a.wscale);
+    }
+    scores[ulong(t) * a.ld + s] = score;
+}
+
+static inline uint m5_order(float f) {           /* larger float -> larger key; -0 == +0 */
+    if (f == 0.0f) f = 0.0f;
+    const uint u = as_type<uint>(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+/* The top_k of scores[t][0..pos+t] into sel[t] (threadgroup t, 1024 threads): a 4-pass radix
+ * select finds the k-th largest key, then the positions above it and, in position order, enough
+ * of the ones equal to it are written. */
+kernel void m5_topk_t(device const float *scores [[buffer(0)]], device uint *sel [[buffer(1)]],
+                      constant IdxArgs &a [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
+                      uint i [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint hist[256];
+    threadgroup uint shared_[4];                  /* prefix, mask, remaining, bin */
+    threadgroup uint sums[32];
+    const uint n = a.pos + t + 1;
+    device const float *sc = scores + ulong(t) * a.ld;
+    device uint *out = sel + ulong(t) * a.topk;
+    if (i == 0) { shared_[0] = 0; shared_[1] = 0; shared_[2] = a.topk; }
+    for (int pass = 3; pass >= 0; pass--) {
+        const uint shift = uint(pass) * 8;
+        for (uint b = i; b < 256; b += 1024) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint prefix = shared_[0], mask = shared_[1];
+        for (uint s = i; s < n; s += 1024) {
+            const uint key = m5_order(sc[s]);
+            if ((key & mask) == prefix) atomic_fetch_add_explicit(&hist[(key >> shift) & 255u], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (i == 0) {
+            uint left = shared_[2], b = 256;
+            while (b > 0) {
+                const uint c = atomic_load_explicit(&hist[b - 1], memory_order_relaxed);
+                if (c >= left) break;
+                left -= c;
+                b--;
+            }
+            shared_[0] = prefix | ((b - 1) << shift);
+            shared_[1] = mask | (255u << shift);
+            shared_[2] = left;                     /* how many of the keys == bin still to take */
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint thr = shared_[0], need_eq = shared_[2];
+    /* compaction in position order: running counts of "above" and of "equal" taken so far */
+    uint above_base = 0, eq_base = 0;
+    const uint above_total = a.topk - need_eq;
+    for (uint chunk = 0; chunk < n; chunk += 1024) {
+        const uint s = chunk + i;
+        const uint key = s < n ? m5_order(sc[s]) : 0u;
+        const uint is_above = s < n && key > thr, is_eq = s < n && key == thr;
+        /* exclusive prefix sums of the two flags over the 1024 threads */
+        const uint pa = simd_prefix_exclusive_sum(is_above), pe = simd_prefix_exclusive_sum(is_eq);
+        const uint ta = simd_sum(is_above), te = simd_sum(is_eq);
+        if (lane == 0) sums[sg] = ta | (te << 16);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint oa = 0, oe = 0, ca = 0, ce = 0;
+        for (uint k = 0; k < 32; k++) {
+            const uint v = sums[k];
+            if (k < sg) { oa += v & 0xffffu; oe += v >> 16; }
+            ca += v & 0xffffu; ce += v >> 16;
+        }
+        if (is_above) out[above_base + oa + pa] = s;
+        const uint eq_rank = eq_base + oe + pe;
+        if (is_eq && eq_rank < need_eq) out[above_total + eq_rank] = s;
+        above_base += ca;
+        eq_base += ce;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+/* Attention of T tokens over their selected positions (sel [T][topk]). */
+kernel void m5_attend_sel_t(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
+                            device const float *vc [[buffer(2)]], device float *out [[buffer(3)]],
+                            device const uint *sel [[buffer(4)]], constant AttArgs &a [[buffer(5)]],
+                            uint2 p [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    threadgroup float m_s[16], l_s[16];
+    threadgroup float acc_s[16 * 256];
+    const uint h = p.x, tok = p.y, per = a.dim / 32;
+    device const uint *st = sel + ulong(tok) * a.n;      /* a.n = top_k */
+    device const float *qh = q + (ulong(tok) * a.heads + h) * a.dim;
+    float qv[8], acc[8];
+    for (uint i = 0; i < per; i++) { qv[i] = qh[lane * per + i]; acc[i] = 0.0f; }
+    float m = -INFINITY, l = 0.0f;
+    for (uint j = sg; j < a.n; j += sgs) {
+        const uint pos = st[j];
+        device const float *k = kc + ulong(pos) * a.dim + lane * per;
+        float d = 0.0f;
+        for (uint i = 0; i < per; i++) d += qv[i] * k[i];
+        d = simd_sum(d) * a.scale;
+        const float mn = max(m, d), c = precise::exp(m - mn), e = precise::exp(d - mn);
+        device const float *v = vc + ulong(pos) * a.dim + lane * per;
+        for (uint i = 0; i < per; i++) acc[i] = acc[i] * c + e * v[i];
+        l = l * c + e;
+        m = mn;
+    }
+    if (lane == 0) { m_s[sg] = m; l_s[sg] = l; }
+    for (uint i = 0; i < per; i++) acc_s[sg * a.dim + lane * per + i] = acc[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    float M = -INFINITY;
+    for (uint s = 0; s < sgs; s++) M = max(M, m_s[s]);
+    float L = 0.0f;
+    for (uint s = 0; s < sgs; s++) L += l_s[s] * (m_s[s] == -INFINITY ? 0.0f : precise::exp(m_s[s] - M));
+    for (uint i = 0; i < per; i++) {
+        float o = 0.0f;
+        for (uint s = 0; s < sgs; s++)
+            o += acc_s[s * a.dim + lane * per + i] * (m_s[s] == -INFINITY ? 0.0f : precise::exp(m_s[s] - M));
+        out[(ulong(tok) * a.heads + h) * a.dim + lane * per + i] = o / L;
+    }
+}

@@ -218,6 +218,9 @@ int m5_model_open(const char *path, M5Model *m, char *err, size_t cap) {
     void *map = mmap(NULL, m->map_size, PROT_READ, MAP_PRIVATE, m->g.fd, 0);
     if (map == MAP_FAILED) { gguf_close(&m->g); return fail(err, cap, "m5: cannot map %s", path); }
     m->map = map;
+    /* tests only: a smaller indexer top_k exercises the sparse attention on short prompts */
+    const char *topk = getenv("PICOFORGE_M5_TOPK");
+    if (topk && atoi(topk) > 0) m->c.dsa_topk = (uint32_t)atoi(topk);
     const M5Config *c = &m->c;
     Loader L = {m, err, cap, 0, {0}};
     m->embed = mat(&L, c->vocab, c->hidden, "token_embd.weight");
