@@ -47,13 +47,9 @@ static inline float q8_dot(thread const char4 *q, float d, thread const float4 *
  * all of them. One token's dense reads (tests/m5_kbench.m, M5_KB_ROWS; bench/m5/mtp_20261218) for
  * 1/2/3/4 tokens: 13.3/14.1/15.7/17.9 ms; re-reading the input per weight row 13.6/14.5/17.0/29.2 ms;
  * 4 weight rows per simdgroup 13.9/17.1/19.6/22.5 ms. */
-kernel void m5_mv_q8(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
-                     device float *y [[buffer(2)]], constant MvArgs &a [[buffer(3)]],
-                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                     uint tg [[threadgroup_position_in_grid]], uint sgs [[simdgroups_per_threadgroup]]) {
-    const uint r0 = (tg * sgs + sg) * M5_R;
-    if (r0 >= a.rows) return;
-    const uint nb = a.cols / 32, nr = min(M5_R, a.rows - r0);
+static inline void mv_q8_rows(device const uchar *w, device const float *x, device float *y, uint rows, uint cols,
+                              uint act, uint accumulate, float clamp, uint ldx, uint ldy, uint r0, uint lane) {
+    const uint nb = cols / 32, nr = min(M5_R, rows - r0);
     float s[4][4];
     for (uint r = 0; r < 4; r++) for (uint t = 0; t < 4; t++) s[r][t] = 0.0f;
     for (uint b = lane; b < nb; b += 32) {
@@ -67,7 +63,7 @@ kernel void m5_mv_q8(device const uchar *w [[buffer(0)]], device const float *x 
         }
         for (uint t = 0; t < M5_T; t++) {
             float4 xv[8];
-            device const float4 *xb = (device const float4 *)(x + t * a.ldx + b * 32);
+            device const float4 *xb = (device const float4 *)(x + t * ldx + b * 32);
             for (uint i = 0; i < 8; i++) xv[i] = xb[i];
             for (uint r = 0; r < M5_R; r++) if (r < nr) s[r][t] += q8_dot(q[r], d[r], xv);
         }
@@ -76,30 +72,77 @@ kernel void m5_mv_q8(device const uchar *w [[buffer(0)]], device const float *x 
         for (uint t = 0; t < M5_T; t++) {
             float v = simd_sum(s[r][t]);
             if (lane == 0 && r < nr) {
-                if (a.act == 1) v = m5_sq_relu(v, a.clamp);
-                device float *yt = y + t * a.ldy + r0 + r;
-                *yt = a.accumulate ? *yt + v : v;
+                if (act == 1) v = m5_sq_relu(v, clamp);
+                device float *yt = y + t * ldy + r0 + r;
+                *yt = accumulate ? *yt + v : v;
             }
         }
 }
 
+kernel void m5_mv_q8(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                     device float *y [[buffer(2)]], constant MvArgs &a [[buffer(3)]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint tg [[threadgroup_position_in_grid]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint r0 = (tg * sgs + sg) * M5_R;
+    if (r0 >= a.rows) return;
+    mv_q8_rows(w, x, y, a.rows, a.cols, a.act, a.accumulate, a.clamp, a.ldx, a.ldy, r0, lane);
+}
+
+/* Up to 4 matrices of the same width in one dispatch (the projections that read the same input, or
+ * two inputs: x0, x1): matrix m takes threadgroups tg0[m]..tg0[m+1]-1 and each of its rows is the
+ * arithmetic of m5_mv_q8. Each dispatch boundary costs a few microseconds and leaves the GPU idle at
+ * the tails of small matrices. */
+struct MvxArgs { ulong woff[4]; uint n, cols; float clamp; uint pad; uint rows[4], act[4], ldx[4], ldy[4], xsel[4], tg0[5]; };
+
+kernel void m5_mv_q8x(device const uchar *w [[buffer(0)]], device const float *x0 [[buffer(1)]],
+                      device const float *x1 [[buffer(2)]], device float *y0 [[buffer(3)]], device float *y1 [[buffer(4)]],
+                      device float *y2 [[buffer(5)]], device float *y3 [[buffer(6)]], constant MvxArgs &a [[buffer(7)]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                      uint tg [[threadgroup_position_in_grid]], uint sgs [[simdgroups_per_threadgroup]]) {
+    uint m = 0;
+    while (m + 1 < a.n && tg >= a.tg0[m + 1]) m++;
+    const uint r0 = ((tg - a.tg0[m]) * sgs + sg) * M5_R;
+    if (r0 >= a.rows[m]) return;
+    device float *y = m == 0 ? y0 : m == 1 ? y1 : m == 2 ? y2 : y3;
+    mv_q8_rows(w + a.woff[m], a.xsel[m] ? x1 : x0, y, a.rows[m], a.cols, a.act[m], 0, a.clamp, a.ldx[m], a.ldy[m], r0, lane);
+}
+
 /* y[t][r] = W[r] . x[t], W in F32 (router, decay, beta, indexer weights). */
+static inline void mv_f32_row(device const float *w, device const float *x, device float *y, uint cols, uint ldx,
+                              uint ldy, uint r, uint lane) {
+    device const float4 *row = (device const float4 *)(w + ulong(r) * cols);
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint i = lane; i < cols / 4; i += 32) {
+        const float4 wv = row[i];
+        for (uint t = 0; t < M5_T; t++) s[t] += dot(wv, ((device const float4 *)(x + t * ldx))[i]);
+    }
+    for (uint t = 0; t < M5_T; t++) {
+        const float v = simd_sum(s[t]);
+        if (lane == 0) y[t * ldy + r] = v;
+    }
+}
+
 kernel void m5_mv_f32(device const float *w [[buffer(0)]], device const float *x [[buffer(1)]],
                       device float *y [[buffer(2)]], constant MvArgs &a [[buffer(3)]],
                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                       uint tg [[threadgroup_position_in_grid]], uint sgs [[simdgroups_per_threadgroup]]) {
     const uint r = tg * sgs + sg;
     if (r >= a.rows) return;
-    device const float4 *row = (device const float4 *)(w + ulong(r) * a.cols);
-    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint i = lane; i < a.cols / 4; i += 32) {
-        const float4 wv = row[i];
-        for (uint t = 0; t < M5_T; t++) s[t] += dot(wv, ((device const float4 *)(x + t * a.ldx))[i]);
-    }
-    for (uint t = 0; t < M5_T; t++) {
-        const float v = simd_sum(s[t]);
-        if (lane == 0) y[t * a.ldy + r] = v;
-    }
+    mv_f32_row(w, x, y, a.cols, a.ldx, a.ldy, r, lane);
+}
+
+/* The F32 counterpart of m5_mv_q8x (one row per simdgroup). */
+kernel void m5_mv_f32x(device const uchar *w [[buffer(0)]], device const float *x0 [[buffer(1)]],
+                       device const float *x1 [[buffer(2)]], device float *y0 [[buffer(3)]], device float *y1 [[buffer(4)]],
+                       device float *y2 [[buffer(5)]], device float *y3 [[buffer(6)]], constant MvxArgs &a [[buffer(7)]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                       uint tg [[threadgroup_position_in_grid]], uint sgs [[simdgroups_per_threadgroup]]) {
+    uint m = 0;
+    while (m + 1 < a.n && tg >= a.tg0[m + 1]) m++;
+    const uint r = (tg - a.tg0[m]) * sgs + sg;
+    if (r >= a.rows[m]) return;
+    device float *y = m == 0 ? y0 : m == 1 ? y1 : m == 2 ? y2 : y3;
+    mv_f32_row((device const float *)(w + a.woff[m]), a.xsel[m] ? x1 : x0, y, a.cols, a.ldx[m], a.ldy[m], r, lane);
 }
 
 /* ------------------------------------------------------------------ embedding, residual streams */
@@ -162,6 +205,8 @@ kernel void m5_read(device const float *streams [[buffer(0)]], device const floa
 }
 
 /* stream[s] = stream[s] * retain[s] + update * write[s] */
+static inline float stream_write(float st, float retain, float u, float write) { return st * retain + u * write; }
+
 kernel void m5_write(device float *streams [[buffer(0)]], device const float *retain [[buffer(1)]],
                      device const float *write [[buffer(2)]], device const float *update [[buffer(3)]],
                      constant VecArgs &a [[buffer(4)]], uint2 p [[thread_position_in_grid]]) {
@@ -169,7 +214,48 @@ kernel void m5_write(device float *streams [[buffer(0)]], device const float *re
     if (i >= a.n) return;
     device float *st = streams + p.y * a.ld_in;
     const float u = update[p.y * a.ld_out + i];
-    for (uint s = 0; s < a.streams; s++) st[s * a.n + i] = st[s * a.n + i] * retain[s] + u * write[s];
+    for (uint s = 0; s < a.streams; s++) st[s * a.n + i] = stream_write(st[s * a.n + i], retain[s], u, write[s]);
+}
+
+/* m5_write then m5_read in one dispatch: each thread writes its elements of the streams and reads
+ * them back for the next sums, so every value and every sum is the one of the two dispatches.
+ * pad2: floats between token rows of the update. */
+kernel void m5_write_read(device float *streams [[buffer(0)]], device const float *retain [[buffer(1)]],
+                          device const float *write [[buffer(2)]], device const float *update [[buffer(3)]],
+                          device const float *read [[buffer(4)]], device const float *norm [[buffer(5)]],
+                          device float *out_ [[buffer(6)]], device const float *read2 [[buffer(7)]],
+                          device const float *norm2 [[buffer(8)]], device float *out2_ [[buffer(9)]],
+                          constant VecArgs &a [[buffer(10)]], uint tok [[threadgroup_position_in_grid]],
+                          uint t [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32];
+    device float *st = streams + tok * a.ld_in;
+    device const float *up = update + tok * a.pad2;
+    device float *out = out_ + tok * a.ld_out, *out2 = out2_ + tok * a.ld_out;
+    const bool second = a.pad != 0;
+    for (uint i = t; i < a.n; i += nt) {
+        const float u = up[i];
+        for (uint s = 0; s < a.streams; s++) st[s * a.n + i] = stream_write(st[s * a.n + i], retain[s], u, write[s]);
+    }
+    float ss = 0.0f, ss2 = 0.0f;
+    for (uint i = t; i < a.n; i += nt) {
+        float v = 0.0f, v2 = 0.0f;
+        for (uint s = 0; s < a.streams; s++) {
+            const float x = st[s * a.n + i];
+            v += x * read[s];
+            if (second) v2 += x * read2[s];
+        }
+        out[i] = v;
+        ss += v * v;
+        if (second) { out2[i] = v2; ss2 += v2 * v2; }
+    }
+    ss = tg_sum(ss, tmp, t, nt / 32);
+    ss2 = second ? tg_sum(ss2, tmp, t, nt / 32) : 0.0f;
+    const float inv = 1.0f / precise::sqrt(ss / float(a.n) + a.eps);
+    const float inv2 = second ? 1.0f / precise::sqrt(ss2 / float(a.n) + a.eps) : 0.0f;
+    for (uint i = t; i < a.n; i += nt) {
+        out[i] = out[i] * inv * norm[i];
+        if (second) out2[i] = out2[i] * inv2 * norm2[i];
+    }
 }
 
 /* ------------------------------------------------------------------ Gated DeltaProduct
