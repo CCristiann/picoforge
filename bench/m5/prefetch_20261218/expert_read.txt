@@ -1,0 +1,4 @@
+ 1 parts per matrix: median 0.391 ms, p10 0.342, p90 0.420
+ 4 parts per matrix: median 0.498 ms, p10 0.445, p90 0.580
+ 8 parts per matrix: median 0.541 ms, p10 0.471, p90 0.633
+16 parts per matrix: median 0.539 ms, p10 0.486, p90 0.752
