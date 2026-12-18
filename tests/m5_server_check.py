@@ -38,11 +38,11 @@ def free_port() -> int:
 
 
 class Server:
-    def __init__(self, model: str, out: Path, tag: str):
+    def __init__(self, model: str, out: Path, tag: str, context: int = 32768):
         self.port = free_port()
         self.log = open(out / f"server-{tag}.log", "w")
         root = Path(__file__).resolve().parents[1]
-        self.p = subprocess.Popen([str(root / "pf-server"), "-m", model, "-c", "32768", "--port", str(self.port),
+        self.p = subprocess.Popen([str(root / "pf-server"), "-m", model, "-c", str(context), "--port", str(self.port),
                                    "--cache-dir", str(out / "kvcache"), "--cache-min", "64"],
                                   stdout=self.log, stderr=subprocess.STDOUT, cwd=root)
         deadline = time.time() + 300
