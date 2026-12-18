@@ -9,7 +9,13 @@
  * The conversation is an array of ids and the GPU state holds a prefix of it: a turn appends its
  * tokens and decodes only what the state lacks. The recurrent states cannot go back, so when they
  * hold something else (a turn stopped before its first token, a new effort) the next turn starts
- * over and reads the whole conversation again. Loop, commands and numbers: chat.h. */
+ * over and reads the whole conversation again. Loop, commands and numbers: chat.h.
+ *
+ * Speculative decoding (--draft N): after each token the MTP layer drafts the next N; one step
+ * decodes the token and its drafts, and each draft is kept while it equals the token sampled from
+ * the row before it. Every emitted token is sampled from its own row's logits, which equal those
+ * of plain decoding bit for bit (m5_gpu_tokens), with one sampler call per token as in plain
+ * decoding: the output is the same, greedy or sampled with the same seed. */
 #include "m5_run.h"
 #include "chat.h"
 #include "common.h"
@@ -30,15 +36,17 @@ typedef struct {
     M5Gpu *gpu;
     const char *kernels, *path, *runs_path, *system;
     double load_s;
-    uint32_t n_ctx, max_new, slots;
+    uint32_t n_ctx, max_new, slots, draft, draft_vocab;
     const char *effort, *on_effort;
     int show_think, power;
     double power_prefill, power_decode;
+    double draft_s, verify_s;    /* GPU seconds of the last answer's drafts and multi-row steps */
+    uint64_t steps;
     int32_t *ids;                /* the conversation; the GPU state holds ids[0..held) */
     size_t n, held;
     bool stale;
     QW4Sampler sampler;
-    float *logits;
+    float *logits, *rows;          /* rows: the logits of a step's M5_GPU_ROWS rows */
     int32_t id_bos, id_eos, id_inst, id_inst_end, id_sys, id_sys_end, id_set, id_set_end, id_think, id_think_end;
 } Run;
 
@@ -132,27 +140,68 @@ static bool turn(Run *r, const char *user, QW4Printer *printer, ChatStats *s) {
     const size_t limit = r->max_new && r->max_new < room ? r->max_new : room;
     size_t made = 0;
     const double t0 = qw4_now();
+    if (r->draft && !r->m.has_mtp) r->draft = 0;
     bool ready = prefill(r, total);
     const double t1 = qw4_now();
     const size_t prefilled = r->held - from;
     double last = t1;
     Output out = {ANSWER, r->show_think, printer};
+    const uint32_t V = r->m.c.vocab;
+    int32_t pending = -1, pairs[M5_GPU_ROWS];     /* pairs: tokens after the kept rows (MTP catch-up) */
+    uint32_t n_pairs = 1;
+    uint64_t drafted = 0, kept = 0;
+    r->draft_s = r->verify_s = 0;
+    r->steps = 0;
+    char err[256];
+#define EMIT(id_) do { r->ids[total + made++] = (id_); last = qw4_now(); show(r, &out, (id_)); } while (0)
     while (ready && made < limit && !qw4_stopped) {
-        const int32_t id = qw4_sample(&r->sampler, r->logits, r->m.c.vocab);
-        r->ids[total + made++] = id;
-        last = qw4_now();
-        show(r, &out, id);
+        const int32_t id = pending >= 0 ? pending : qw4_sample(&r->sampler, r->logits, V);
+        pending = -1;
+        EMIT(id);
         if (id == r->id_eos || made == limit) break;
-        char err[256];
-        int32_t greedy;
-        if (m5_gpu_token(r->gpu, id, r->logits, NULL, &greedy, err, sizeof err)) die("pf: %s", err);
-        r->held++;
+        uint32_t k = r->draft;
+        const uint32_t rows = m5_gpu_max_rows(r->gpu);
+        if (k + 1 > rows) k = rows ? rows - 1 : 0;
+        if (k > limit - made) k = (uint32_t)(limit - made);
+        if (!k) {                                 /* plain step (the MTP cache misses one pair) */
+            int32_t greedy;
+            if (m5_gpu_token(r->gpu, id, r->logits, NULL, &greedy, err, sizeof err)) die("pf: %s", err);
+            r->held++;
+            n_pairs = 1;
+        } else {
+            int32_t in[M5_GPU_ROWS], greedy[M5_GPU_ROWS];
+            pairs[n_pairs - 1] = id;
+            in[0] = id;
+            if (m5_gpu_draft(r->gpu, pairs, n_pairs, k, r->draft_vocab, in + 1, err, sizeof err)) die("pf: %s", err);
+            r->draft_s += m5_gpu_last_seconds(r->gpu);
+            if (m5_gpu_tokens(r->gpu, in, k + 1, r->rows, greedy, err, sizeof err)) die("pf: %s", err);
+            r->verify_s += m5_gpu_last_seconds(r->gpu);
+            r->steps++;
+            uint32_t a = 0;
+            bool stop = false;
+            for (; a < k; a++) {                  /* draft a stands if it is row a's token */
+                const int32_t pick = qw4_sample(&r->sampler, r->rows + (size_t)a * V, V);
+                if (pick != in[a + 1]) { pending = pick; break; }
+                EMIT(pick);
+                if (pick == r->id_eos || made == limit) { stop = true; a++; break; }
+            }
+            if (!stop && a == k) pending = qw4_sample(&r->sampler, r->rows + (size_t)k * V, V);
+            m5_gpu_keep(r->gpu, a + 1);
+            r->held += a + 1;
+            for (uint32_t j = 0; j < a; j++) pairs[j] = in[j + 1];
+            n_pairs = a + 1;
+            drafted += k;
+            kept += a;
+            if (stop) break;
+        }
         qw4_power_pause(r->power, &r->power_decode, qw4_now() - last);
     }
+#undef EMIT
     if (made) r->n = total + made;
     else r->stale = r->held > r->n;
     *s = (ChatStats){.prefilled = prefilled, .generated = made, .used = r->n,
-                     .capacity = r->n_ctx, .prefill_s = t1 - t0, .decode_s = last - t1, .accepted = -1,
+                     .capacity = r->n_ctx, .prefill_s = t1 - t0, .decode_s = last - t1,
+                     .accepted = drafted ? (double)kept / (double)drafted : -1,
                      .cancelled = qw4_stopped != 0};
     return true;
 }
@@ -252,6 +301,8 @@ int m5_cli(int argc, char **argv) {
         else if (!strcmp(o, "--seed")) seed = strtoull(VALUE(), NULL, 10);
         else if (!strcmp(o, "--power")) r.power = atoi(VALUE());
         else if (!strcmp(o, "--experts")) r.slots = (uint32_t)strtoul(VALUE(), NULL, 10);
+        else if (!strcmp(o, "--draft")) r.draft = (uint32_t)strtoul(VALUE(), NULL, 10);
+        else if (!strcmp(o, "--draft-vocab")) r.draft_vocab = (uint32_t)strtoul(VALUE(), NULL, 10);
         else if (!strcmp(o, "--runs-jsonl")) r.runs_path = VALUE();
         else if (!strcmp(o, "--kernels")) r.kernels = VALUE();
         else if (!strcmp(o, "--think")) r.show_think = 1;
@@ -259,13 +310,15 @@ int m5_cli(int argc, char **argv) {
         else if (!strcmp(o, "-h") || !strcmp(o, "--help")) {
             puts("Mistral 5 (nemochonk) options: -p TEXT  -c CTX  -n N  --effort none|high  --system TEXT\n"
                  "  --temp T  --top-p P  --top-k K  --min-p P  --seed S  --think / --no-think  --power 1..100\n"
-                 "  --experts N (routed experts kept in memory; default 26 GiB of them, filled in the background at start)  --kernels FILE\n"
+                 "  --experts N (routed experts kept in memory; default 24 GiB of them, filled in the background at start while memory allows)  --kernels FILE\n"
+                 "  --draft N (0-3: MTP drafts per step, the same output)  --draft-vocab N (drafts among the first N tokens)\n"
                  "  --runs-jsonl FILE (with -p: the timings of the answer)\nWithout -p, the chat (/help inside).");
             return 0;
         } else die("pf: option %s is not supported for Mistral 5 models (pf -m nano -h)", o);
 #undef VALUE
     }
     if (r.power < 1 || r.power > 100) die("pf: --power must be in 1..100");
+    if (r.draft > M5_GPU_ROWS - 1) die("pf: --draft is at most %d", M5_GPU_ROWS - 1);
     if (r.n_ctx < 64) die("pf: context too small");
     if (prompt && !r.max_new) r.max_new = 8192;
     if (!prompt && isatty(STDIN_FILENO) && isatty(STDERR_FILENO)) fprintf(stderr, "loading %s ...\n", r.path);
@@ -276,8 +329,9 @@ int m5_cli(int argc, char **argv) {
     if (r.n_ctx > r.m.c.ctx) die("pf: the model's context is %u tokens", r.m.c.ctx);
     qw4_sampler_init(&r.sampler, temp, top_k, top_p, min_p, seed ? seed : 1);
     r.logits = malloc(r.m.c.vocab * sizeof *r.logits);
+    r.rows = malloc((size_t)M5_GPU_ROWS * r.m.c.vocab * sizeof *r.rows);
     r.ids = malloc(r.n_ctx * sizeof *r.ids);
-    if (!r.logits || !r.ids) die("out of memory");
+    if (!r.logits || !r.rows || !r.ids) die("out of memory");
     struct { int32_t *dst; const char *text; } specials[] = {
         {&r.id_bos, "<s>"}, {&r.id_eos, "</s>"}, {&r.id_inst, "[INST]"}, {&r.id_inst_end, "[/INST]"},
         {&r.id_sys, "[SYSTEM_PROMPT]"}, {&r.id_sys_end, "[/SYSTEM_PROMPT]"}, {&r.id_set, "[MODEL_SETTINGS]"},
@@ -297,6 +351,10 @@ int m5_cli(int argc, char **argv) {
             fprintf(stderr, "[prompt %zu tokens %.1f tok/s, answer %zu tokens %.1f tok/s]\n", s.prefilled,
                     (double)s.prefilled / s.prefill_s, s.generated,
                     s.generated > 1 ? (double)(s.generated - 1) / s.decode_s : 0.0);
+            if (s.accepted >= 0)
+                fprintf(stderr, "[drafts: %.0f%% kept; per step %.1f ms drafting, %.1f ms decoding %.2f tokens]\n",
+                        100 * s.accepted, 1e3 * r.draft_s / (double)r.steps, 1e3 * r.verify_s / (double)r.steps,
+                        (double)(s.generated - 1) / (double)r.steps);
             if (r.runs_path) write_run(&r, &s);
         } else rc = 1;
     } else {
@@ -308,6 +366,7 @@ int m5_cli(int argc, char **argv) {
     m5_tokenizer_free(r.tok);
     m5_model_close(&r.m);
     free(r.logits);
+    free(r.rows);
     free(r.ids);
     return rc;
 }

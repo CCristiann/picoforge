@@ -10,6 +10,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 
 typedef struct { uint32_t rows, cols, act, accumulate; float clamp; uint32_t ldx, ldy, pad; } MvArgs;
 typedef struct { uint32_t n, streams; float eps; uint32_t pad, ld_in, ld_out, pad2, pad3; } VecArgs;
@@ -184,9 +186,10 @@ static int open_pool(M5Gpu *g, uint32_t slots, char *err, size_t cap) {
         offsets[g->n_layers * 2 + 1] = (uint64_t)(k->ex_w2.data - m->map);
         g->n_layers++;
     }
-    if (!slots) {   /* default: 26 GiB. A full 30-36 GiB pool (Qwen R5's budget) with the 5.2 GiB of dense
-                     * weights raised the memory pressure to warn and stalled the GPU (12-18) */
-        const double budget = 26.0 * (1 << 30);
+    if (!slots) {   /* default: 24 GiB. A full 30-36 GiB pool (Qwen R5's budget) with the 5.2 GiB of dense
+                     * weights raised the memory pressure to warn and stalled the GPU (12-18); 26 GiB
+                     * did too once the MTP layer and the multi-row regions were added */
+        const double budget = 24.0 * (1 << 30);
         slots = (uint32_t)(budget / (double)(bytes[0] + bytes[1]));
     }
     if (slots > g->n_layers * c->experts) slots = g->n_layers * c->experts;
@@ -204,15 +207,32 @@ static int open_pool(M5Gpu *g, uint32_t slots, char *err, size_t cap) {
     return 0;
 }
 
+/* Memory the system has compressed (bytes), and whether its pressure level is above normal. */
+static uint64_t compressed_bytes(void) {
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &n) != KERN_SUCCESS) return 0;
+    return (uint64_t)vm.compressor_page_count * vm_page_size;
+}
+static int pressure_high(void) {
+    int level = 1;
+    size_t len = sizeof level;
+    return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, NULL, 0) == 0 && level > 1;
+}
+
 /* After open, the free slots fill with experts spread evenly over the MoE layers (4 at a time, so
  * a decode that needs the pool waits at most one such read), until the pool is full: the first
- * replies then read few experts from the SSD. */
+ * replies then read few experts from the SSD. The warm-up only uses memory the system has spare: it
+ * stops if the pressure level leaves normal or the compressor grows by 1 GiB (12-18: a 32 GiB
+ * footprint filled in 5 s once made the system compress 30 GiB and stalled the GPU for > 4 s). */
 static void *warm_pool(void *arg) {
     M5Gpu *g = arg;
     const uint32_t E = g->m->c.experts, slots = m5_pool_slots(g->pool);
+    const uint64_t compressed0 = compressed_bytes();
     for (uint32_t e = 0; e < E && !g->warm_stop; e += 4)
         for (uint32_t l = 0; l < g->n_layers && !g->warm_stop; l++) {
             if (m5_pool_used(g->pool) >= slots) return NULL;
+            if (pressure_high() || compressed_bytes() > compressed0 + (1ull << 30)) return NULL;
             m5_pool_warm(g->pool, l, e, 4);
         }
     return NULL;
