@@ -40,6 +40,20 @@ Four weight rows per simdgroup instead of two (kernel parameter, not kept as a r
 | `spec_a_story` | story, temperature 0.7, seed 42 | up to 3, chosen per step | 42.9 tok/s | 47% (313/65/5) | same |
 | `specs0`, `specs2` | story, temperature 0.7, seed 42, 300 tokens | off, 2 | 35.9, 40.3 tok/s | 41% | same |
 
+The draft and step commands queued together (the step reads the drafts on the GPU), then the policy
+with one learned scale on the measured step-cost shape; defaults (drafts on):
+
+| Run | Prompt | Decode | Kept | Host time per step | Text |
+|:-|:-|:-|:-|:-|:-|
+| `spec_p_code`, `spec_p_story` | as above, queued commands | 49.2, 43.2 tok/s | 78%, 47% | 1.1, 0.8 ms (1.9, 1.0 before) | same |
+| `spec_q_code`, `spec_q_story` | as above, the final policy | 49.1, 43.9 tok/s | 69%, 48% | | same |
+| `mtp_gpu2`, `spec5` | `tests/m5_mtp.c`, `tests/m5_spec.c` after the change | drafts bit-identical to `mtp_gpu1`; kept rows bit-identical | | | |
+| `spec_default` | `pf -m nano`, 17*23, 42 tokens, cold pool | 37.1 tok/s | 70% | | |
+
+Experts shared by consecutive tokens (oracle64 routes): distinct experts per pair 0.81 / 0.71 / 0.65
+for 2 / 3 / 4 rows, so reading each expert once per step would save at most 19-35% of the extra rows'
+expert reads; not built.
+
 Before these runs a 26 GiB pool (the previous default) filled at start reached a 32 GiB footprint;
 once, the system compressed about 30 GiB within seconds, the memory pressure went to warn and the
 GPU waited more than 4 s on an expert gate (`router event never came`; that folder was overwritten

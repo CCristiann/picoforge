@@ -127,8 +127,10 @@ so a row's logits do not depend on the rows beside it: a token and its drafts de
 the logits of decoding them one by one, bit for bit (`tests/m5_spec.c`). The recurrent state of each
 Gated DeltaProduct block has four slots: a step leaves the state after each of its rows in a spare
 slot, and dropping rejected drafts makes the slot of the last kept row the current one, with no copy.
-The MTP layer drafts in one command of its own (`m5_gpu_draft`): it first adds to its key cache the
-pairs of the rows kept since the last draft, then drafts up to three tokens, each from the one before.
+The MTP layer drafts in a command of its own: it first adds to its key cache the pairs of the rows
+kept since the last draft, then drafts up to three tokens, each from the one before. The step's
+command is queued right behind it and reads the drafts where the draft command wrote them, so the GPU
+does not wait for the host between the two (`m5_gpu_spec`).
 
 ## Shared modules
 
