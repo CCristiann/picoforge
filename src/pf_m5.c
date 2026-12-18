@@ -398,14 +398,15 @@ static bool on_token(void *ctx, int32_t id) {
     return id == c->k->id[S_EOS];
 }
 
-/* ids[held..total) into the GPU state in commands of 128 (a stop takes effect between two), the last
+/* ids[held..total) into the GPU state in commands of m5_gpu_chunk tokens (a stop takes effect between two), the last
  * one's logits into the decoder; false if stopped or failed (then the state starts over). */
 static bool prefill(PfM5 *k, const int32_t *ids, size_t held, size_t total, bool logits, PfProgressFn progress, void *ctx,
                     size_t *done) {
     char err[256];
     for (*done = 0; held + *done < total && !qw4_stopped;) {
-        const size_t left = total - held - *done, n = left < 128 ? left : 128;
+        const size_t left = total - held - *done, chunk = m5_gpu_chunk(k->gpu), n = left < chunk ? left : chunk;
         int32_t greedy;
+        m5_gpu_prefill_continues(k->gpu, n < left);
         if (m5_gpu_prefill(k->gpu, ids + held + *done, (uint32_t)n, logits && n == left ? k->dec.logits : NULL, &greedy,
                            err, sizeof err)) {
             fprintf(stderr, "mistral 5: the prefill failed: %s\n", err);

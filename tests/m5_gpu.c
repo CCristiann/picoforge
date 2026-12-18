@@ -28,9 +28,11 @@ int main(int argc, char **argv) {
     M5Model m;
     char err[512];
     if (m5_model_open(argv[1], &m, err, sizeof err)) { fprintf(stderr, "%s\n", err); return 1; }
-    int32_t ids[4096];
+    size_t cap = 1;
+    for (const char *p = argv[3]; *p; p++) cap += *p == ',';
+    int32_t *ids = malloc(cap * sizeof *ids);
     uint32_t n = 0;
-    for (char *p = argv[3]; *p && n < 4096; n++) {
+    for (char *p = argv[3]; *p && n < cap; n++) {
         ids[n] = (int32_t)strtol(p, &p, 10);
         if (*p == ',') p++;
     }
@@ -54,7 +56,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s\n", err); return 1;
     }
     const double pre = now() - t0;
-    fprintf(stderr, "prompt %u tokens %.2f s (%.1f tok/s)\n", n, pre, n / pre);
+    M5PoolStats ps0 = m5_gpu_pool_stats(g);
+    fprintf(stderr, "prompt %u tokens %.2f s (%.1f tok/s): GPU %.2f s, pool misses %llu, %.2f s in reads\n", n, pre, n / pre,
+            m5_gpu_last_seconds(g), (unsigned long long)ps0.misses, 1e-9 * (double)ps0.acquire_ns);
     save(argv[4], "logits.f32", logits, (size_t)c->vocab * sizeof(float));
     save(argv[4], "trace.f32", trace, (size_t)c->blocks * c->streams * c->hidden * sizeof(float));
     printf("greedy:");

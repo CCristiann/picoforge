@@ -1,0 +1,29 @@
+picoforge: -m nano is Mistral-5-Nano
+pf-server 22:36:41 loading /Users/cristiancirje/Desktop/Dev/picoforge/models/Mistral-5-Nano/Mistral-5-Nano.gguf (context 65536 tokens) ...
+pf-server 22:36:44 kv cache: /Users/cristiancirje/Desktop/Dev/picoforge/build/m5/oc2/out/kv (budget 16384 MiB, prefixes of 4096+ tokens)
+pf-server 22:36:44 serving Mistral-5-Nano on http://127.0.0.1:60742/v1 (context 65536, thinking on)
+pf-server 22:36:45 #1 chat, 2 messages, 11 tools: 12824 tokens, 0 reused, 12824 to read
+pf-server 22:36:52 #1 reading: 2048 of 12824 tokens (16%), 296 t/s, about 36 s left
+pf-server 22:36:59 #1 reading: 4096 of 12824 tokens (32%), 290 t/s, about 30 s left
+pf-server 22:37:07 #1 reading: 6144 of 12824 tokens (48%), 282 t/s, about 24 s left
+pf-server 22:37:15 #1 reading: 8192 of 12824 tokens (64%), 276 t/s, about 17 s left
+pf-server 22:37:23 #1 reading: 10240 of 12824 tokens (80%), 270 t/s, about 10 s left
+pf-server 22:37:32 #1 reading: 12288 of 12824 tokens (96%), 264 t/s, about 2 s left
+pf-server 22:37:35 kv cache: saved 12800 tokens (311 MiB in 0.05 s)
+pf-server 22:37:36 #1 first token after 50.5 s
+pf-server 22:37:37 #1 done in 51.9 s: read 12824 tokens at 254.1 t/s, wrote 54 at 39.0 t/s, calls read, tool_calls
+pf-server 22:37:37 #2 cache miss: 12878 tokens live, the prompt shares the first 3: another system prompt or other tools
+pf-server 22:37:37 kv cache: saved 12878 tokens (313 MiB in 0.33 s)
+pf-server 22:37:37 #2 chat, 2 messages, 0 tools: 469 tokens, 0 reused, 469 to read
+pf-server 22:37:40 #2 first token after 3.1 s
+pf-server 22:37:45 #2 done in 8.0 s: read 469 tokens at 170.6 t/s, wrote 191 at 38.7 t/s, stop
+pf-server 22:37:45 #3 cache miss: 660 tokens live, the prompt shares the first 3: another system prompt or other tools
+pf-server 22:37:45 kv cache: loaded 12878 tokens in 0.03 s
+pf-server 22:37:45 #3 chat, 4 messages, 11 tools: 12906 tokens, 12878 from a checkpoint, 28 to read
+pf-server 22:37:45 #3 first token after 0.4 s
+pf-server 22:37:47 #3 done in 2.0 s: read 28 tokens at 66.7 t/s, wrote 64 at 39.5 t/s, calls write, tool_calls
+pf-server 22:37:47 #4 chat, 6 messages, 11 tools: 12979 tokens, 12970 in the live cache (our reply recognized), 9 to read
+pf-server 22:37:47 #4 first token after 0.2 s
+pf-server 22:37:48 #4 done in 0.7 s: read 9 tokens at 50.4 t/s, wrote 24 at 44.2 t/s, stop
+pf-server 22:37:48 stopping
+pf-server 22:37:48 kv cache: saved 13003 tokens (316 MiB in 0.26 s)

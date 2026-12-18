@@ -1,0 +1,3 @@
+picoforge: -m nano is Mistral-5-Nano
+[prompt 34 tokens 22.4 tok/s, answer 600 tokens 45.6 tok/s]
+[drafts: 70% kept; per step 3.5 ms drafting, 38.4 ms decoding 1.96 tokens; steps with 1/2/3 drafts: 189/116/0]

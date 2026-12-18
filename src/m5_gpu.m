@@ -26,14 +26,13 @@ static const char *const KERNELS[] = {
     "m5_gdp_scan", "m5_gdp_out", "m5_layer_norm", "m5_attend", "m5_route", "m5_expert_up",
     "m5_expert_down", "m5_expert_sum", "m5_argmax",
     "m5_mm_q8", "m5_mm_f32", "m5_embed_t", "m5_read_t", "m5_write_t", "m5_gdp_conv_t", "m5_gdp_qk_norm_t",
-    "m5_gdp_scan_t", "m5_gdp_out_t", "m5_layer_norm_t", "m5_attend_t", "m5_route_t", "m5_expert_up_g",
-    "m5_expert_down_g", "m5_expert_sum_t", "m5_idx_scores_t", "m5_topk_t", "m5_attend_sel_t"};
+    "m5_gdp_scan_t", "m5_gdp_out_t", "m5_layer_norm_t", "m5_attend_t", "m5_route_t", "m5_expert_mm",
+    "m5_expert_sum_t", "m5_idx_scores_t", "m5_topk_t", "m5_attend_sel_t"};
 enum { K_EMBED, K_READ, K_WRITE, K_CONV, K_QKNORM, K_SCAN, K_GOUT, K_LNORM, K_ATTEND,
        K_ROUTE, K_EUP, K_EDOWN, K_ESUM, K_ARGMAX,
        K_MM_Q8, K_MM_F32, K_EMBED_T, K_READ_T, K_WRITE_T, K_CONV_T, K_QKNORM_T, K_SCAN_T, K_GOUT_T, K_LNORM_T,
-       K_ATTEND_T, K_ROUTE_T, K_EUP_G, K_EDOWN_G, K_ESUM_T, K_IDX_SCORES, K_TOPK, K_ATTEND_SEL, K_COUNT };
+       K_ATTEND_T, K_ROUTE_T, K_EMM, K_ESUM_T, K_IDX_SCORES, K_TOPK, K_ATTEND_SEL, K_COUNT };
 typedef struct { uint32_t heads, dim, tokens, pos; float wscale; uint32_t topk, ld, pad; } IdxArgs;
-enum { TMAX = 128 };                              /* tokens of one prefill command */
 enum { ROWS = M5_GPU_ROWS };                      /* token rows of one decode step */
 /* decode activation regions: ROWS rows of a_ld[r] floats each */
 enum { R_STREAMS, R_CUR, R_SHORT, R_UPD, R_QKV, R_MIXED, R_Y, R_GATE, R_DECAY, R_BETA, R_Q, R_O, R_TMP, R_H,
@@ -70,11 +69,13 @@ struct M5Gpu {
     size_t a_off[R_COUNT];                         /* activation regions (floats) */
     uint32_t a_ld[R_COUNT];
     uint32_t n_ctx, pos, channels;
+    uint32_t tmax;                                /* tokens of one prefill command */
+    int prefill_more;                             /* the caller's next prefill call continues this prompt */
     double last_seconds;
-    /* prefill: activations for TMAX tokens, the tokens, per MoE layer its routes, expert groups,
+    /* prefill: activations for tmax tokens, the tokens, per MoE layer its routes, expert groups,
      * routed pairs and the indirect grids of the grouped expert kernels */
     id<MTLBuffer> pact, ptok, proutes, pgroups, ppairs, pgrid;
-    id<MTLBuffer> scores, sel;                    /* the indexer: [TMAX][n_ctx] scores, [TMAX][top_k] positions */
+    id<MTLBuffer> scores, sel;                    /* the indexer: [tmax][n_ctx] scores, [tmax][top_k] positions */
     size_t p_streams, p_cur, p_short, p_upd, p_qkv, p_mixed, p_y, p_gate, p_decay, p_beta, p_q, p_o, p_tmp, p_h,
            p_logit_e, p_lat, p_eh, p_ey, p_acc, p_xn, p_qi, p_iw, p_hf, p_cat;
 };
@@ -164,6 +165,19 @@ static int compile(M5Gpu *g, const char *kernels, char *err, size_t cap) {
     return 0;
 }
 
+/* Bytes a prefill command holds per token row (its activations and the indexer's scores), for the
+ * pool's budget. */
+static double prefill_row_bytes(const M5Gpu *g) {
+    const M5Config *c = &g->m->c;
+    const double D = c->hidden, H = c->gdp_heads, C = H * c->gdp_dk + c->gdp_steps * H * (c->gdp_dk + c->gdp_dv);
+    const double hmax = c->ffn_hidden > c->expert_hidden ? c->ffn_hidden : c->expert_hidden;
+    const double floats = c->streams * D + 7 * D + 2 * C + 2 * H * c->gdp_dv + H + c->gdp_steps * H +
+                          2.0 * c->heads * c->head_dim + c->dsa_dim + hmax + c->experts + 2 * c->latent +
+                          (double)c->used * (c->expert_hidden + c->latent) + c->dsa_heads * (c->dsa_dim + 1.0) +
+                          g->n_ctx + c->dsa_topk;
+    return floats * sizeof(float);
+}
+
 static int open_pool(M5Gpu *g, uint32_t slots, char *err, size_t cap) {
     const M5Model *m = g->m;
     const M5Config *c = &m->c;
@@ -195,6 +209,8 @@ static int open_pool(M5Gpu *g, uint32_t slots, char *err, size_t cap) {
         for (uint32_t b = 0; b < c->blocks; b++) attn += c->mixer[b] == '*';
         if (g->n_ctx > 32768)
             budget -= (double)(g->n_ctx - 32768) * attn * (2.0 * c->head_dim + c->dsa_dim) * sizeof(float);
+        /* and prefill commands past 128 tokens their rows */
+        if (g->tmax > 128) budget -= (double)(g->tmax - 128) * prefill_row_bytes(g);
         slots = (uint32_t)(budget / (double)(bytes[0] + bytes[1]));
     }
     if (slots > g->n_layers * c->experts) slots = g->n_layers * c->experts;
@@ -252,6 +268,10 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
         g->m = m;
         g->fd = -1;
         g->n_ctx = n_ctx;
+        /* prefill commands of 1024 tokens: the experts of a command are read and decoded once
+         * (106 -> 270 tokens/s on 4096 tokens against 128, bench/m5/prefill_20261218) */
+        const char *chunk = getenv("PICOFORGE_M5_CHUNK");
+        g->tmax = chunk && atoi(chunk) >= 32 && atoi(chunk) <= 2048 ? (uint32_t)atoi(chunk) : 1024;
         const M5Config *c = &m->c;
         g->dev = MTLCreateSystemDefaultDevice();
         g->queue = [g->dev newCommandQueue];
@@ -283,7 +303,7 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
             }
         g->act = [g->dev newBufferWithLength:top * sizeof(float) options:MTLResourceStorageModeShared];
         size_t pt = 0;
-        const size_t T = TMAX, U = c->used;
+        const size_t T = g->tmax, U = c->used;
         g->p_streams = region(&pt, T * c->streams * D);
         g->p_cur = region(&pt, T * D);
         g->p_short = region(&pt, T * D);
@@ -390,6 +410,8 @@ void m5_gpu_keep(M5Gpu *g, uint32_t n) {
 }
 
 uint32_t m5_gpu_pos(const M5Gpu *g) { return g->pos; }
+uint32_t m5_gpu_chunk(const M5Gpu *g) { return g->tmax; }
+void m5_gpu_prefill_continues(M5Gpu *g, int more) { g->prefill_more = more; }
 M5PoolStats m5_gpu_pool_stats(const M5Gpu *g) { return m5_pool_stats(g->pool); }
 uint32_t m5_gpu_pool_slots(const M5Gpu *g) { return m5_pool_slots(g->pool); }
 double m5_gpu_last_seconds(const M5Gpu *g) { return g->last_seconds; }
@@ -1038,11 +1060,12 @@ static int cmp_u32(const void *a, const void *b) {
 }
 
 /* The host side of one MoE layer of a prefill command: the distinct experts of its T * used routes
- * made resident, grouped with the pairs routed to each, and the grids of the grouped kernels. */
+ * made resident, the pairs sorted by expert, and tiles of up to 32 pairs of one expert (slot, first
+ * pair, count) with the grids of m5_expert_mm. */
 static int group_layer(M5Gpu *g, uint32_t l, uint32_t T, uint32_t *slots_out, size_t *n_slots) {
     const M5Config *c = &g->m->c;
     const uint32_t U = c->used, n = T * U;
-    const int32_t *ids = (const int32_t *)g->proutes.contents + (size_t)l * TMAX * U * 2;
+    const int32_t *ids = (const int32_t *)g->proutes.contents + (size_t)l * g->tmax * U * 2;
     uint32_t *key = malloc(n * sizeof(uint32_t)), *uniq_slot = malloc(n * sizeof(uint32_t));
     int32_t *uniq = malloc(n * sizeof(int32_t));
     if (!key || !uniq || !uniq_slot) { free(key); free(uniq); free(uniq_slot); return -1; }
@@ -1052,24 +1075,26 @@ static int group_layer(M5Gpu *g, uint32_t l, uint32_t T, uint32_t *slots_out, si
     for (uint32_t i = 0; i < n; i++)
         if (!i || key[i] >> 16 != key[i - 1] >> 16) uniq[nu++] = (int32_t)(key[i] >> 16);
     if (m5_pool_acquire(g->pool, l, uniq, nu, uniq_slot)) { free(key); free(uniq); free(uniq_slot); return -1; }
-    uint32_t *groups = (uint32_t *)g->pgroups.contents + (size_t)l * TMAX * U * 3;
-    uint32_t *pairs = (uint32_t *)g->ppairs.contents + (size_t)l * TMAX * U;
-    uint32_t gi = 0;
+    uint32_t *groups = (uint32_t *)g->pgroups.contents + (size_t)l * g->tmax * U * 3;
+    uint32_t *pairs = (uint32_t *)g->ppairs.contents + (size_t)l * g->tmax * U;
+    uint32_t gi = 0, nt = 0;
     for (uint32_t i = 0; i < n; i++) {
-        if (!i || key[i] >> 16 != key[i - 1] >> 16) {
-            groups[gi * 3] = uniq_slot[gi];
-            groups[gi * 3 + 1] = i;
-            groups[gi * 3 + 2] = 0;
-            gi++;
+        const int start = !i || key[i] >> 16 != key[i - 1] >> 16;
+        if (start) gi++;
+        if (start || groups[(nt - 1) * 3 + 2] == 32) {
+            groups[nt * 3] = uniq_slot[gi - 1];
+            groups[nt * 3 + 1] = i;
+            groups[nt * 3 + 2] = 0;
+            nt++;
         }
-        groups[(gi - 1) * 3 + 2]++;
+        groups[(nt - 1) * 3 + 2]++;
         pairs[i] = key[i] & 0xffffu;
     }
     uint32_t *grid3 = (uint32_t *)g->pgrid.contents + (size_t)l * 6;
     const M5Block *k = NULL;
     for (uint32_t b = 0; b < c->blocks; b++) if (c->ffn[b] == 'E' && g->moe_index[b] == l) k = &g->m->b[b];
-    grid3[0] = k->ex_w1.rows / 4; grid3[1] = nu; grid3[2] = 1;
-    grid3[3] = k->ex_w2.rows / 4; grid3[4] = nu; grid3[5] = 1;
+    grid3[0] = k->ex_w1.rows / 32; grid3[1] = nt; grid3[2] = 1;
+    grid3[3] = k->ex_w2.rows / 32; grid3[4] = nt; grid3[5] = 1;
     memcpy(slots_out, uniq_slot, nu * sizeof(uint32_t));
     *n_slots = nu;
     free(key); free(uniq); free(uniq_slot);
@@ -1112,7 +1137,7 @@ static void mtp_fill(Enc *E, uint32_t T) {
     E->T = 1;
 }
 
-static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *logits, int32_t *greedy, char *err, size_t cap) {
+static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, int more, float *logits, int32_t *greedy, char *err, size_t cap) {
     const M5Model *m = g->m;
     const M5Config *c = &m->c;
     const uint32_t D = c->hidden, S = c->streams, U = c->used;
@@ -1132,9 +1157,9 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
             read_t(&E, T, k->attn_conn.read, k->attn_norm, P(g, g->p_cur), k->sc_read, k->sc_norm, P(g, g->p_short));
             mm(&E, &k->router, P(g, g->p_short), D, P(g, g->p_logit_e), c->experts, T, 0, 0);
             RouteArgs ra = {c->experts, U, (uint32_t)c->normalize_weights, (uint32_t)c->bias_on_logits, c->routed_scale, {0}};
-            const size_t at = (size_t)l * TMAX * U * 8;
+            const size_t at = (size_t)l * g->tmax * U * 8;
             bind(&E, P(g, g->p_logit_e), 0); bind(&E, W(g, k->router_bias), 1);
-            bind(&E, (Buf){g->proutes, at, 0}, 2); bind(&E, (Buf){g->proutes, at + (size_t)TMAX * U * 4, 0}, 3);
+            bind(&E, (Buf){g->proutes, at, 0}, 2); bind(&E, (Buf){g->proutes, at + (size_t)g->tmax * U * 4, 0}, 3);
             args(&E, &ra, sizeof ra, 4);
             grid(&E, K_ROUTE_T, MTLSizeMake(T, 1, 1), c->experts);
             [E.e endEncoding];
@@ -1159,17 +1184,18 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
             E.e = nil;
             [E.cb encodeWaitForEvent:g->event value:base + 2 * l + 2];
             new_encoder(&E);
-            const size_t gat = (size_t)l * TMAX * U * 3 * 4, pat = (size_t)l * TMAX * U * 4, rat = (size_t)l * TMAX * U * 8;
+            const size_t gat = (size_t)l * g->tmax * U * 3 * 4, pat = (size_t)l * g->tmax * U * 4, rat = (size_t)l * g->tmax * U * 8;
+            const Buf wts = {g->proutes, rat + (size_t)g->tmax * U * 4, 0};
             GroupArgs ua = {k->ex_w1.rows, k->ex_w1.cols, 0, U, c->clamp, 1, {0}};
             bind(&E, (Buf){g->pool_buf[0], 0, 0}, 0); bind(&E, P(g, g->p_lat), 1); bind(&E, P(g, g->p_eh), 2);
-            bind(&E, (Buf){g->pgroups, gat, 0}, 3); bind(&E, (Buf){g->ppairs, pat, 0}, 4); args(&E, &ua, sizeof ua, 5);
-            [E.e setComputePipelineState:g->pso[K_EUP_G]];
+            bind(&E, (Buf){g->pgroups, gat, 0}, 3); bind(&E, (Buf){g->ppairs, pat, 0}, 4); bind(&E, wts, 5);
+            args(&E, &ua, sizeof ua, 6);
+            [E.e setComputePipelineState:g->pso[K_EMM]];
             [E.e dispatchThreadgroupsWithIndirectBuffer:g->pgrid indirectBufferOffset:(size_t)l * 24 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             GroupArgs da = {k->ex_w2.rows, k->ex_w2.cols, 0, U, c->clamp, 0, {0}};
             bind(&E, (Buf){g->pool_buf[1], 0, 0}, 0); bind(&E, P(g, g->p_eh), 1); bind(&E, P(g, g->p_ey), 2);
-            bind(&E, (Buf){g->pgroups, gat, 0}, 3); bind(&E, (Buf){g->ppairs, pat, 0}, 4);
-            bind(&E, (Buf){g->proutes, rat + (size_t)TMAX * U * 4, 0}, 5); args(&E, &da, sizeof da, 6);
-            [E.e setComputePipelineState:g->pso[K_EDOWN_G]];
+            bind(&E, (Buf){g->pgroups, gat, 0}, 3); bind(&E, (Buf){g->ppairs, pat, 0}, 4); bind(&E, wts, 5);
+            args(&E, &da, sizeof da, 6);
             [E.e dispatchThreadgroupsWithIndirectBuffer:g->pgrid indirectBufferOffset:(size_t)l * 24 + 12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             VecArgs sa = {Lt, U, c->eps, 0, 0, 0, 0, 0};
             bind(&E, P(g, g->p_ey), 0); bind(&E, W(g, k->lat_norm), 1); bind(&E, P(g, g->p_acc), 2); args(&E, &sa, sizeof sa, 3);
@@ -1194,6 +1220,10 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
     }
     [E.e endEncoding];
     [E.cb commit];
+    /* A command followed by more of the prompt sends its experts first to evict (m5_pool.h). The
+     * prompt's last keeps them, for the decode that follows (it needs every layer; keeping the early
+     * layers' experts, as the cyclic order does, cost the decode after a long prompt 15-30%). */
+    const int cyclic = more;
     uint32_t *held = malloc((size_t)c->experts * sizeof(uint32_t)), *prev = malloc((size_t)c->experts * sizeof(uint32_t));
     size_t n_held = 0, n_prev = 0;
     int bad = held && prev ? 0 : 3;
@@ -1204,7 +1234,7 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
         }
         if (bad) break;
         /* the previous layer's experts are done (this signal follows them): unpin them */
-        m5_pool_release(g->pool, prev, n_prev);
+        if (cyclic) m5_pool_release_first(g->pool, prev, n_prev); else m5_pool_release(g->pool, prev, n_prev);
         if (group_layer(g, l, T, held, &n_held)) { bad = 2; break; }
         uint32_t *t = prev; prev = held; held = t;
         n_prev = n_held;
@@ -1212,7 +1242,8 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
     }
     if (bad) g->event.signaledValue = base + 2 * g->n_moe + 2;
     [E.cb waitUntilCompleted];
-    if (prev) m5_pool_release(g->pool, prev, n_prev);
+    if (prev && cyclic) m5_pool_release_first(g->pool, prev, n_prev);
+    else if (prev) m5_pool_release(g->pool, prev, n_prev);
     free(held); free(prev);
     g->event_value = base + 2 * g->n_moe + 2;
     if (bad) return fail(err, cap, bad == 1 ? "m5 gpu: router event never came" : "m5 gpu: expert pool failed");
@@ -1226,25 +1257,33 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
     return 0;
 }
 
+enum { TAIL = 128 };
+
 int m5_gpu_prefill(M5Gpu *g, const int32_t *tokens, uint32_t n, float *logits, int32_t *greedy, char *err, size_t cap) {
     const M5Config *c = &g->m->c;
     if (g->pos + n > g->n_ctx) return fail(err, cap, "m5 gpu: context full (%u)", g->n_ctx);
     @autoreleasepool {
+        double gpu = 0;
         for (uint32_t done = 0; done < n;) {
-            uint32_t T = n - done < TMAX ? n - done : TMAX;
+            uint32_t T = n - done < g->tmax ? n - done : g->tmax;
             /* a command is all dense or all sparse attention: split at position top_k */
             if (g->pos < c->dsa_topk && g->pos + T > c->dsa_topk) T = c->dsa_topk - g->pos;
+            /* the prompt's last 128 tokens in a command of their own, which keeps its experts: the
+             * pool then holds those of the last tokens in every layer, as the decode wants */
+            if (!g->prefill_more && done + T == n && T > TAIL) T -= TAIL;
             const int last = done + T == n;
-            if (prefill_chunk(g, tokens + done, T, last ? logits : NULL, last ? greedy : NULL, err, cap)) return -1;
+            if (prefill_chunk(g, tokens + done, T, !last || g->prefill_more, last ? logits : NULL, last ? greedy : NULL, err, cap)) return -1;
+            gpu += g->last_seconds;
             done += T;
         }
+        g->last_seconds = gpu;                     /* the whole prompt's GPU time */
     }
     return 0;
 }
 
 /* The indexer for T token rows of x (positions pos..pos+T-1, keys already in the cache): their
  * scores over every earlier position, then the top_k of each into sel. Uses the prefill regions
- * p_xn, p_qi, p_iw (T <= TMAX). */
+ * p_xn, p_qi, p_iw (T <= tmax). */
 static void select_positions(Enc *E, uint32_t b, Buf x, uint32_t T, uint32_t pos) {
     M5Gpu *g = E->g;
     const M5Config *c = &g->m->c;

@@ -19,7 +19,7 @@ void m5_gpu_close(M5Gpu *g);
 /* Decodes `token` at the next position. logits (vocab floats) and trace ([blocks, streams, hidden])
  * may be NULL; greedy receives the argmax. Returns 0, or -1 (error text in err). */
 int m5_gpu_token(M5Gpu *g, int32_t token, float *logits, float *trace, int32_t *greedy, char *err, size_t cap);
-/* Decodes n prompt tokens in commands of up to 128 (dense products as GEMMs, routed experts grouped
+/* Decodes n prompt tokens in commands of up to m5_gpu_chunk (dense products as GEMMs, routed experts grouped
  * so each is read once per command); logits and greedy as for the last token of m5_gpu_token. */
 int m5_gpu_prefill(M5Gpu *g, const int32_t *tokens, uint32_t n, float *logits, int32_t *greedy, char *err, size_t cap);
 /* Speculative decoding. m5_gpu_tokens decodes T (1..M5_GPU_ROWS, at most m5_gpu_max_rows) tokens
@@ -48,7 +48,11 @@ void m5_gpu_reset(M5Gpu *g);
 int m5_gpu_state_write(M5Gpu *g, FILE *f);
 int m5_gpu_state_read(M5Gpu *g, FILE *f);
 uint32_t m5_gpu_pos(const M5Gpu *g);
+uint32_t m5_gpu_chunk(const M5Gpu *g);       /* tokens of one prefill command */
+/* Whether the next m5_gpu_prefill calls continue the prompt of the coming ones (callers that prefill
+ * a prompt in pieces): only its last piece keeps its experts for the decode. Default 0. */
+void m5_gpu_prefill_continues(M5Gpu *g, int more);
 M5PoolStats m5_gpu_pool_stats(const M5Gpu *g);
 uint32_t m5_gpu_pool_slots(const M5Gpu *g);
-double m5_gpu_last_seconds(const M5Gpu *g);   /* GPU time of the last token */
+double m5_gpu_last_seconds(const M5Gpu *g);   /* GPU time of the last step, draft or prefill call */
 #endif

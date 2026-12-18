@@ -234,7 +234,8 @@ opencode 2.4.3 also reads this format. Select `picoforge/pf` with `/models`.
   read again; `none` and `medium` start the same. With Inkling, a change comes after the system
   prompt, so the conversation after it may be read again. Mistral 5 also has two levels (its
   settings `high` and `none`, placed before the first user message): a change reads the
-  conversation again from there.
+  conversation again from there. Its first opencode prompt (about 12,800 tokens: instructions and
+  11 tools) takes about 50 s to read; after that, checkpoints and the live state keep the turns short.
 - **Titles.** opencode asks for a session title in a separate request, to the same model unless
   another one is set for it. With checkpoints on, that costs the main conversation one checkpoint
   save and load, not a new prefill. opencode 2.4.3 uses the `none` variant for it when it comes

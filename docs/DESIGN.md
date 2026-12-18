@@ -129,6 +129,15 @@ streams of before the block's mixer, so the mixer and the shared expert run whil
 turns the generated text into the canonical form the parsers read, and saves the state for
 checkpoints (`m5_gpu_state_write`). Decoding with drafts is shared with `pf` (`m5_decode.*`).
 
+The prefill runs commands of 1024 tokens. The routed experts of a command run as grouped GEMMs: the
+host sorts the command's token-expert pairs by expert, and each threadgroup multiplies 32 rows of
+one expert by up to 32 of its pairs on simdgroup matrices, decoding the MXFP4 weights once per
+block. A command uses most of the 14,336 experts, more than the pool holds, and runs the layers in
+order: so while more of the prompt follows, the experts of the layer just finished are evicted
+first (with LRU, every command evicted what the next one needed first). The prompt's last 128
+tokens run as a command of their own that keeps its experts, which leaves the pool with those of
+the last tokens in every layer for the decode.
+
 A decode step takes 1 to 4 token rows. Every kernel computes each row exactly as a one-row step does,
 so a row's logits do not depend on the rows beside it: a token and its drafts decoded together give
 the logits of decoding them one by one, bit for bit (`tests/m5_spec.c`). The recurrent state of each

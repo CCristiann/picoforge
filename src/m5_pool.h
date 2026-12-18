@@ -23,6 +23,10 @@ void m5_pool_destroy(M5Pool *);
  * Returns 0, or -1 when no slot can be freed or a read fails (nothing stays pinned). */
 int m5_pool_acquire(M5Pool *, uint32_t layer, const int32_t *experts, size_t n, uint32_t *slots);
 void m5_pool_release(M5Pool *, const uint32_t *slots, size_t n);
+/* The same, but the slots become the first to evict: a prefill runs the layers in a cycle, so the
+ * layer just finished is the one needed furthest ahead (keeping it, as LRU does, evicts what the
+ * next command needs first once its experts outnumber the slots). */
+void m5_pool_release_first(M5Pool *, const uint32_t *slots, size_t n);
 void *m5_pool_region(const M5Pool *, int matrix, size_t *bytes);
 uint32_t m5_pool_slots(const M5Pool *);
 /* Warm-up: loads up to `count` (<= 16) missing experts of `layer` from `first` into free slots,

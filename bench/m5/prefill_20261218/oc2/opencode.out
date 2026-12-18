@@ -1,0 +1,10 @@
+La somma è **100**. Ho salvato solo `100` in `sum.txt`.
+
+--- stderr
+[0m
+> build · Mistral-5-Nano
+[0m→ [0mRead nums.txt 
+> build · Mistral-5-Nano
+[0m← [0mWrite sum.txt
+Created file successfully: sum.txt
+> build · Mistral-5-Nano
