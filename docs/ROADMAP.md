@@ -18,6 +18,7 @@ context. Figures marked A/B come from alternating pairs, not from the 20-run pro
 | Cheap long verifies | Kernels that serve a decode row and an 8-row verify on the matrix units, for the experts, the dense and the HC matrices; the Q8_0 prototype alone was slower at 1-3 rows. |
 | Inkling in `pf-agent` | Saved sessions and compaction are missing. |
 | Inkling protocol benchmarks | Decode and prefill figures of stages L5 to L10 are A/B pairs. The 20-run protocol covers only the comparison with Qwen4. |
+| Mistral 5 Nano | MTP drafts (the layer is in the GGUF), prefill on the Neural Accelerators, fewer expert gates, protocol benchmarks. |
 
 Not goals: image or audio input, batched sessions, GPU backends other than Metal.
 
@@ -89,6 +90,19 @@ Experimental. Stages L0 to L11.
 | 2026-12-02 | L10 | Long-context decode: each key read once, wider merge | 24.1 to 30.2 tokens/s after 31K tokens, same bits | `bench/ink2/long_decode_20261202`, `merge_20261202` |
 | 2026-12-02 | L11 | 8-bit dense weights, opt-in, a model change | Decode 43.0 to 49.1 tokens/s; KL 0.0075, same top-1 97.1%, perplexity +0.25% | `bench/ink2/dense8_20261202` |
 
+## Mistral 5 Nano
+
+Experimental. Stages N0 to N5, all on 2026-12-18; single runs, evidence in `bench/m5/bringup_20261218`.
+
+| Stage | Content | Result |
+|:-|:-|:-|
+| N0 | Converter by HTTP ranges, tokenizer, FP32 reference | MXFP4 experts bit-exact; tokenizer equal to Transformers on 10 texts; GGUF against the original weights: KL 0.0014, same top-1 98.4% |
+| N1 | C forward on the CPU | G3: 1.8e-6 against the reference |
+| N2 | Metal decode with the experts in an SSD pool | 1.7e-6 against the CPU path; 27 tokens/s with a 2048-expert pool |
+| N3 | Prefill in commands of 128 tokens | 96 tokens/s on 1000 tokens (cold pool), 2.2e-6 against the CPU path |
+| N4 | Sparse attention past 2048 positions on the GPU | 1.5e-6 against the CPU path at top_k 16; 3000-token prompt at 107 tokens/s |
+| N5 | Expert kernels that share their inputs, pool filled at start | Experts 169 to 240 GB/s; decode 35.8 to 38.7 tokens/s; 26 GiB pool at normal memory pressure |
+
 ## Negative results
 
 A negative result is committed with its measurement before the code is removed. The list is not
@@ -110,6 +124,8 @@ complete; the log has the others.
 | 2026-12-10 | Qwen4 35B: HC matrices in 4 bits (MLX affine, groups of 64), measured only | KL to BF16 0.076 to 0.153, top-1 87.7 to 83.1%; not built | `bench/qwen4-35b/hc_q4_20261210` |
 | 2026-12-10 | Q8_0 HC down kernel with 2 to 8 rows per threadgroup | Same bits, no gain (x and gain rereads hit the cache) | commit `e032aebd` |
 | 2026-12-10 | Q8_0 HC down kernel with the dense Q8_0 lane map | G3 2.477e-6, no gain: a dispatch and its barrier cost about 6 us whatever they read | commit `98b2a9c4` |
+| 2026-12-18 | Mistral 5 experts: MXFP4 decoded with integer arithmetic instead of a table | 105-131 GB/s against 169 GB/s; not kept | `bench/m5/bringup_20261218` |
+| 2026-12-18 | Mistral 5: expert pool of 30-36 GiB | Memory pressure warn once full; default 26 GiB | `bench/m5/bringup_20261218` |
 
 ## Before Qwen3.8
 

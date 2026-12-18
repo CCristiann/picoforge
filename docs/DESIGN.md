@@ -7,8 +7,9 @@ the [Glossary](GLOSSARY.md).
 
 ## Scope
 
-* Two engines: `qwen4` for the `qwen4exp` architecture (Qwen3.8 Flash Next, Qwen4 35B A3B) and
-  `ink2` for `inkling2_loop` (Inkling 2 Mini). [Models](MODELS.md) describes each model.
+* Three engines: `qwen4` for the `qwen4exp` architecture (Qwen3.8 Flash Next, Qwen4 35B A3B),
+  `ink2` for `inkling2_loop` (Inkling 2 Mini) and `m5` for `nemochonk` (Mistral 5 Nano).
+  [Models](MODELS.md) describes each model.
 * One process loads one model and serves one conversation at a time.
 * One target machine family: Apple M5 with 64 GB.
 * Not goals: image or audio input, batched sessions, GPU backends other than Metal, arbitrary GGUF
@@ -71,7 +72,7 @@ reads the architecture name from the GGUF header and starts the matching engine.
    sessions to disk. The server saves checkpoints, found again by token prefix.
 
 Data read from the SSD during inference: Qwen's n-gram table always, and the routed experts of the
-Q4 file, which are kept in a pool of recently used experts.
+Qwen Q4 file and of Mistral 5 Nano, which are kept in a pool of recently used experts.
 
 ## Qwen4 engine
 
@@ -105,6 +106,21 @@ never implement an operator again.
 | DSpark draft model, CPU and Metal | `ink2_dspark.*`, `ink2_dspark_gpu.*` |
 | Speculation inside the decode step | `ink2_spec.*` |
 | `pf` entry and terminal chat backend | `ink2_run.*` |
+
+## M5 engine
+
+| Content | Files |
+|:-|:-|
+| Configuration and weights from the GGUF | `m5_model.*` |
+| Tokenizer (Tekken) | `m5_tokenizer.*`, with `ink2_unicode.*` and the BPE tables of `qwen4_bpe.c` |
+| CPU forward, the reference path | `m5_cpu.c` |
+| Metal decode and prefill, sparse attention, the expert gates | `m5_gpu.*`, `m5.metal` |
+| Routed experts read from the SSD into a pool | `m5_pool.*` |
+| `pf` entry and terminal chat backend | `m5_run.*` |
+
+A decode command stops once per MoE block on a shared event: the host reads the experts the GPU
+chose, makes them resident in the pool and lets the command go on. The model's router reads the
+streams of before the block's mixer, so the mixer and the shared expert run while the host works.
 
 ## Shared modules
 

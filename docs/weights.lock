@@ -42,3 +42,7 @@ f77f351497d0f9143b8164a20170468715b77265370f75b5bc06e08c78e54330  reference/Qwen
 # G3 passes against the FP32 reference (bench/qwen4-35b/g3_20261204); quality against the BF16
 # checkpoint in bench/qwen4-35b/quality_20261205.
 0a8d6a6e3022118e54c64472d62e93d966fea3519b375de6d1e5a8283c5a5493  Qwen4-35B-A3B-Q4/Qwen4-35B-A3B-Q4.gguf
+# Mistral 5 Nano, written by tools/m5/convert.py from mistralai/NemoChonk-Nano-95B-A7B-Preview
+# revision 734979ee6f2e51b194a223139ce58b00f7a6dde2 (read by range requests, not stored).
+# Written 2026-12-18; 55209508160 bytes. Only picoforge loads it.
+3494735dad94d6969621be8e5b880ac9f185831b8654f3329d0266fdc63c7f39  Mistral-5-Nano/Mistral-5-Nano.gguf

@@ -20,3 +20,11 @@ Single runs unless noted: not the 20-run protocol.
 The GGUF against the original weights (`tools/oracle/m5_reference.py` on 64 C tokens against a
 layer-by-layer FP32 run of the safetensors through mlx-lm PR #2203): KL mean 0.0014, median 0.0004,
 same top-1 98.4%. The difference is the Q8_0 dense matrices (the experts are bit-exact).
+
+Rejected:
+
+| Run | What | Result |
+|:-|:-|:-|
+| `kb2` | experts with MXFP4 decoded by integer arithmetic (no table) | 105 GB/s (131 with either kernel alone) against 169 GB/s |
+| `warm2` | 30 GiB pool filled in the background | footprint 34.5 GiB, memory pressure warn: the guard stopped the run |
+| `warm3` | 30 GiB pool without the warm-up | pressure normal at 28.9 GiB, but only because the pool was not yet full |
