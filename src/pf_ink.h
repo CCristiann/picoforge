@@ -11,6 +11,7 @@
 #include "pf_session.h"
 
 typedef struct PfInk PfInk;
+extern const PfBackend pf_ink_backend;                 /* the functions below, for pf_session and pf-server */
 
 bool pf_ink_detect(const char *model_path);            /* the GGUF's architecture is inkling2_loop */
 /* qwen4_metallib: the absolute path of picoforge.metallib; Inkling's library is build/ink2/ next to it */

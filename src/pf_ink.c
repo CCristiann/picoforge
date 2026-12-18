@@ -621,3 +621,42 @@ void pf_ink_reply_key(const Qwen4Json *message, Buf *out) {
         if (args) json_value(out, args, true);
     }
 }
+
+/* ------------------------------------------------------------ the backend table (pf_backend.h) */
+
+static void be_close(void *k) { pf_ink_close(k); }
+static void be_reset(void *k) { pf_ink_reset(k); }
+static size_t be_append(void *k, PfSession *s, const PfMsg *m, size_t n) { return pf_ink_append(k, s, m, n); }
+static char *be_reply(void *k, PfSession *s, size_t added, const PfStream *st, PfReplyStats *rs) {
+    return pf_ink_reply(k, s, added, st, rs);
+}
+static size_t be_render(void *k, const Qwen4Json *m, const Qwen4Json *t, bool thinking, int32_t *out, size_t cap) {
+    return pf_ink_render(k, m, t, thinking, out, cap);
+}
+static size_t be_position(const void *k) { return pf_ink_position(k); }
+static int be_state_write(void *k, FILE *f) { return pf_ink_state_write(k, f); }
+static int be_state_read(void *k, FILE *f) { return pf_ink_state_read(k, f); }
+static void be_sampler(void *k, float t, float p, int tk, float mp) { pf_ink_sampler(k, t, p, tk, mp); }
+static bool be_prefill(void *k, const int32_t *ids, size_t held, size_t upto, PfProgressFn progress, void *ctx, size_t *done) {
+    return pf_ink_prefill(k, ids, held, upto, progress, ctx, done);
+}
+static size_t be_generate(void *k, int32_t *ids, size_t held, size_t total, size_t limit, bool thinking, PfTextFn text,
+                          PfProgressFn progress, void *ctx, PfReplyStats *st) {
+    (void)thinking;                                     /* Inkling's reply always opens with its reasoning part */
+    return pf_ink_generate(k, ids, held, total, limit, text, progress, ctx, st);
+}
+static size_t be_system_end(const void *k, const int32_t *ids, size_t n) { return pf_ink_system_end(k, ids, n); }
+static const char *be_token_text(const void *k, int32_t id, size_t *len) { return pf_ink_token_text(k, id, len); }
+static size_t be_render_reply(void *k, const Qwen4Json *m, int32_t *out, size_t cap) { return pf_ink_render_reply(k, m, out, cap); }
+static size_t be_render_after(void *k, const Qwen4Json *m, size_t at, int32_t *out, size_t n, size_t cap) {
+    return pf_ink_render_after(k, m, at, out, n, cap);
+}
+static uint64_t be_model_id(const void *k) {
+    const Gguf *g = pf_ink_gguf(k);
+    uint64_t id = fnv1a(g->header, g->data_offset < g->header_size ? g->data_offset : g->header_size);
+    return pf_ink_dense8(k) ? id ^ 0x38746962386e6564ull : id;   /* "den8bit8": states of the 8-bit model apart */
+}
+
+const PfBackend pf_ink_backend = {"Inkling 2", be_close, be_reset, be_append, be_reply, be_render, be_position,
+    be_state_write, be_state_read, be_sampler, be_prefill, be_generate, be_system_end, be_token_text, be_render_reply,
+    be_render_after, pf_ink_reply_key, be_model_id};

@@ -30,7 +30,7 @@ pf pf-bench: $(OBJ) src/pf_models.o $(METALLIB)
 # pf's main. pf_session/pf_tools/pf_web/pf_util (and pf_ink, the Inkling 2 backend) are shared with pf-server;
 # pf_agent.c is only the terminal interface.
 ENGINE_OBJ := $(filter-out src/pf.o,$(OBJ))
-PF_OBJ     := src/pf_models.o src/pf_util.o src/pf_web.o src/pf_tools.o src/pf_session.o src/pf_term.o src/pf_json.o src/pf_ink.o
+PF_OBJ     := src/pf_models.o src/pf_util.o src/pf_web.o src/pf_tools.o src/pf_session.o src/pf_term.o src/pf_json.o src/pf_ink.o src/pf_m5.o
 pf-agent: src/pf_agent.o $(PF_OBJ) $(ENGINE_OBJ) $(METALLIB)
 	$(CC) $(CFLAGS) -o $@ src/pf_agent.o $(PF_OBJ) $(ENGINE_OBJ) $(LDFLAGS) $(FRAMEWORKS)
 # pf-server: the HTTP API (OpenAI and Anthropic formats) for coding agents.
