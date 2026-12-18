@@ -259,7 +259,7 @@ int m5_cli(int argc, char **argv) {
         else if (!strcmp(o, "-h") || !strcmp(o, "--help")) {
             puts("Mistral 5 (nemochonk) options: -p TEXT  -c CTX  -n N  --effort none|high  --system TEXT\n"
                  "  --temp T  --top-p P  --top-k K  --min-p P  --seed S  --think / --no-think  --power 1..100\n"
-                 "  --experts N (routed experts kept in memory; default ~36 GiB of them)  --kernels FILE\n"
+                 "  --experts N (routed experts kept in memory; default 26 GiB of them, filled in the background at start)  --kernels FILE\n"
                  "  --runs-jsonl FILE (with -p: the timings of the answer)\nWithout -p, the chat (/help inside).");
             return 0;
         } else die("pf: option %s is not supported for Mistral 5 models (pf -m nano -h)", o);

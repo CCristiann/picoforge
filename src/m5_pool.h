@@ -25,5 +25,10 @@ int m5_pool_acquire(M5Pool *, uint32_t layer, const int32_t *experts, size_t n, 
 void m5_pool_release(M5Pool *, const uint32_t *slots, size_t n);
 void *m5_pool_region(const M5Pool *, int matrix, size_t *bytes);
 uint32_t m5_pool_slots(const M5Pool *);
+/* Warm-up: loads up to `count` (<= 16) missing experts of `layer` from `first` into free slots,
+ * never evicting; returns how many. m5_pool_used: slots holding an expert. Thread-safe, as are
+ * acquire and release. */
+uint32_t m5_pool_warm(M5Pool *, uint32_t layer, uint32_t first, uint32_t count);
+uint32_t m5_pool_used(M5Pool *);
 M5PoolStats m5_pool_stats(const M5Pool *);
 #endif

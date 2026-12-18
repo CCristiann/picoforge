@@ -9,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 
 typedef struct { uint32_t rows, cols, act, accumulate; float clamp; } MvArgs;
 typedef struct { uint32_t n, streams; float eps; uint32_t pad; } VecArgs;
@@ -46,6 +47,8 @@ struct M5Gpu {
     id<MTLBuffer> pool_buf[2];
     M5Pool *pool;
     int fd;
+    pthread_t warm;                               /* fills the pool's free slots after open */
+    _Atomic int warm_stop, warm_running;
     id<MTLSharedEvent> event;
     uint64_t event_value;
     uint32_t moe_index[M5_MAX_BLOCKS], n_moe;    /* MoE block -> its pool layer */
@@ -153,8 +156,9 @@ static int open_pool(M5Gpu *g, uint32_t slots, char *err, size_t cap) {
         bytes[1] = (size_t)k->ex_w2.rows * (k->ex_w2.cols / 32) * 17;
         g->n_moe++;
     }
-    if (!slots) {   /* default: 36 GiB, the R5 budget that kept the Q4 Qwen run at normal pressure */
-        const double budget = 36.0 * (1 << 30);
+    if (!slots) {   /* default: 26 GiB. A full 30-36 GiB pool (Qwen R5's budget) with the 5.2 GiB of dense
+                     * weights raised the memory pressure to warn and stalled the GPU (12-18) */
+        const double budget = 26.0 * (1 << 30);
         slots = (uint32_t)(budget / (double)(bytes[0] + bytes[1]));
     }
     if (slots > g->n_moe * c->experts) slots = g->n_moe * c->experts;
@@ -170,6 +174,20 @@ static int open_pool(M5Gpu *g, uint32_t slots, char *err, size_t cap) {
         if (!g->pool_buf[r]) return fail(err, cap, "m5 gpu: cannot wrap the expert pool");
     }
     return 0;
+}
+
+/* After open, the free slots fill with experts spread evenly over the MoE layers (4 at a time, so
+ * a decode that needs the pool waits at most one such read), until the pool is full: the first
+ * replies then read few experts from the SSD. */
+static void *warm_pool(void *arg) {
+    M5Gpu *g = arg;
+    const uint32_t E = g->m->c.experts, slots = m5_pool_slots(g->pool);
+    for (uint32_t e = 0; e < E && !g->warm_stop; e += 4)
+        for (uint32_t l = 0; l < g->n_moe && !g->warm_stop; l++) {
+            if (m5_pool_used(g->pool) >= slots) return NULL;
+            m5_pool_warm(g->pool, l, e, 4);
+        }
+    return NULL;
 }
 
 int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_ctx, uint32_t pool_slots,
@@ -268,6 +286,7 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
             return fail(err, cap, "m5 gpu: cannot allocate the state for %u positions", n_ctx);
         }
         m5_gpu_reset(g);
+        if (!getenv("PICOFORGE_M5_NO_WARM") && pthread_create(&g->warm, NULL, warm_pool, g) == 0) g->warm_running = 1;
         *out = g;
         return 0;
     }
@@ -275,6 +294,7 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
 
 void m5_gpu_close(M5Gpu *g) {
     if (!g) return;
+    if (g->warm_running) { g->warm_stop = 1; pthread_join(g->warm, NULL); }
     @autoreleasepool {
         for (int k = 0; k < K_COUNT; k++) g->pso[k] = nil;
         g->dense = g->act = g->state = g->kv = g->table = g->routes = g->ids_host = nil;

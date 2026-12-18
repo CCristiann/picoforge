@@ -2,6 +2,7 @@
  * list of unpinned slots. */
 #include "m5_pool.h"
 #include <dispatch/dispatch.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -21,7 +22,8 @@ struct M5Pool {
     uint32_t *owner;              /* [slots] -> layer * experts + expert, NONE if free */
     uint32_t *pins;               /* [slots] */
     uint32_t *prev, *next;        /* LRU list of unpinned slots; head = least recent */
-    uint32_t head, tail;
+    uint32_t head, tail, used;    /* used: slots that hold an expert */
+    pthread_mutex_t lock;         /* the warm-up thread and the decode share the pool */
     M5PoolStats stats;
 };
 
@@ -61,6 +63,7 @@ M5Pool *m5_pool_create(int fd, const uint64_t *offsets, uint32_t layers, uint32_
         p->region[m] = r;
     }
     memset(p->where, 0xff, (size_t)layers * experts * sizeof(uint32_t));
+    pthread_mutex_init(&p->lock, NULL);
     p->head = p->tail = NONE;
     for (uint32_t s = 0; s < slots; s++) { p->owner[s] = NONE; p->prev[s] = p->next[s] = NONE; lru_push(p, s); }
     return p;
@@ -68,6 +71,7 @@ M5Pool *m5_pool_create(int fd, const uint64_t *offsets, uint32_t layers, uint32_
 
 void m5_pool_destroy(M5Pool *p) {
     if (!p) return;
+    if (p->offset_copy) pthread_mutex_destroy(&p->lock);
     for (int m = 0; m < 2; m++) if (p->region[m]) munmap(p->region[m], p->region_bytes[m]);
     free(p->offset_copy); free(p->where); free(p->owner); free(p->pins); free(p->prev); free(p->next);
     free(p);
@@ -89,7 +93,18 @@ static void read_one(void *ctx, size_t i) {
     }
 }
 
+static int acquire_locked(M5Pool *p, uint32_t layer, const int32_t *experts, size_t n, uint32_t *slots);
+
 int m5_pool_acquire(M5Pool *p, uint32_t layer, const int32_t *experts, size_t n, uint32_t *slots) {
+    pthread_mutex_lock(&p->lock);
+    const int rc = acquire_locked(p, layer, experts, n, slots);
+    pthread_mutex_unlock(&p->lock);
+    return rc;
+}
+
+static void release_locked(M5Pool *p, const uint32_t *slots, size_t n);
+
+static int acquire_locked(M5Pool *p, uint32_t layer, const int32_t *experts, size_t n, uint32_t *slots) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     uint32_t *miss_slot = malloc((n ? n : 1) * sizeof(uint32_t)), *miss_expert = malloc((n ? n : 1) * sizeof(uint32_t));
@@ -103,6 +118,7 @@ int m5_pool_acquire(M5Pool *p, uint32_t layer, const int32_t *experts, size_t n,
             if (s == NONE) goto fail;
             lru_remove(p, s);
             if (p->owner[s] != NONE) { p->where[p->owner[s]] = NONE; p->stats.evictions++; }
+            else p->used++;
             p->owner[s] = key;
             p->where[key] = s;
             miss_slot[misses] = s;
@@ -121,7 +137,7 @@ int m5_pool_acquire(M5Pool *p, uint32_t layer, const int32_t *experts, size_t n,
         dispatch_apply_f(misses * 2, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &r, read_one);
         p->stats.bytes_read += misses * (p->bytes[0] + p->bytes[1]);
         if (r.failed) {
-            for (size_t i = 0; i < misses; i++) { p->where[p->owner[miss_slot[i]]] = NONE; p->owner[miss_slot[i]] = NONE; }
+            for (size_t i = 0; i < misses; i++) { p->where[p->owner[miss_slot[i]]] = NONE; p->owner[miss_slot[i]] = NONE; p->used--; }
             goto fail;
         }
     }
@@ -130,12 +146,18 @@ int m5_pool_acquire(M5Pool *p, uint32_t layer, const int32_t *experts, size_t n,
     free(miss_slot); free(miss_expert);
     return 0;
 fail:
-    m5_pool_release(p, slots, pinned);
+    release_locked(p, slots, pinned);
     free(miss_slot); free(miss_expert);
     return -1;
 }
 
 void m5_pool_release(M5Pool *p, const uint32_t *slots, size_t n) {
+    pthread_mutex_lock(&p->lock);
+    release_locked(p, slots, n);
+    pthread_mutex_unlock(&p->lock);
+}
+
+static void release_locked(M5Pool *p, const uint32_t *slots, size_t n) {
     for (size_t i = 0; i < n; i++) {
         const uint32_t s = slots[i];
         if (p->pins[s] && --p->pins[s] == 0) lru_push(p, s);
@@ -148,4 +170,25 @@ void *m5_pool_region(const M5Pool *p, int matrix, size_t *bytes) {
 }
 
 uint32_t m5_pool_slots(const M5Pool *p) { return p->slots; }
+
+/* Fills free slots only (never evicts): `count` experts of `layer` starting at expert `first`.
+ * Returns how many it loaded, 0 when the pool is full. */
+uint32_t m5_pool_warm(M5Pool *p, uint32_t layer, uint32_t first, uint32_t count) {
+    int32_t ids[16];
+    uint32_t slots[16], n = 0;
+    pthread_mutex_lock(&p->lock);
+    for (uint32_t e = first; e < first + count && e < p->experts && n < 16; e++)
+        if (p->where[layer * p->experts + e] == NONE && p->used + n < p->slots) ids[n++] = (int32_t)e;
+    if (n && acquire_locked(p, layer, ids, n, slots) == 0) release_locked(p, slots, n);
+    else n = 0;
+    pthread_mutex_unlock(&p->lock);
+    return n;
+}
+
+uint32_t m5_pool_used(M5Pool *p) {
+    pthread_mutex_lock(&p->lock);
+    const uint32_t u = p->used;
+    pthread_mutex_unlock(&p->lock);
+    return u;
+}
 M5PoolStats m5_pool_stats(const M5Pool *p) { return p->stats; }
