@@ -33,12 +33,15 @@
 #include <unistd.h>
 
 /* Running averages for the choice of k: keep[i] = P(draft i kept | drafts before it kept),
- * step_ms[t] = GPU time of a step of t rows, draft_ms = of one draft. Started from the reference
- * machine's numbers (bench/m5/mtp_20261218). */
-typedef struct { double keep[M5_GPU_ROWS], step_ms[M5_GPU_ROWS + 1], draft_ms; } Policy;
+ * draft_ms = GPU time of one draft, scale = measured over expected step time. The expected GPU time
+ * of a step of t rows is scale * STEP_MS[t]: the shape measured on warm experts, the level learned
+ * from every step (one average per row count was only updated when chosen, so a size measured slow
+ * once, on a cold pool, stayed unchosen). Started from bench/m5/mtp_20261218. */
+static const double STEP_MS[M5_GPU_ROWS + 1] = {0, 26.7, 29.9, 35.2, 41.1};
+typedef struct { double keep[M5_GPU_ROWS], scale, draft_ms; } Policy;
 
 static void policy_init(Policy *p) {
-    *p = (Policy){{0.75, 0.65, 0.55, 0.5}, {0, 27.0, 30.0, 35.0, 41.0}, 2.4};
+    *p = (Policy){{0.75, 0.65, 0.55, 0.5}, 1.0, 2.4};
 }
 
 static uint32_t policy_pick(const Policy *p, uint32_t max) {
@@ -47,7 +50,7 @@ static uint32_t policy_pick(const Policy *p, uint32_t max) {
     for (uint32_t k = 1; k <= max; k++) {
         chain *= p->keep[k - 1];
         tokens += chain;                          /* the kept drafts and the token after them */
-        const double rate = tokens / (p->step_ms[k + 1] + k * p->draft_ms);
+        const double rate = tokens / (p->scale * STEP_MS[k + 1] + k * p->draft_ms);
         if (rate > best_rate) { best_rate = rate; best = k; }
     }
     return best;
@@ -56,7 +59,7 @@ static uint32_t policy_pick(const Policy *p, uint32_t max) {
 static void policy_update(Policy *p, uint32_t k, uint32_t kept, double step_s, double draft_s) {
     const double a = 0.05;
     for (uint32_t i = 0; i < k && i <= kept; i++) p->keep[i] += a * ((i < kept ? 1.0 : 0.0) - p->keep[i]);
-    p->step_ms[k + 1] += a * (1e3 * step_s - p->step_ms[k + 1]);
+    p->scale += a * (1e3 * step_s / STEP_MS[k + 1] - p->scale);
     p->draft_ms += a * (1e3 * draft_s / k - p->draft_ms);
 }
 
@@ -205,9 +208,9 @@ static bool turn(Run *r, const char *user, QW4Printer *printer, ChatStats *s) {
             int32_t in[M5_GPU_ROWS], greedy[M5_GPU_ROWS];
             pairs[n_pairs - 1] = id;
             in[0] = id;
-            if (m5_gpu_draft(r->gpu, pairs, n_pairs, k, r->draft_vocab, in + 1, err, sizeof err)) die("pf: %s", err);
-            const double draft_s = m5_gpu_last_seconds(r->gpu);
-            if (m5_gpu_tokens(r->gpu, in, k + 1, r->rows, greedy, err, sizeof err)) die("pf: %s", err);
+            double draft_s = 0;
+            if (m5_gpu_spec(r->gpu, pairs, n_pairs, k, r->draft_vocab, r->rows, in + 1, greedy, &draft_s, err, sizeof err))
+                die("pf: %s", err);
             const double step_s = m5_gpu_last_seconds(r->gpu);
             r->draft_s += draft_s;
             r->verify_s += step_s;

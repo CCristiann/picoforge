@@ -36,6 +36,11 @@ void m5_gpu_keep(M5Gpu *g, uint32_t n);
 int m5_gpu_draft(M5Gpu *g, const int32_t *next, uint32_t n_pairs, uint32_t depth, uint32_t head_rows,
                  int32_t *drafts, char *err, size_t cap);
 void m5_gpu_draft_logits(const M5Gpu *g, float *out);   /* tests: the last draft's logits (vocab floats) */
+/* A draft of `depth` then the step of its token (pairs[n_pairs-1]) and drafts: m5_gpu_draft and
+ * m5_gpu_tokens in two commands queued together (the step reads the drafts on the GPU). logits and
+ * greedy: depth + 1 rows; draft_s (may be NULL): the draft command's GPU time. */
+int m5_gpu_spec(M5Gpu *g, const int32_t *pairs, uint32_t n_pairs, uint32_t depth, uint32_t head_rows,
+                float *logits, int32_t *drafts, int32_t *greedy, double *draft_s, char *err, size_t cap);
 void m5_gpu_reset(M5Gpu *g);
 uint32_t m5_gpu_pos(const M5Gpu *g);
 M5PoolStats m5_gpu_pool_stats(const M5Gpu *g);

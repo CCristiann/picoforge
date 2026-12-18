@@ -580,11 +580,9 @@ static uint64_t now_ns(void) {
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
-/* Commits E's command and serves its gates; returns 0, or -1 with err. */
-static int run_gated(M5Gpu *g, Enc *E, const Gates *G, uint64_t base, char *err, size_t cap) {
+/* Serves the gates of a committed command (event values from base), waits for it; 0, or -1 with err. */
+static int serve(M5Gpu *g, id<MTLCommandBuffer> cb, const Gates *G, uint64_t base, char *err, size_t cap) {
     const uint32_t U = g->m->c.used;
-    [E->e endEncoding];
-    [E->cb commit];
     uint32_t pinned[(M5_MAX_BLOCKS + ROWS) * 16 * ROWS];
     size_t n_pinned = 0;
     int bad = 0;
@@ -593,7 +591,7 @@ static int run_gated(M5Gpu *g, Enc *E, const Gates *G, uint64_t base, char *err,
     for (uint32_t i = 0; i < G->n && !bad; i++) {
         const uint64_t ready = base + 2 * i + 1, t0 = now_ns();
         while (g->event.signaledValue < ready) {
-            if (E->cb.status >= MTLCommandBufferStatusCompleted || now_ns() - t0 > 4000000000ull) { bad = 1; break; }
+            if (cb.status >= MTLCommandBufferStatusCompleted || now_ns() - t0 > 4000000000ull) { bad = 1; break; }
         }
         if (bad) break;
         const size_t n = (size_t)G->rows[i] * U;
@@ -603,14 +601,25 @@ static int run_gated(M5Gpu *g, Enc *E, const Gates *G, uint64_t base, char *err,
         n_pinned += n;
         g->event.signaledValue = base + 2 * i + 2;
     }
-    if (bad) g->event.signaledValue = base + 2 * G->n + 2;   /* let the GPU finish */
-    [E->cb waitUntilCompleted];
+    if (bad && g->event.signaledValue < base + 2 * G->n + 2) g->event.signaledValue = base + 2 * G->n + 2;   /* let the GPU finish */
+    [cb waitUntilCompleted];
     m5_pool_release(g->pool, pinned, n_pinned);
-    g->event_value = base + 2 * G->n + 2;
     if (bad) return fail(err, cap, bad == 1 ? "m5 gpu: router event never came" : "m5 gpu: expert pool read failed");
-    if (E->cb.error) return fail(err, cap, "m5 gpu: %s", E->cb.error.localizedDescription.UTF8String);
-    g->last_seconds = E->cb.GPUEndTime - E->cb.GPUStartTime;
+    if (cb.error) return fail(err, cap, "m5 gpu: %s", cb.error.localizedDescription.UTF8String);
+    g->last_seconds = cb.GPUEndTime - cb.GPUStartTime;
     return 0;
+}
+
+/* Ends E's encoding and commits it; the command's gates take the event values after base. */
+static void commit_cmd(M5Gpu *g, Enc *E, const Gates *G, uint64_t base) {
+    [E->e endEncoding];
+    [E->cb commit];
+    g->event_value = base + 2 * G->n + 2;
+}
+
+static int run_gated(M5Gpu *g, Enc *E, const Gates *G, uint64_t base, char *err, size_t cap) {
+    commit_cmd(g, E, G, base);
+    return serve(g, E->cb, G, base, err, cap);
 }
 
 /* ---------------------------------------------------------------- decode step */
@@ -622,22 +631,24 @@ uint32_t m5_gpu_max_rows(const M5Gpu *g) {
     return n;
 }
 
-static int step(M5Gpu *g, const int32_t *tokens, uint32_t T, float *logits, float *trace, int32_t *greedy,
-                char *err, size_t cap) {
+/* ids_host (ints): 0.. the tokens of a step or a draft's pairs; 16.. a step's greedy picks;
+ * IDS_STEP.. the tokens of a step that follows a draft: its token, then the drafts (IDS_DRAFT..). */
+enum { IDS_GREEDY = 16, IDS_STEP = 48, IDS_DRAFT = 49 };
+
+/* Encodes a decode step of E->T rows whose tokens are at int tok_at of ids_host (gates into G from
+ * event value base). */
+static void encode_step(M5Gpu *g, Enc *E_, Gates *G_, uint64_t base, uint32_t tok_at, int trace) {
     const M5Model *m = g->m;
     const M5Config *c = &m->c;
-    if (!T || T > m5_gpu_max_rows(g)) return fail(err, cap, "m5 gpu: %u rows do not fit at position %u", T, g->pos);
-    @autoreleasepool {
+    Enc E = *E_;
+    Gates G = *G_;
+    const uint32_t T = E.T;
+    {
         const uint32_t D = c->hidden, S = c->streams;
-        memcpy(g->ids_host.contents, tokens, T * sizeof(int32_t));
-        Enc E = {g, [g->queue commandBuffer], nil, T};
-        new_encoder(&E);
         VecArgs ea = {D, S, 0, 0, 0, 0, 0, 0};
-        bind(&E, W(g, m->embed.data), 0); bind(&E, (Buf){g->ids_host, 0, 0}, 1); bind(&E, A(g, R_STREAMS), 2);
+        bind(&E, W(g, m->embed.data), 0); bind(&E, (Buf){g->ids_host, tok_at * 4, 0}, 1); bind(&E, A(g, R_STREAMS), 2);
         args(&E, &ea, sizeof ea, 3);
         threads2(&E, K_EMBED, D, T);
-        const uint64_t base = g->event_value;
-        Gates G = {0};
         const Buf st = A(g, R_STREAMS);
         for (uint32_t b = 0; b < c->blocks; b++) {
             const M5Block *k = &m->b[b];
@@ -677,16 +688,40 @@ static int step(M5Gpu *g, const int32_t *tokens, uint32_t T, float *logits, floa
         read_norm(&E, st, S, m->output_read, m->output_norm, A(g, R_HFIN), NULL, NULL, A(g, R_HFIN));
         mv(&E, &m->output, A(g, R_HFIN), A(g, R_LOGITS), 0, 0);
         VecArgs aa = {c->vocab, 0, 0, 0, g->a_ld[R_LOGITS], 0, 0, 0};
-        bind(&E, A(g, R_LOGITS), 0); bind(&E, (Buf){g->ids_host, 64, 0}, 1); args(&E, &aa, sizeof aa, 2);
+        bind(&E, A(g, R_LOGITS), 0); bind(&E, (Buf){g->ids_host, IDS_GREEDY * 4, 0}, 1); args(&E, &aa, sizeof aa, 2);
         grid(&E, K_ARGMAX, MTLSizeMake(T, 1, 1), 1024);
-        if (run_gated(g, &E, &G, base, err, cap)) return -1;
+    }
+    *E_ = E;
+    *G_ = G;
+}
+
+/* After a step's command: its rows' logits, the trace, the greedy picks; the position moves on. */
+static void finish_step(M5Gpu *g, uint32_t T, float *logits, float *trace, int32_t *greedy) {
+    const M5Config *c = &g->m->c;
+    const uint32_t D = c->hidden, S = c->streams;
+    {
         const float *act = g->act.contents;
         for (uint32_t t = 0; logits && t < T; t++)
             memcpy(logits + (size_t)t * c->vocab, act + g->a_off[R_LOGITS] + (size_t)t * g->a_ld[R_LOGITS], (size_t)c->vocab * sizeof(float));
         if (trace) memcpy(trace, act + g->a_off[R_TRACE], (size_t)c->blocks * S * D * sizeof(float));
-        if (greedy) memcpy(greedy, (const int32_t *)g->ids_host.contents + 16, T * sizeof(int32_t));
+        if (greedy) memcpy(greedy, (const int32_t *)g->ids_host.contents + IDS_GREEDY, T * sizeof(int32_t));
         g->pos += T;
         g->step_rows = g->h_rows = T;
+    }
+}
+
+static int step(M5Gpu *g, const int32_t *tokens, uint32_t T, float *logits, float *trace, int32_t *greedy,
+                char *err, size_t cap) {
+    if (!T || T > m5_gpu_max_rows(g)) return fail(err, cap, "m5 gpu: %u rows do not fit at position %u", T, g->pos);
+    @autoreleasepool {
+        memcpy(g->ids_host.contents, tokens, T * sizeof(int32_t));
+        Enc E = {g, [g->queue commandBuffer], nil, T};
+        new_encoder(&E);
+        const uint64_t base = g->event_value;
+        Gates G = {0};
+        encode_step(g, &E, &G, base, 0, trace != NULL);
+        if (run_gated(g, &E, &G, base, err, cap)) return -1;
+        finish_step(g, T, logits, trace, greedy);
         return 0;
     }
 }
@@ -732,31 +767,31 @@ void m5_gpu_draft_logits(const M5Gpu *g, float *out) {
     memcpy(out, (const float *)g->act.contents + g->a_off[R_LOGITS], (size_t)g->m->c.vocab * sizeof(float));
 }
 
-int m5_gpu_draft(M5Gpu *g, const int32_t *next, uint32_t n_pairs, uint32_t depth, uint32_t head_rows,
-                 int32_t *drafts, char *err, size_t cap) {
+static int draft_check(const M5Gpu *g, uint32_t n_pairs, uint32_t depth, char *err, size_t cap) {
+    if (!g->m->has_mtp) return fail(err, cap, "m5 gpu: the GGUF has no MTP layer");
+    if (!n_pairs || n_pairs > g->h_rows || !depth || depth > ROWS - 1 || g->pos + depth > g->n_ctx + 1)
+        return fail(err, cap, "m5 gpu: draft of %u pairs, depth %u at position %u (%u hidden rows)", n_pairs, depth, g->pos, g->h_rows);
+    return 0;
+}
+
+/* Encodes a draft chain of `depth` (pairs at ids_host 0.., drafts to IDS_DRAFT..). */
+static void encode_draft(M5Gpu *g, Enc *E_, Gates *G_, uint64_t base, uint32_t n_pairs, uint32_t depth, uint32_t head_rows) {
     const M5Model *m = g->m;
     const M5Config *c = &m->c;
-    if (!m->has_mtp) return fail(err, cap, "m5 gpu: the GGUF has no MTP layer");
-    if (!n_pairs || n_pairs > g->h_rows || !depth || depth > ROWS || g->pos + depth > g->n_ctx + 1)
-        return fail(err, cap, "m5 gpu: draft of %u pairs, depth %u at position %u (%u hidden rows)", n_pairs, depth, g->pos, g->h_rows);
     const uint32_t b = c->blocks, D = c->hidden;
     const M5Block *k = &m->b[b];
     M5Mat head = m->output;
     if (head_rows && head_rows < head.rows) head.rows = head_rows;
-    @autoreleasepool {
-        int32_t *ids = g->ids_host.contents;
-        memcpy(ids, next, n_pairs * sizeof(int32_t));
-        Enc E = {g, [g->queue commandBuffer], nil, n_pairs};
-        new_encoder(&E);
-        const uint64_t base = g->event_value;
-        Gates G = {0};
+    Enc E = *E_;
+    Gates G = *G_;
+    {
         for (uint32_t i = 0; i < depth; i++) {
             /* draft 0 first catches up the pairs of the rows kept since the last draft (keys only),
              * then drafts from the last one; draft i > 0 pairs its own output with draft i-1 */
             const uint32_t T = i ? 1 : n_pairs, lr = T - 1, idx = i ? g->pos + i - 1 : g->pos - n_pairs;
             E.T = T;
             VecArgs ea = {D, 1, 0, 0, 0, 0, 0, 0};
-            bind(&E, W(g, m->embed.data), 0); bind(&E, (Buf){g->ids_host, i ? (32 + i - 1) * 4 : 0, 0}, 1);
+            bind(&E, W(g, m->embed.data), 0); bind(&E, (Buf){g->ids_host, i ? (IDS_DRAFT + i - 1) * 4 : 0, 0}, 1);
             bind(&E, A(g, R_MX), 2); args(&E, &ea, sizeof ea, 3);
             threads2(&E, K_EMBED, D, T);
             rms1(&E, A(g, R_MX), m->mtp_norm_e, A(g, R_CAT));
@@ -781,11 +816,62 @@ int m5_gpu_draft(M5Gpu *g, const int32_t *next, uint32_t n_pairs, uint32_t depth
             rms1(&E, x, m->mtp_norm, A(g, R_MH));                /* also the next draft's hidden */
             mv(&E, &head, A(g, R_MH), A(g, R_LOGITS), 0, 0);
             VecArgs aa = {head.rows, 0, 0, 0, g->a_ld[R_LOGITS], 0, 0, 0};
-            bind(&E, A(g, R_LOGITS), 0); bind(&E, (Buf){g->ids_host, (32 + i) * 4, 0}, 1); args(&E, &aa, sizeof aa, 2);
+            bind(&E, A(g, R_LOGITS), 0); bind(&E, (Buf){g->ids_host, (IDS_DRAFT + i) * 4, 0}, 1); args(&E, &aa, sizeof aa, 2);
             grid(&E, K_ARGMAX, MTLSizeMake(1, 1, 1), 1024);
         }
+    }
+    *E_ = E;
+    *G_ = G;
+}
+
+int m5_gpu_draft(M5Gpu *g, const int32_t *next, uint32_t n_pairs, uint32_t depth, uint32_t head_rows,
+                 int32_t *drafts, char *err, size_t cap) {
+    if (draft_check(g, n_pairs, depth, err, cap)) return -1;
+    @autoreleasepool {
+        int32_t *ids = g->ids_host.contents;
+        memcpy(ids, next, n_pairs * sizeof(int32_t));
+        Enc E = {g, [g->queue commandBuffer], nil, n_pairs};
+        new_encoder(&E);
+        const uint64_t base = g->event_value;
+        Gates G = {0};
+        encode_draft(g, &E, &G, base, n_pairs, depth, head_rows);
         if (run_gated(g, &E, &G, base, err, cap)) return -1;
-        memcpy(drafts, ids + 32, depth * sizeof(int32_t));
+        memcpy(drafts, ids + IDS_DRAFT, depth * sizeof(int32_t));
+        return 0;
+    }
+}
+
+/* The draft command is committed, then the step's, which reads the drafts where the draft command
+ * wrote them: the GPU goes from one to the other while the host serves the gates of both. */
+int m5_gpu_spec(M5Gpu *g, const int32_t *pairs, uint32_t n_pairs, uint32_t depth, uint32_t head_rows,
+                float *logits, int32_t *drafts, int32_t *greedy, double *draft_s, char *err, size_t cap) {
+    if (draft_check(g, n_pairs, depth, err, cap)) return -1;
+    if (depth + 1 > m5_gpu_max_rows(g)) return fail(err, cap, "m5 gpu: %u rows do not fit at position %u", depth + 1, g->pos);
+    @autoreleasepool {
+        int32_t *ids = g->ids_host.contents;
+        memcpy(ids, pairs, n_pairs * sizeof(int32_t));
+        ids[IDS_STEP] = pairs[n_pairs - 1];
+        Enc D = {g, [g->queue commandBuffer], nil, n_pairs};
+        new_encoder(&D);
+        const uint64_t base_d = g->event_value;
+        Gates GD = {0};
+        encode_draft(g, &D, &GD, base_d, n_pairs, depth, head_rows);
+        commit_cmd(g, &D, &GD, base_d);
+        Enc S = {g, [g->queue commandBuffer], nil, depth + 1};
+        new_encoder(&S);
+        const uint64_t base_s = g->event_value;
+        Gates GS = {0};
+        encode_step(g, &S, &GS, base_s, IDS_STEP, 0);
+        commit_cmd(g, &S, &GS, base_s);
+        if (serve(g, D.cb, &GD, base_d, err, cap)) {
+            g->event.signaledValue = g->event_value;              /* let the step's command finish too */
+            [S.cb waitUntilCompleted];
+            return -1;
+        }
+        if (draft_s) *draft_s = g->last_seconds;
+        if (serve(g, S.cb, &GS, base_s, err, cap)) return -1;
+        memcpy(drafts, ids + IDS_DRAFT, depth * sizeof(int32_t));
+        finish_step(g, depth + 1, logits, NULL, greedy);
         return 0;
     }
 }
