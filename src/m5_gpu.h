@@ -29,6 +29,13 @@ enum { M5_GPU_ROWS = 4 };
 int m5_gpu_tokens(M5Gpu *g, const int32_t *tokens, uint32_t T, float *logits, int32_t *greedy, char *err, size_t cap);
 uint32_t m5_gpu_max_rows(const M5Gpu *g);
 void m5_gpu_keep(M5Gpu *g, uint32_t n);
+/* MTP drafts. next[j] (j < n_pairs) is the token after each of the last n_pairs decoded positions
+ * (the kept rows of the last step, or the last prompt token): their pairs enter the MTP layer's
+ * cache, the last one drafts drafts[0], and each draft drafts the next (depth in all). head_rows:
+ * the drafts pick among the first head_rows tokens only (0: all). */
+int m5_gpu_draft(M5Gpu *g, const int32_t *next, uint32_t n_pairs, uint32_t depth, uint32_t head_rows,
+                 int32_t *drafts, char *err, size_t cap);
+void m5_gpu_draft_logits(const M5Gpu *g, float *out);   /* tests: the last draft's logits (vocab floats) */
 void m5_gpu_reset(M5Gpu *g);
 uint32_t m5_gpu_pos(const M5Gpu *g);
 M5PoolStats m5_gpu_pool_stats(const M5Gpu *g);

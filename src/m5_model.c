@@ -135,79 +135,81 @@ static const float *vec(Loader *L, uint32_t n, const char *fmt, ...) {
     return (const float *)(L->m->map + t->file_offset);
 }
 
-static const float *conv(Loader *L, uint32_t channels, uint32_t taps, uint32_t b) {
-    snprintf(L->name, sizeof L->name, "blk.%u.gdp.conv.weight", b);
+static const float *conv(Loader *L, uint32_t channels, uint32_t taps, const char *p) {
+    snprintf(L->name, sizeof L->name, "%s.gdp.conv.weight", p);
     const GgufTensor *t = need(L, 2, taps, channels, 0);
     if (t && t->type != 0) L->bad = fail(L->err, L->cap, "m5: %s: type %u", L->name, t->type);
     return t && !L->bad ? (const float *)(L->m->map + t->file_offset) : NULL;
 }
 
-static M5Experts experts(Loader *L, uint32_t b, const char *which, uint32_t rows, uint32_t cols) {
-    snprintf(L->name, sizeof L->name, "blk.%u.experts.%s.weight", b, which);
+static M5Experts experts(Loader *L, const char *p, const char *which, uint32_t rows, uint32_t cols) {
+    snprintf(L->name, sizeof L->name, "%s.experts.%s.weight", p, which);
     const GgufTensor *t = need(L, 3, cols, rows, L->m->c.experts);
     if (!t) return (M5Experts){0};
     if (t->type != 39) { L->bad = fail(L->err, L->cap, "m5: %s: type %u, expected MXFP4", L->name, t->type); return (M5Experts){0}; }
     return (M5Experts){L->m->map + t->file_offset, L->m->c.experts, rows, cols};
 }
 
-static M5Conn connection(Loader *L, uint32_t b, const char *name) {
+static M5Conn connection(Loader *L, const char *p, const char *name) {
     uint32_t S = L->m->c.streams;
-    return (M5Conn){vec(L, S, "blk.%u.%s.read", b, name), vec(L, S, "blk.%u.%s.write", b, name),
-                    vec(L, S, "blk.%u.%s.retain", b, name)};
+    return (M5Conn){vec(L, S, "%s.%s.read", p, name), vec(L, S, "%s.%s.write", p, name),
+                    vec(L, S, "%s.%s.retain", p, name)};
 }
 
-static void load_block(Loader *L, uint32_t b) {
+/* Block b (its tensors under prefix p: "blk.N", or "mtp" for the MTP layer, which has one stream and
+ * so no stream connections). */
+static void load_block(Loader *L, uint32_t b, const char *p, int streams) {
     const M5Config *c = &L->m->c;
     M5Block *k = &L->m->b[b];
     uint32_t D = c->hidden, H = c->gdp_heads, R = c->gdp_steps;
-    k->attn_norm = vec(L, D, "blk.%u.attn_norm.weight", b);
-    k->attn_conn = connection(L, b, "attention_conn");
+    k->attn_norm = vec(L, D, "%s.attn_norm.weight", p);
+    if (streams) k->attn_conn = connection(L, p, "attention_conn");
     if (c->mixer[b] == 'M') {
-        k->gq = mat(L, H * c->gdp_dk, D, "blk.%u.gdp.q.weight", b);
-        k->gk = mat(L, R * H * c->gdp_dk, D, "blk.%u.gdp.k.weight", b);
-        k->gv = mat(L, R * H * c->gdp_dv, D, "blk.%u.gdp.v.weight", b);
-        k->gbeta = mat(L, R * H, D, "blk.%u.gdp.beta.weight", b);
-        k->gdecay = mat(L, H, D, "blk.%u.gdp.decay.weight", b);
-        k->ggate = mat(L, H * c->gdp_dv, D, "blk.%u.gdp.gate.weight", b);
-        k->go = mat(L, D, H * c->gdp_dv, "blk.%u.gdp.o.weight", b);
-        k->conv = conv(L, H * c->gdp_dk + R * H * (c->gdp_dk + c->gdp_dv), c->gdp_conv, b);
-        k->a_log = vec(L, H, "blk.%u.gdp.a_log", b);
-        k->dt_bias = vec(L, H, "blk.%u.gdp.dt_bias", b);
-        k->o_norm = vec(L, H * c->gdp_dv, "blk.%u.gdp.o_norm.weight", b);
+        k->gq = mat(L, H * c->gdp_dk, D, "%s.gdp.q.weight", p);
+        k->gk = mat(L, R * H * c->gdp_dk, D, "%s.gdp.k.weight", p);
+        k->gv = mat(L, R * H * c->gdp_dv, D, "%s.gdp.v.weight", p);
+        k->gbeta = mat(L, R * H, D, "%s.gdp.beta.weight", p);
+        k->gdecay = mat(L, H, D, "%s.gdp.decay.weight", p);
+        k->ggate = mat(L, H * c->gdp_dv, D, "%s.gdp.gate.weight", p);
+        k->go = mat(L, D, H * c->gdp_dv, "%s.gdp.o.weight", p);
+        k->conv = conv(L, H * c->gdp_dk + R * H * (c->gdp_dk + c->gdp_dv), c->gdp_conv, p);
+        k->a_log = vec(L, H, "%s.gdp.a_log", p);
+        k->dt_bias = vec(L, H, "%s.gdp.dt_bias", p);
+        k->o_norm = vec(L, H * c->gdp_dv, "%s.gdp.o_norm.weight", p);
     } else {
         uint32_t hd = c->head_dim, ih = c->dsa_heads, id = c->dsa_dim;
-        k->aq = mat(L, c->heads * hd, D, "blk.%u.attn.q.weight", b);
-        k->ak = mat(L, c->kv_heads * hd, D, "blk.%u.attn.k.weight", b);
-        k->av = mat(L, c->kv_heads * hd, D, "blk.%u.attn.v.weight", b);
-        k->ao = mat(L, D, c->heads * hd, "blk.%u.attn.o.weight", b);
-        k->iq_norm_w = vec(L, D, "blk.%u.idx.q_norm.weight", b);
-        k->iq_norm_b = vec(L, D, "blk.%u.idx.q_norm.bias", b);
-        k->iq = mat(L, ih * id, D, "blk.%u.idx.q.weight", b);
-        k->ik = mat(L, id, D, "blk.%u.idx.k.weight", b);
-        k->ik_norm_w = vec(L, id, "blk.%u.idx.k_norm.weight", b);
-        k->ik_norm_b = vec(L, id, "blk.%u.idx.k_norm.bias", b);
-        k->iw = mat(L, ih, D, "blk.%u.idx.w.weight", b);
+        k->aq = mat(L, c->heads * hd, D, "%s.attn.q.weight", p);
+        k->ak = mat(L, c->kv_heads * hd, D, "%s.attn.k.weight", p);
+        k->av = mat(L, c->kv_heads * hd, D, "%s.attn.v.weight", p);
+        k->ao = mat(L, D, c->heads * hd, "%s.attn.o.weight", p);
+        k->iq_norm_w = vec(L, D, "%s.idx.q_norm.weight", p);
+        k->iq_norm_b = vec(L, D, "%s.idx.q_norm.bias", p);
+        k->iq = mat(L, ih * id, D, "%s.idx.q.weight", p);
+        k->ik = mat(L, id, D, "%s.idx.k.weight", p);
+        k->ik_norm_w = vec(L, id, "%s.idx.k_norm.weight", p);
+        k->ik_norm_b = vec(L, id, "%s.idx.k_norm.bias", p);
+        k->iw = mat(L, ih, D, "%s.idx.w.weight", p);
     }
     if (!c->ffn[b]) return;
-    k->ffn_norm = vec(L, D, "blk.%u.ffn_norm.weight", b);
-    k->ffn_conn = connection(L, b, "ffn_conn");
+    k->ffn_norm = vec(L, D, "%s.ffn_norm.weight", p);
+    if (streams) k->ffn_conn = connection(L, p, "ffn_conn");
     if (c->ffn[b] == '-') {
-        k->w1 = mat(L, c->ffn_hidden, D, "blk.%u.ffn.w1.weight", b);
-        k->w2 = mat(L, D, c->ffn_hidden, "blk.%u.ffn.w2.weight", b);
+        k->w1 = mat(L, c->ffn_hidden, D, "%s.ffn.w1.weight", p);
+        k->w2 = mat(L, D, c->ffn_hidden, "%s.ffn.w2.weight", p);
         return;
     }
     uint32_t E = c->experts, Lt = c->latent, F = c->expert_hidden;
-    k->sc_read = vec(L, c->streams, "blk.%u.shortcut.read", b);
-    k->sc_norm = vec(L, D, "blk.%u.shortcut_norm.weight", b);
-    k->router = mat(L, E, D, "blk.%u.router.weight", b);
-    k->router_bias = vec(L, E, "blk.%u.router.bias", b);
-    k->lat_down = mat(L, Lt, D, "blk.%u.latent.down.weight", b);
-    k->lat_up = mat(L, D, Lt, "blk.%u.latent.up.weight", b);
-    k->lat_norm = vec(L, Lt, "blk.%u.latent.norm.weight", b);
-    k->sh_w1 = mat(L, F, D, "blk.%u.shared.w1.weight", b);
-    k->sh_w2 = mat(L, D, F, "blk.%u.shared.w2.weight", b);
-    k->ex_w1 = experts(L, b, "w1", F, Lt);
-    k->ex_w2 = experts(L, b, "w2", Lt, F);
+    if (streams) k->sc_read = vec(L, c->streams, "%s.shortcut.read", p);
+    k->sc_norm = vec(L, D, "%s.shortcut_norm.weight", p);
+    k->router = mat(L, E, D, "%s.router.weight", p);
+    k->router_bias = vec(L, E, "%s.router.bias", p);
+    k->lat_down = mat(L, Lt, D, "%s.latent.down.weight", p);
+    k->lat_up = mat(L, D, Lt, "%s.latent.up.weight", p);
+    k->lat_norm = vec(L, Lt, "%s.latent.norm.weight", p);
+    k->sh_w1 = mat(L, F, D, "%s.shared.w1.weight", p);
+    k->sh_w2 = mat(L, D, F, "%s.shared.w2.weight", p);
+    k->ex_w1 = experts(L, p, "w1", F, Lt);
+    k->ex_w2 = experts(L, p, "w2", Lt, F);
 }
 
 int m5_model_open(const char *path, M5Model *m, char *err, size_t cap) {
@@ -227,7 +229,22 @@ int m5_model_open(const char *path, M5Model *m, char *err, size_t cap) {
     m->output = mat(&L, c->vocab, c->hidden, "output.weight");
     m->output_norm = vec(&L, c->hidden, "output_norm.weight");
     m->output_read = vec(&L, c->streams, "output_read");
-    for (uint32_t b = 0; b < c->blocks && !L.bad; b++) load_block(&L, b);
+    for (uint32_t b = 0; b < c->blocks && !L.bad; b++) {
+        char p[16];
+        snprintf(p, sizeof p, "blk.%u", b);
+        load_block(&L, b, p, 1);
+    }
+    /* the MTP layer (draft head of speculative decoding), in block slot c->blocks */
+    if (!L.bad && find(&m->g, "mtp.linear.weight") && c->blocks < M5_MAX_BLOCKS) {
+        m->c.mixer[c->blocks] = '*';
+        m->c.ffn[c->blocks] = 'E';
+        load_block(&L, c->blocks, "mtp", 0);
+        m->mtp_linear = mat(&L, c->hidden, 2 * c->hidden, "mtp.linear.weight");
+        m->mtp_norm_e = vec(&L, c->hidden, "mtp.norm_e.weight");
+        m->mtp_norm_h = vec(&L, c->hidden, "mtp.norm_h.weight");
+        m->mtp_norm = vec(&L, c->hidden, "mtp.norm.weight");
+        m->has_mtp = !L.bad;
+    }
     if (L.bad) { m5_model_close(m); return -1; }
     return 0;
 }

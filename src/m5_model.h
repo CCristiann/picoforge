@@ -57,9 +57,14 @@ typedef struct {
     Gguf g;
     const uint8_t *map;
     size_t map_size;
-    M5Block b[M5_MAX_BLOCKS];
+    M5Block b[M5_MAX_BLOCKS];                             /* b[c.blocks]: the MTP layer, when has_mtp */
     M5Mat embed, output;
     const float *output_norm, *output_read;
+    /* MTP: x = mtp_linear(concat(rms(embed(next)) * norm_e, rms(h) * norm_h)), then block b[c.blocks]
+     * (attention and shortcut MoE on one stream), then rms(x) * mtp_norm and the output head */
+    int has_mtp;
+    M5Mat mtp_linear;
+    const float *mtp_norm_e, *mtp_norm_h, *mtp_norm;
 } M5Model;
 
 int m5_config_read(const Gguf *g, M5Config *c, char *err, size_t cap);
