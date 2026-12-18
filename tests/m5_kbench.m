@@ -136,6 +136,102 @@ int main(int argc, char **argv) {
         const double eb = (double)(b1 + b2) * 10 * nl;
         printf("experts: %u blocks x 10, %.2f GB, %.2f ms, %.0f GB/s\n", nl, eb / 1e9, te * 1e3, eb / te / 1e9);
         printf("total of these reads: %.2f ms per token\n", (td + th + te) * 1e3);
+        /* M5_KB_PREFILL=T: the prefill kernels for a command of T tokens: every dense Q8_0 matrix as a
+         * GEMM (m5_mm_q8), and each MoE block's experts as grouped GEMMs (m5_expert_mm) for T tokens
+         * routed to 10 of the first `pool` experts at random. Per token: GPU ms / T. */
+        const char *pre = getenv("M5_KB_PREFILL");
+        if (pre && atoi(pre) > 0) {
+            const uint32_t T = (uint32_t)atoi(pre), U = 10, pool = 512;
+            const char *kmm = getenv("M5_KB_MM") ? getenv("M5_KB_MM") : "m5_mm_q8";
+            id<MTLComputePipelineState> mm = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(kmm)] error:&e];
+            if (!mm) { fprintf(stderr, "prefill kernel missing\n"); return 1; }
+            typedef struct { uint32_t rows, cols, tokens, act, accumulate; float clamp; uint32_t ldx, ldy; } MmArgs;
+            typedef struct { uint32_t rows, cols, groups, used; float clamp; uint32_t act, pad[2]; } GroupArgs;
+            id<MTLBuffer> PX = [dev newBufferWithLength:(size_t)T * 16896 * 4 options:MTLResourceStorageModePrivate];
+            id<MTLBuffer> PY = [dev newBufferWithLength:(size_t)T * 16896 * 4 options:MTLResourceStorageModePrivate];
+            double tdm = run(q, ^(id<MTLComputeCommandEncoder> enc) {
+                [enc setComputePipelineState:mm];
+                for (size_t i = 0; i < nm; i++) {
+                    MmArgs a = {mats[i]->rows, mats[i]->cols, T, 0, 0, 16, mats[i]->cols, mats[i]->rows};
+                    [enc setBuffer:W offset:off[i] atIndex:0]; [enc setBuffer:PX offset:0 atIndex:1];
+                    [enc setBuffer:PY offset:0 atIndex:2]; [enc setBytes:&a length:sizeof a atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((mats[i]->rows + 31) / 32, (T + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+            });
+            /* routes: T tokens x U distinct experts of `pool`, grouped by expert; the experts' weights
+             * are the first `pool` experts of block 0 (one block's worth, reused for every block) */
+            const size_t eb1 = b1, eb2 = b2;
+            id<MTLBuffer> PE1 = [dev newBufferWithBytesNoCopy:(void *)((uintptr_t)moe[0]->ex_w1.data & ~(uintptr_t)16383)
+                                 length:((size_t)pool * eb1 + ((uintptr_t)moe[0]->ex_w1.data & 16383) + 16383) & ~(size_t)16383
+                                 options:MTLResourceStorageModeShared deallocator:nil];
+            id<MTLBuffer> PE2 = [dev newBufferWithBytesNoCopy:(void *)((uintptr_t)moe[0]->ex_w2.data & ~(uintptr_t)16383)
+                                 length:((size_t)pool * eb2 + ((uintptr_t)moe[0]->ex_w2.data & 16383) + 16383) & ~(size_t)16383
+                                 options:MTLResourceStorageModeShared deallocator:nil];
+            const size_t o1 = (uintptr_t)moe[0]->ex_w1.data & 16383, o2 = (uintptr_t)moe[0]->ex_w2.data & 16383;
+            uint32_t *cnt = calloc(pool, 4), *first = calloc(pool, 4), *fill = calloc(pool, 4);
+            uint32_t *route = malloc((size_t)T * U * 4);
+            srand(7);
+            for (uint32_t t = 0; t < T; t++)
+                for (uint32_t u = 0; u < U; u++) {
+                    uint32_t ex, dup;
+                    do { ex = (uint32_t)rand() % pool; dup = 0; for (uint32_t v = 0; v < u; v++) dup |= route[t * U + v] == ex; } while (dup);
+                    route[t * U + u] = ex;
+                    cnt[ex]++;
+                }
+            id<MTLBuffer> groups = [dev newBufferWithLength:(size_t)pool * 12 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> pairs = [dev newBufferWithLength:(size_t)T * U * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> pw = [dev newBufferWithLength:(size_t)T * U * 4 options:MTLResourceStorageModeShared];
+            uint32_t ng = 0, at2 = 0;
+            for (uint32_t ex = 0; ex < pool; ex++) {
+                if (!cnt[ex]) continue;
+                first[ex] = at2;
+                ((uint32_t *)groups.contents)[ng * 3] = ex;
+                ((uint32_t *)groups.contents)[ng * 3 + 1] = at2;
+                ((uint32_t *)groups.contents)[ng * 3 + 2] = cnt[ex];
+                at2 += cnt[ex];
+                ng++;
+            }
+            for (uint32_t i = 0; i < T * U; i++) {
+                const uint32_t ex = route[i];
+                ((uint32_t *)pairs.contents)[first[ex] + fill[ex]++] = i;
+                ((float *)pw.contents)[i] = 0.1f;
+            }
+            id<MTLBuffer> PH = [dev newBufferWithLength:(size_t)T * U * 4096 * 4 options:MTLResourceStorageModePrivate];
+            id<MTLBuffer> PL = [dev newBufferWithLength:(size_t)T * 768 * 4 options:MTLResourceStorageModePrivate];
+            id<MTLBuffer> PO = [dev newBufferWithLength:(size_t)T * U * 768 * 4 options:MTLResourceStorageModePrivate];
+            printf("prefill T=%u: dense GEMMs %.1f ms (%.3f ms/token)\n", T, tdm * 1e3, tdm * 1e3 / T);
+            const uint32_t F = moe[0]->ex_w1.rows, Lt = moe[0]->ex_w2.rows;
+            /* the grouped GEMM: tiles of up to 32 pairs of one expert */
+            id<MTLComputePipelineState> emm = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"m5_expert_mm"] error:&e];
+            if (emm) {
+                id<MTLBuffer> tiles = [dev newBufferWithLength:(size_t)(ng + T * U / 32 + 1) * 12 options:MTLResourceStorageModeShared];
+                uint32_t nt = 0;
+                for (uint32_t gi = 0; gi < ng; gi++) {
+                    const uint32_t *gg = (const uint32_t *)groups.contents + gi * 3;
+                    for (uint32_t at3 = 0; at3 < gg[2]; at3 += 32) {
+                        uint32_t *tt = (uint32_t *)tiles.contents + nt * 3;
+                        tt[0] = gg[0]; tt[1] = gg[1] + at3; tt[2] = gg[2] - at3 < 32 ? gg[2] - at3 : 32;
+                        nt++;
+                    }
+                }
+                double tem = run(q, ^(id<MTLComputeCommandEncoder> enc) {
+                    [enc setComputePipelineState:emm];
+                    for (uint32_t l = 0; l < nl; l++) {
+                        GroupArgs ua = {F, Lt, nt, U, 16, 1, {0}};
+                        [enc setBuffer:PE1 offset:o1 atIndex:0]; [enc setBuffer:PL offset:0 atIndex:1]; [enc setBuffer:PH offset:0 atIndex:2];
+                        [enc setBuffer:tiles offset:0 atIndex:3]; [enc setBuffer:pairs offset:0 atIndex:4]; [enc setBuffer:pw offset:0 atIndex:5];
+                        [enc setBytes:&ua length:sizeof ua atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(F / 32, nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        GroupArgs da = {Lt, F, nt, U, 16, 0, {0}};
+                        [enc setBuffer:PE2 offset:o2 atIndex:0]; [enc setBuffer:PH offset:0 atIndex:1]; [enc setBuffer:PO offset:0 atIndex:2];
+                        [enc setBytes:&da length:sizeof da atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(Lt / 32, nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                });
+                printf("prefill T=%u: experts as grouped GEMM, %u tiles: %.1f ms (%.3f ms/token)\n", T, nt, tem * 1e3, tem * 1e3 / T);
+            }
+            free(cnt); free(first); free(fill); free(route);
+        }
         m5_model_close(&m);
     }
     return 0;

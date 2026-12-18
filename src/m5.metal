@@ -785,83 +785,6 @@ kernel void m5_route_t(device const float *logits [[buffer(0)]], device const fl
     }
 }
 
-/* Grouped experts: the host lists, for each distinct expert of the block (a group), its slot and
- * the (token, choice) pairs routed to it. A simdgroup holds one weight row and runs it over the
- * group's pairs, so each expert row is read once per block. The grid's second axis is the group
- * count, written by the host into an indirect dispatch once the routes are known.
- * groups[g] = {slot, first pair, pair count}; pairs[i] = token * used + choice. */
-struct GroupArgs { uint rows, cols, groups, used; float clamp; uint act, pad[2]; };
-
-kernel void m5_expert_up_g(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
-                           device float *h [[buffer(2)]], device const uint *groups [[buffer(3)]],
-                           device const uint *pairs [[buffer(4)]], constant GroupArgs &a [[buffer(5)]],
-                           uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
-    const uint r = tg.x * sgs + sg, g = tg.y;
-    if (r >= a.rows) return;
-    const uint slot = groups[g * 3], first = groups[g * 3 + 1], count = groups[g * 3 + 2];
-    const uint nb = a.cols / 32;                  /* <= 32: one block per lane */
-    device const uchar *row = w + (ulong(slot) * a.rows + r) * nb * 17;
-    float wv[32];
-    if (lane < nb) {
-        device const uchar *blk = row + lane * 17;
-        const float scale = m5_e8m0(blk[0]);
-        for (uint i = 0; i < 16; i++) {
-            const uint c = blk[1 + i];
-            wv[i] = M5_E2M1[c & 15u] * scale;
-            wv[16 + i] = M5_E2M1[c >> 4] * scale;
-        }
-    }
-    for (uint p = 0; p < count; p++) {
-        const uint pair = pairs[first + p], tok = pair / a.used;
-        float s = 0.0f;
-        if (lane < nb) {
-            device const float *xb = x + ulong(tok) * a.cols + lane * 32;
-            for (uint i = 0; i < 32; i++) s += wv[i] * xb[i];
-        }
-        s = simd_sum(s);
-        if (lane == 0) h[ulong(pair) * a.rows + r] = a.act ? m5_sq_relu(s, a.clamp) : s;
-    }
-}
-
-kernel void m5_expert_down_g(device const uchar *w [[buffer(0)]], device const float *h [[buffer(1)]],
-                             device float *y [[buffer(2)]], device const uint *groups [[buffer(3)]],
-                             device const uint *pairs [[buffer(4)]], device const float *weights [[buffer(5)]],
-                             constant GroupArgs &a [[buffer(6)]],
-                             uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                             uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
-    const uint r = tg.x * sgs + sg, g = tg.y;
-    if (r >= a.rows) return;
-    const uint slot = groups[g * 3], first = groups[g * 3 + 1], count = groups[g * 3 + 2];
-    const uint nb = a.cols / 32;                  /* 128 for 4096: 4 blocks per lane */
-    device const uchar *row = w + (ulong(slot) * a.rows + r) * nb * 17;
-    float wv[4][32];
-    for (uint q = 0; q < 4; q++) {
-        const uint b = lane + q * 32;
-        if (b < nb) {
-            device const uchar *blk = row + b * 17;
-            const float scale = m5_e8m0(blk[0]);
-            for (uint i = 0; i < 16; i++) {
-                const uint c = blk[1 + i];
-                wv[q][i] = M5_E2M1[c & 15u] * scale;
-                wv[q][16 + i] = M5_E2M1[c >> 4] * scale;
-            }
-        }
-    }
-    for (uint p = 0; p < count; p++) {
-        const uint pair = pairs[first + p];
-        device const float *hp = h + ulong(pair) * a.cols;
-        float s = 0.0f;
-        for (uint q = 0; q < 4; q++) {
-            const uint b = lane + q * 32;
-            if (b < nb) for (uint i = 0; i < 32; i++) s += wv[q][i] * hp[b * 32 + i];
-        }
-        s = simd_sum(s);
-        if (lane == 0) y[ulong(pair) * a.rows + r] = s * weights[pair];
-    }
-}
-
-/* acc[t] = rms(sum_j y[t * used + j]) * norm, one threadgroup per token. */
 kernel void m5_expert_sum_t(device const float *y [[buffer(0)]], device const float *norm [[buffer(1)]],
                             device float *out [[buffer(2)]], constant VecArgs &a [[buffer(3)]],
                             uint tok [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
@@ -1015,6 +938,73 @@ kernel void m5_attend_sel_t(device const float *q [[buffer(0)]], device const fl
         for (uint s = 0; s < sgs; s++)
             o += acc_s[s * a.dim + lane * per + i] * (m_s[s] == -INFINITY ? 0.0f : precise::exp(m_s[s] - M));
         out[(ulong(tok) * a.heads + h) * a.dim + lane * per + i] = o / L;
+    }
+}
+
+struct GroupArgs { uint rows, cols, groups, used; float clamp; uint act, pad[2]; };
+
+/* Grouped expert GEMM on simdgroup matrices (prefill): a threadgroup of 4 simdgroups computes 32
+ * rows of one expert for up to 32 of its pairs (tile y: tiles[3y] = pool slot, first pair in `pairs`,
+ * count <= 32). Each K step decodes one MXFP4 block of each of the 32 rows into threadgroup memory
+ * and gathers the 32 pairs' inputs: up (act 1) reads the pair's token row of x and applies the
+ * clamped squared ReLU; down (act 0) reads the pair's row and scales by its routing weight.
+ * tests/m5_kbench.m (M5_KB_PREFILL, bench/m5/prefill_20261218): 0.97 ms per token in commands of 1024
+ * tokens; the kernels it replaced (one weight row per simdgroup run over the expert's pairs) 6.6. */
+kernel void m5_expert_mm(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]], device const uint *tiles [[buffer(3)]],
+                         device const uint *pairs [[buffer(4)]], device const float *weights [[buffer(5)]],
+                         constant GroupArgs &a [[buffer(6)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float ws[32 * 32];               /* [row][k] */
+    threadgroup float xs[32 * 32];               /* [k][pair] */
+    threadgroup float out[4][64];
+    threadgroup uint pr[32];
+    const uint r0 = tg.x * 32, slot = tiles[tg.y * 3], first = tiles[tg.y * 3 + 1], count = tiles[tg.y * 3 + 2];
+    const uint nb = a.cols / 32;
+    if (t < 32) pr[t] = t < count ? pairs[first + t] : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 acc[4];
+    for (uint i = 0; i < 4; i++) acc[i] = simdgroup_float8x8(0.0f);
+    const uint row = t / 4, part = t % 4;        /* weights: row, 8 columns; inputs: pair `row`, 8 columns */
+    device const uchar *wrow = w + (ulong(slot) * a.rows + r0 + row) * nb * 17;
+    const bool have_row = r0 + row < a.rows, have_pair = row < count;
+    device const float *xrow = x + ulong(a.act ? pr[row] / a.used : pr[row]) * a.cols;
+    for (uint b = 0; b < nb; b++) {
+        if (have_row) {
+            device const uchar *blk = wrow + b * 17;
+            const float scale = m5_e8m0(blk[0]);
+            const uint shift = part < 2 ? 0u : 4u, base = (part % 2) * 8;   /* column j: low nibble of byte j, 16+j high */
+            for (uint i = 0; i < 8; i++) ws[row * 32 + part * 8 + i] = M5_E2M1[(blk[1 + base + i] >> shift) & 15u] * scale;
+        } else {
+            for (uint i = 0; i < 8; i++) ws[row * 32 + part * 8 + i] = 0.0f;
+        }
+        for (uint i = 0; i < 8; i++) xs[(part * 8 + i) * 32 + row] = have_pair ? xrow[b * 32 + part * 8 + i] : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < 4; kk++) {
+            simdgroup_float8x8 A;
+            simdgroup_load(A, ws + sg * 8 * 32 + kk * 8, 32);
+            for (uint j = 0; j < 4; j++) {
+                simdgroup_float8x8 B;
+                simdgroup_load(B, xs + kk * 8 * 32 + j * 8, 32);
+                simdgroup_multiply_accumulate(acc[j], A, B, acc[j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint lane = t % 32;
+    for (uint j = 0; j < 4; j++) {
+        simdgroup_store(acc[j], &out[sg][0], 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = lane; e < 64; e += 32) {
+            const uint rr = e / 8, pp = j * 8 + e % 8, gr = r0 + sg * 8 + rr;
+            if (gr < a.rows && pp < count) {
+                const uint pair = pr[pp];
+                const float v = out[sg][e];
+                y[ulong(pair) * a.rows + gr] = a.act ? m5_sq_relu(v, a.clamp) : v * weights[pair];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

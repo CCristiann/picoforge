@@ -90,13 +90,14 @@ static void start_over(Run *r) {
     r->stale = false;
 }
 
-/* The prompt in commands of up to 128 tokens (m5_gpu_prefill); Ctrl+C and /power act between them. */
+/* The prompt in commands of m5_gpu_chunk tokens (m5_gpu_prefill); Ctrl+C and /power act between them. */
 static bool prefill(Run *r, size_t total) {
     while (r->held < total && !qw4_stopped) {
         const double t0 = qw4_now();
-        const size_t left = total - r->held, n = left < 128 ? left : 128;
+        const size_t left = total - r->held, chunk = m5_gpu_chunk(r->gpu), n = left < chunk ? left : chunk;
         char err[256];
         int32_t greedy;
+        m5_gpu_prefill_continues(r->gpu, n < left);
         if (m5_gpu_prefill(r->gpu, r->ids + r->held, (uint32_t)n, n == left ? r->dec.logits : NULL, &greedy, err, sizeof err))
             die("pf: %s", err);
         r->held += n;
