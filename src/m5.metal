@@ -1087,3 +1087,233 @@ kernel void m5_expert_down(device const uchar *w [[buffer(0)]], device const flo
     }
 }
 
+
+/* ================================================================== prefill on the Neural Accelerators
+ * Metal 4 TensorOps (matmul2d) with FP32 operands: the tensor units take x straight from device
+ * memory and the decoded weight tile from threadgroup memory, and sum in the simdgroup GEMM's order
+ * (Qwen's prefill: bit-identical logits, src/qwen4_matvec.metal gemm_naxd; tile layout from DwarfStar
+ * fc80bd6, metal/qwen4.metal kernel_qwen4_moe_mm_mid_nax_t). K is a multiple of 32, the matmul's k. */
+
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+
+/* Y[t, r] (+)= act(X[t, :] . W[r, :]) for t < tokens, W Q8_0: a threadgroup of 4 simdgroups takes 64
+ * rows x 64 tokens. */
+kernel void m5_mm_nax_q8(device const uchar *w [[buffer(0)]], device float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]], constant MmArgs &a [[buffer(3)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup float ws[64 * 32];
+    const uint n0 = tg.x * 64, m0 = tg.y * 64;
+    if (n0 >= a.rows || m0 >= a.tokens) return;
+    const uint nt = min(64u, a.rows - n0), mt = min(64u, a.tokens - m0), nb = a.cols / 32;
+    auto tx = tensor<device float, dextents<int32_t, 2>, tensor_inline>(x + ulong(m0) * a.ldx,
+        dextents<int32_t, 2>(int(a.cols), int(mt)), array<int32_t, 2>({1, int(a.ldx)}));
+    auto ty = tensor<device float, dextents<int32_t, 2>, tensor_inline>(y + ulong(m0) * a.ldy + n0,
+        dextents<int32_t, 2>(int(nt), int(mt)), array<int32_t, 2>({1, int(a.ldy)}));
+    auto tw = tensor(ws, dextents<int32_t, 2>(32, 64));
+    matmul2d<matmul2d_descriptor(64, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto acc = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    const uint r = t / 2, h = (t % 2) * 16;      /* one Q8_0 block per weight row, two threads per block */
+    for (uint b = 0; b < nb; b++) {
+        device const uchar *q = w + (ulong(n0 + r) * nb + b) * 34;
+        const float d = r < nt ? m5_half(q) : 0.0f;
+        for (uint i = 0; i < 16; i++) ws[r * 32 + h + i] = r < nt ? d * float(as_type<char>(q[2 + h + i])) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(int(b * 32), 0);
+        auto sw = tw.slice(0, 0);
+        mm.run(sx, sw, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (a.act == 1)
+        for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = m5_sq_relu(acc[i], a.clamp);
+    if (a.accumulate) {
+        auto prev = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+        prev.load(ty.slice(0, 0));
+        for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] += prev[i];
+    }
+    acc.store(ty.slice(0, 0));
+}
+
+/* Measurement: 128 weight rows per threadgroup. */
+kernel void m5_mm_naxn128_q8(device const uchar *w [[buffer(0)]], device float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]], constant MmArgs &a [[buffer(3)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup float ws[128 * 32];
+    const uint n0 = tg.x * 128, m0 = tg.y * 64;
+    if (n0 >= a.rows || m0 >= a.tokens) return;
+    const uint nt = min(128u, a.rows - n0), mt = min(64u, a.tokens - m0), nb = a.cols / 32;
+    auto tx = tensor<device float, dextents<int32_t, 2>, tensor_inline>(x + ulong(m0) * a.ldx,
+        dextents<int32_t, 2>(int(a.cols), int(mt)), array<int32_t, 2>({1, int(a.ldx)}));
+    auto ty = tensor<device float, dextents<int32_t, 2>, tensor_inline>(y + ulong(m0) * a.ldy + n0,
+        dextents<int32_t, 2>(int(nt), int(mt)), array<int32_t, 2>({1, int(a.ldy)}));
+    auto tw = tensor(ws, dextents<int32_t, 2>(32, 128));
+    matmul2d<matmul2d_descriptor(64, 128, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto acc = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    const uint r = t, h = 0;                    /* one Q8_0 block per weight row and thread */
+    for (uint b = 0; b < nb; b++) {
+        device const uchar *q = w + (ulong(n0 + r) * nb + b) * 34;
+        const float d = r < nt ? m5_half(q) : 0.0f;
+        for (uint i = 0; i < 32; i++) ws[r * 32 + h + i] = r < nt ? d * float(as_type<char>(q[2 + h + i])) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(int(b * 32), 0);
+        auto sw = tw.slice(0, 0);
+        mm.run(sx, sw, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (a.act == 1)
+        for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = m5_sq_relu(acc[i], a.clamp);
+    if (a.accumulate) {
+        auto prev = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+        prev.load(ty.slice(0, 0));
+        for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] += prev[i];
+    }
+    acc.store(ty.slice(0, 0));
+}
+
+/* Measurement: 128 tokens per threadgroup. */
+kernel void m5_mm_nax128_q8(device const uchar *w [[buffer(0)]], device float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]], constant MmArgs &a [[buffer(3)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup float ws[64 * 32];
+    const uint n0 = tg.x * 64, m0 = tg.y * 128;
+    if (n0 >= a.rows || m0 >= a.tokens) return;
+    const uint nt = min(64u, a.rows - n0), mt = min(128u, a.tokens - m0), nb = a.cols / 32;
+    auto tx = tensor<device float, dextents<int32_t, 2>, tensor_inline>(x + ulong(m0) * a.ldx,
+        dextents<int32_t, 2>(int(a.cols), int(mt)), array<int32_t, 2>({1, int(a.ldx)}));
+    auto ty = tensor<device float, dextents<int32_t, 2>, tensor_inline>(y + ulong(m0) * a.ldy + n0,
+        dextents<int32_t, 2>(int(nt), int(mt)), array<int32_t, 2>({1, int(a.ldy)}));
+    auto tw = tensor(ws, dextents<int32_t, 2>(32, 64));
+    matmul2d<matmul2d_descriptor(128, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto acc = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    const uint r = t / 2, h = (t % 2) * 16;      /* one Q8_0 block per weight row, two threads per block */
+    for (uint b = 0; b < nb; b++) {
+        device const uchar *q = w + (ulong(n0 + r) * nb + b) * 34;
+        const float d = r < nt ? m5_half(q) : 0.0f;
+        for (uint i = 0; i < 16; i++) ws[r * 32 + h + i] = r < nt ? d * float(as_type<char>(q[2 + h + i])) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(int(b * 32), 0);
+        auto sw = tw.slice(0, 0);
+        mm.run(sx, sw, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (a.act == 1)
+        for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = m5_sq_relu(acc[i], a.clamp);
+    if (a.accumulate) {
+        auto prev = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+        prev.load(ty.slice(0, 0));
+        for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] += prev[i];
+    }
+    acc.store(ty.slice(0, 0));
+}
+
+/* The routed experts of a prefill command on the tensor units. The host sorts the command's pairs by
+ * expert; m5_expert_gather copies each pair's input row in that order, so a tile (tiles[3y] = pool
+ * slot, first sorted pair, count <= 32) reads and writes contiguous rows: 64 weight rows of the
+ * expert x its pairs. Up (act 1) applies the clamped squared ReLU; m5_expert_sum_sorted then sums
+ * each token's outputs with their routing weights. */
+kernel void m5_expert_gather(device const float *x [[buffer(0)]], device float *xs [[buffer(1)]],
+                             device const uint *pairs [[buffer(2)]], constant GroupArgs &a [[buffer(3)]],
+                             uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= a.cols) return;
+    xs[ulong(p.y) * a.cols + p.x] = x[ulong(pairs[p.y] / a.used) * a.cols + p.x];
+}
+
+kernel void m5_expert_nax(device const uchar *w [[buffer(0)]], device float *x [[buffer(1)]],
+                          device float *y [[buffer(2)]], device const uint *tiles [[buffer(3)]],
+                          constant GroupArgs &a [[buffer(4)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup float ws[64 * 32];
+    const uint n0 = tg.x * 64, slot = tiles[tg.y * 3], first = tiles[tg.y * 3 + 1], count = tiles[tg.y * 3 + 2];
+    const uint nb = a.cols / 32;
+    auto tx = tensor<device float, dextents<int32_t, 2>, tensor_inline>(x + ulong(first) * a.cols,
+        dextents<int32_t, 2>(int(a.cols), int(count)), array<int32_t, 2>({1, int(a.cols)}));
+    auto ty = tensor<device float, dextents<int32_t, 2>, tensor_inline>(y + ulong(first) * a.rows + n0,
+        dextents<int32_t, 2>(64, int(count)), array<int32_t, 2>({1, int(a.rows)}));
+    auto tw = tensor(ws, dextents<int32_t, 2>(32, 64));
+    matmul2d<matmul2d_descriptor(32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto acc = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    const uint row = t / 2, half_ = t % 2;       /* one MXFP4 block per weight row, two threads per block */
+    device const uchar *wrow = w + (ulong(slot) * a.rows + n0 + row) * nb * 17;
+    for (uint b = 0; b < nb; b++) {
+        device const uchar *blk = wrow + b * 17;
+        const float scale = m5_e8m0(blk[0]);
+        for (uint i = 0; i < 8; i++) {           /* bytes 8*half_ .. +7: columns j (low nibble) and 16 + j (high) */
+            const uint j = half_ * 8 + i, c = blk[1 + j];
+            ws[row * 32 + j] = M5_E2M1[c & 15u] * scale;
+            ws[row * 32 + 16 + j] = M5_E2M1[c >> 4] * scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(int(b * 32), 0);
+        auto sw = tw.slice(0, 0);
+        mm.run(sx, sw, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (a.act)
+        for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = m5_sq_relu(acc[i], a.clamp);
+    acc.store(ty.slice(0, 0));
+}
+
+/* acc[t] = rms(sum_j weight[t*U+j] * ys[pos[t*U+j]]) * norm: the down outputs in sorted order (pos: a
+ * pair's sorted position), one threadgroup per token. */
+kernel void m5_expert_sum_sorted(device const float *ys [[buffer(0)]], device const float *norm [[buffer(1)]],
+                                 device float *out_ [[buffer(2)]], device const uint *pos [[buffer(3)]],
+                                 device const float *weights [[buffer(4)]], constant VecArgs &a [[buffer(5)]],
+                                 uint tok [[threadgroup_position_in_grid]],
+                                 uint t [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float tmp[32];
+    device float *out = out_ + ulong(tok) * a.n;
+    float ss = 0.0f;
+    for (uint i = t; i < a.n; i += nt) {
+        float v = 0.0f;
+        for (uint j = 0; j < a.streams; j++) {   /* streams = used experts */
+            const uint pair = tok * a.streams + j;
+            v += ys[ulong(pos[pair]) * a.n + i] * weights[pair];
+        }
+        out[i] = v;
+        ss += v * v;
+    }
+    ss = tg_sum(ss, tmp, t, nt / 32);
+    const float inv = 1.0f / precise::sqrt(ss / float(a.n) + a.eps);
+    for (uint i = t; i < a.n; i += nt) out[i] = out[i] * inv * norm[i];
+}
+
+/* Measurement only (tests/m5_kbench.m): m5_mm_nax_q8 with both operands staged as half (x rounded
+ * to half: a different numeric mode, not a reordering). */
+kernel void m5_mm_naxh_q8(device const uchar *w [[buffer(0)]], device float *x [[buffer(1)]],
+                          device float *y [[buffer(2)]], constant MmArgs &a [[buffer(3)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup half ws[64 * 32], xs[64 * 32];
+    const uint n0 = tg.x * 64, m0 = tg.y * 64;
+    if (n0 >= a.rows || m0 >= a.tokens) return;
+    const uint nt = min(64u, a.rows - n0), mt = min(64u, a.tokens - m0), nb = a.cols / 32;
+    auto tx = tensor(xs, dextents<int32_t, 2>(32, 64));
+    auto tw = tensor(ws, dextents<int32_t, 2>(32, 64));
+    auto ty = tensor<device float, dextents<int32_t, 2>, tensor_inline>(y + ulong(m0) * a.ldy + n0,
+        dextents<int32_t, 2>(int(nt), int(mt)), array<int32_t, 2>({1, int(a.ldy)}));
+    matmul2d<matmul2d_descriptor(64, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto acc = mm.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    const uint r = t / 2, h = (t % 2) * 16;
+    for (uint b = 0; b < nb; b++) {
+        device const uchar *q = w + (ulong(n0 + r) * nb + b) * 34;
+        const float d = r < nt ? m5_half(q) : 0.0f;
+        for (uint i = 0; i < 16; i++) ws[r * 32 + h + i] = half(r < nt ? d * float(as_type<char>(q[2 + h + i])) : 0.0f);
+        for (uint i = 0; i < 16; i++) xs[r * 32 + h + i] = half(r < mt ? x[ulong(m0 + r) * a.ldx + b * 32 + h + i] : 0.0f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sx = tx.slice(0, 0);
+        auto sw = tw.slice(0, 0);
+        mm.run(sx, sw, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    acc.store(ty.slice(0, 0));
+}
