@@ -11,16 +11,11 @@
  * hold something else (a turn stopped before its first token, a new effort) the next turn starts
  * over and reads the whole conversation again. Loop, commands and numbers: chat.h.
  *
- * Speculative decoding (--draft N): after each token the MTP layer drafts the next k <= N; one step
- * decodes the token and its drafts, and each draft is kept while it equals the token sampled from
- * the row before it. k is chosen per step for the most tokens per GPU millisecond, from running
- * averages of how often each draft is kept and of the measured cost of a draft and of a step of
- * each size (Policy). Every emitted token is sampled from its own row's logits, which equal those
- * of plain decoding bit for bit (m5_gpu_tokens), with one sampler call per token as in plain
- * decoding: the output is the same, greedy or sampled with the same seed. */
+ * Speculative decoding (--draft N, MTP drafts): m5_decode.h. */
 #include "m5_run.h"
 #include "chat.h"
 #include "common.h"
+#include "m5_decode.h"
 #include "m5_gpu.h"
 #include "m5_tokenizer.h"
 #include "qwen4_run.h"       /* the reply printer, qw4_stopped, qw4_power_pause, qw4_now */
@@ -32,37 +27,6 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Running averages for the choice of k: keep[i] = P(draft i kept | drafts before it kept),
- * draft_ms = GPU time of one draft, scale = measured over expected step time. The expected GPU time
- * of a step of t rows is scale * STEP_MS[t]: the shape measured on warm experts, the level learned
- * from every step (one average per row count was only updated when chosen, so a size measured slow
- * once, on a cold pool, stayed unchosen). Started from bench/m5/mtp_20261218. */
-static const double STEP_MS[M5_GPU_ROWS + 1] = {0, 26.7, 29.9, 35.2, 41.1};
-typedef struct { double keep[M5_GPU_ROWS], scale, draft_ms; } Policy;
-
-static void policy_init(Policy *p) {
-    *p = (Policy){{0.75, 0.65, 0.55, 0.5}, 1.0, 2.4};
-}
-
-static uint32_t policy_pick(const Policy *p, uint32_t max) {
-    uint32_t best = 1;
-    double best_rate = 0, chain = 1, tokens = 1;
-    for (uint32_t k = 1; k <= max; k++) {
-        chain *= p->keep[k - 1];
-        tokens += chain;                          /* the kept drafts and the token after them */
-        const double rate = tokens / (p->scale * STEP_MS[k + 1] + k * p->draft_ms);
-        if (rate > best_rate) { best_rate = rate; best = k; }
-    }
-    return best;
-}
-
-static void policy_update(Policy *p, uint32_t k, uint32_t kept, double step_s, double draft_s) {
-    const double a = 0.05;
-    for (uint32_t i = 0; i < k && i <= kept; i++) p->keep[i] += a * ((i < kept ? 1.0 : 0.0) - p->keep[i]);
-    p->scale += a * (1e3 * step_s / STEP_MS[k + 1] - p->scale);
-    p->draft_ms += a * (1e3 * draft_s / k - p->draft_ms);
-}
-
 typedef struct {
     M5Model m;
     M5Tokenizer *tok;
@@ -73,15 +37,12 @@ typedef struct {
     const char *effort, *on_effort;
     int show_think, power;
     double power_prefill, power_decode;
-    double draft_s, verify_s;    /* GPU seconds of the last answer's drafts and multi-row steps */
-    uint64_t steps;
     int32_t *ids;                /* the conversation; the GPU state holds ids[0..held) */
     size_t n, held;
     bool stale;
     QW4Sampler sampler;
-    Policy policy;
-    uint64_t depth_count[M5_GPU_ROWS];   /* steps of the last answer per number of drafts */
-    float *logits, *rows;          /* rows: the logits of a step's M5_GPU_ROWS rows */
+    M5Decoder dec;               /* decoding after the prefill (with MTP drafts) */
+
     int32_t id_bos, id_eos, id_inst, id_inst_end, id_sys, id_sys_end, id_set, id_set_end, id_think, id_think_end;
 } Run;
 
@@ -136,7 +97,7 @@ static bool prefill(Run *r, size_t total) {
         const size_t left = total - r->held, n = left < 128 ? left : 128;
         char err[256];
         int32_t greedy;
-        if (m5_gpu_prefill(r->gpu, r->ids + r->held, (uint32_t)n, n == left ? r->logits : NULL, &greedy, err, sizeof err))
+        if (m5_gpu_prefill(r->gpu, r->ids + r->held, (uint32_t)n, n == left ? r->dec.logits : NULL, &greedy, err, sizeof err))
             die("pf: %s", err);
         r->held += n;
         if (r->held < total) qw4_power_pause(r->power, &r->power_prefill, qw4_now() - t0);
@@ -166,6 +127,20 @@ static void show(const Run *r, Output *o, int32_t id) {
     fflush(stdout);
 }
 
+typedef struct { Run *r; Output *out; double *last; } Emit;
+
+static bool emit(void *ctx, int32_t id) {
+    Emit *e = ctx;
+    *e->last = qw4_now();
+    show(e->r, e->out, id);
+    return id == e->r->id_eos;
+}
+
+static void step_done(void *ctx) {
+    Emit *e = ctx;
+    qw4_power_pause(e->r->power, &e->r->power_decode, qw4_now() - *e->last);
+}
+
 static bool turn(Run *r, const char *user, QW4Printer *printer, ChatStats *s) {
     qw4_stopped = 0;
     const size_t added = user_turn(r, user), total = r->n + added;
@@ -175,73 +150,21 @@ static bool turn(Run *r, const char *user, QW4Printer *printer, ChatStats *s) {
     const size_t limit = r->max_new && r->max_new < room ? r->max_new : room;
     size_t made = 0;
     const double t0 = qw4_now();
-    if (r->draft && !r->m.has_mtp) r->draft = 0;
     bool ready = prefill(r, total);
     const double t1 = qw4_now();
     const size_t prefilled = r->held - from;
     double last = t1;
     Output out = {ANSWER, r->show_think, printer};
-    const uint32_t V = r->m.c.vocab;
-    int32_t pending = -1, pairs[M5_GPU_ROWS];     /* pairs: tokens after the kept rows (MTP catch-up) */
-    uint32_t n_pairs = 1;
-    uint64_t drafted = 0, kept = 0;
-    r->draft_s = r->verify_s = 0;
-    r->steps = 0;
-    memset(r->depth_count, 0, sizeof r->depth_count);
-    char err[256];
-#define EMIT(id_) do { r->ids[total + made++] = (id_); last = qw4_now(); show(r, &out, (id_)); } while (0)
-    while (ready && made < limit && !qw4_stopped) {
-        const int32_t id = pending >= 0 ? pending : qw4_sample(&r->sampler, r->logits, V);
-        pending = -1;
-        EMIT(id);
-        if (id == r->id_eos || made == limit) break;
-        uint32_t k = r->draft ? policy_pick(&r->policy, r->draft) : 0;
-        const uint32_t rows = m5_gpu_max_rows(r->gpu);
-        if (k + 1 > rows) k = rows ? rows - 1 : 0;
-        if (k > limit - made) k = (uint32_t)(limit - made);
-        if (!k) {                                 /* plain step (the MTP cache misses one pair) */
-            int32_t greedy;
-            if (m5_gpu_token(r->gpu, id, r->logits, NULL, &greedy, err, sizeof err)) die("pf: %s", err);
-            r->held++;
-            n_pairs = 1;
-        } else {
-            int32_t in[M5_GPU_ROWS], greedy[M5_GPU_ROWS];
-            pairs[n_pairs - 1] = id;
-            in[0] = id;
-            double draft_s = 0;
-            if (m5_gpu_spec(r->gpu, pairs, n_pairs, k, r->draft_vocab, r->rows, in + 1, greedy, &draft_s, err, sizeof err))
-                die("pf: %s", err);
-            const double step_s = m5_gpu_last_seconds(r->gpu);
-            r->draft_s += draft_s;
-            r->verify_s += step_s;
-            r->steps++;
-            r->depth_count[k]++;
-            uint32_t a = 0;
-            bool stop = false;
-            for (; a < k; a++) {                  /* draft a stands if it is row a's token */
-                const int32_t pick = qw4_sample(&r->sampler, r->rows + (size_t)a * V, V);
-                if (pick != in[a + 1]) { pending = pick; break; }
-                EMIT(pick);
-                if (pick == r->id_eos || made == limit) { stop = true; a++; break; }
-            }
-            if (!stop && a == k) pending = qw4_sample(&r->sampler, r->rows + (size_t)k * V, V);
-            m5_gpu_keep(r->gpu, a + 1);
-            r->held += a + 1;
-            for (uint32_t j = 0; j < a; j++) pairs[j] = in[j + 1];
-            n_pairs = a + 1;
-            drafted += k;
-            kept += a;
-            policy_update(&r->policy, k, a, step_s, draft_s);
-            if (stop) break;
-        }
-        qw4_power_pause(r->power, &r->power_decode, qw4_now() - last);
-    }
-#undef EMIT
+    Emit em = {r, &out, &last};
+    size_t decoded = 0;
+    if (ready && limit) made = m5_decode(&r->dec, &r->sampler, r->ids + total, limit, &(M5Emit){emit, step_done, &em}, &decoded);
+    r->held += decoded;
+    const M5Decoder *d = &r->dec;
     if (made) r->n = total + made;
     else r->stale = r->held > r->n;
     *s = (ChatStats){.prefilled = prefilled, .generated = made, .used = r->n,
                      .capacity = r->n_ctx, .prefill_s = t1 - t0, .decode_s = last - t1,
-                     .accepted = drafted ? (double)kept / (double)drafted : -1,
+                     .accepted = d->drafted ? (double)d->kept / (double)d->drafted : -1,
                      .cancelled = qw4_stopped != 0};
     return true;
 }
@@ -363,7 +286,6 @@ int m5_cli(int argc, char **argv) {
     if (r.draft > M5_GPU_ROWS - 1) die("pf: --draft is at most %d", M5_GPU_ROWS - 1);
     if (r.n_ctx < 64) die("pf: context too small");
     if (prompt && !r.max_new) r.max_new = 8192;
-    if (!r.draft_vocab) r.draft_vocab = 131072;   /* the oracle: the same drafts kept as the full head (bench/m5/mtp_20261218) */
     if (!prompt && isatty(STDIN_FILENO) && isatty(STDERR_FILENO)) fprintf(stderr, "loading %s ...\n", r.path);
     char err[512];
     const double t0 = qw4_now();
@@ -371,11 +293,8 @@ int m5_cli(int argc, char **argv) {
     if (m5_tokenizer_load(&r.m.g, &r.tok, err, sizeof err)) die("%s", err);
     if (r.n_ctx > r.m.c.ctx) die("pf: the model's context is %u tokens", r.m.c.ctx);
     qw4_sampler_init(&r.sampler, temp, top_k, top_p, min_p, seed ? seed : 1);
-    policy_init(&r.policy);
-    r.logits = malloc(r.m.c.vocab * sizeof *r.logits);
-    r.rows = malloc((size_t)M5_GPU_ROWS * r.m.c.vocab * sizeof *r.rows);
     r.ids = malloc(r.n_ctx * sizeof *r.ids);
-    if (!r.logits || !r.rows || !r.ids) die("out of memory");
+    if (!r.ids) die("out of memory");
     struct { int32_t *dst; const char *text; } specials[] = {
         {&r.id_bos, "<s>"}, {&r.id_eos, "</s>"}, {&r.id_inst, "[INST]"}, {&r.id_inst_end, "[/INST]"},
         {&r.id_sys, "[SYSTEM_PROMPT]"}, {&r.id_sys_end, "[/SYSTEM_PROMPT]"}, {&r.id_set, "[MODEL_SETTINGS]"},
@@ -383,6 +302,7 @@ int m5_cli(int argc, char **argv) {
     for (size_t i = 0; i < sizeof specials / sizeof *specials; i++)
         if ((*specials[i].dst = m5_special_id(r.tok, specials[i].text)) < 0) die("pf: the tokenizer has no %s", specials[i].text);
     if (m5_gpu_open(&r.gpu, &r.m, r.kernels, r.n_ctx, r.slots, err, sizeof err)) die("pf: %s", err);
+    m5_decoder_init(&r.dec, r.gpu, &r.m, r.draft, r.draft_vocab);
     r.load_s = qw4_now() - t0;
     int rc = 0;
     if (prompt) {
@@ -398,9 +318,9 @@ int m5_cli(int argc, char **argv) {
             if (s.accepted >= 0)
                 fprintf(stderr, "[drafts: %.0f%% kept; per step %.1f ms drafting, %.1f ms decoding %.2f tokens;"
                                 " steps with 1/2/3 drafts: %llu/%llu/%llu]\n",
-                        100 * s.accepted, 1e3 * r.draft_s / (double)r.steps, 1e3 * r.verify_s / (double)r.steps,
-                        (double)(s.generated - 1) / (double)r.steps, (unsigned long long)r.depth_count[1],
-                        (unsigned long long)r.depth_count[2], (unsigned long long)r.depth_count[3]);
+                        100 * s.accepted, 1e3 * r.dec.draft_s / (double)r.dec.steps, 1e3 * r.dec.verify_s / (double)r.dec.steps,
+                        (double)(s.generated - 1) / (double)r.dec.steps, (unsigned long long)r.dec.depth_count[1],
+                        (unsigned long long)r.dec.depth_count[2], (unsigned long long)r.dec.depth_count[3]);
             if (r.runs_path) write_run(&r, &s);
         } else rc = 1;
     } else {
@@ -411,8 +331,7 @@ int m5_cli(int argc, char **argv) {
     m5_gpu_close(r.gpu);
     m5_tokenizer_free(r.tok);
     m5_model_close(&r.m);
-    free(r.logits);
-    free(r.rows);
+    m5_decoder_free(&r.dec);
     free(r.ids);
     return rc;
 }
