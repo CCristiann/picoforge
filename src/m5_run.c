@@ -11,9 +11,11 @@
  * hold something else (a turn stopped before its first token, a new effort) the next turn starts
  * over and reads the whole conversation again. Loop, commands and numbers: chat.h.
  *
- * Speculative decoding (--draft N): after each token the MTP layer drafts the next N; one step
+ * Speculative decoding (--draft N): after each token the MTP layer drafts the next k <= N; one step
  * decodes the token and its drafts, and each draft is kept while it equals the token sampled from
- * the row before it. Every emitted token is sampled from its own row's logits, which equal those
+ * the row before it. k is chosen per step for the most tokens per GPU millisecond, from running
+ * averages of how often each draft is kept and of the measured cost of a draft and of a step of
+ * each size (Policy). Every emitted token is sampled from its own row's logits, which equal those
  * of plain decoding bit for bit (m5_gpu_tokens), with one sampler call per token as in plain
  * decoding: the output is the same, greedy or sampled with the same seed. */
 #include "m5_run.h"
@@ -29,6 +31,34 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Running averages for the choice of k: keep[i] = P(draft i kept | drafts before it kept),
+ * step_ms[t] = GPU time of a step of t rows, draft_ms = of one draft. Started from the reference
+ * machine's numbers (bench/m5/mtp_20261218). */
+typedef struct { double keep[M5_GPU_ROWS], step_ms[M5_GPU_ROWS + 1], draft_ms; } Policy;
+
+static void policy_init(Policy *p) {
+    *p = (Policy){{0.75, 0.65, 0.55, 0.5}, {0, 27.0, 30.0, 35.0, 41.0}, 2.4};
+}
+
+static uint32_t policy_pick(const Policy *p, uint32_t max) {
+    uint32_t best = 1;
+    double best_rate = 0, chain = 1, tokens = 1;
+    for (uint32_t k = 1; k <= max; k++) {
+        chain *= p->keep[k - 1];
+        tokens += chain;                          /* the kept drafts and the token after them */
+        const double rate = tokens / (p->step_ms[k + 1] + k * p->draft_ms);
+        if (rate > best_rate) { best_rate = rate; best = k; }
+    }
+    return best;
+}
+
+static void policy_update(Policy *p, uint32_t k, uint32_t kept, double step_s, double draft_s) {
+    const double a = 0.05;
+    for (uint32_t i = 0; i < k && i <= kept; i++) p->keep[i] += a * ((i < kept ? 1.0 : 0.0) - p->keep[i]);
+    p->step_ms[k + 1] += a * (1e3 * step_s - p->step_ms[k + 1]);
+    p->draft_ms += a * (1e3 * draft_s / k - p->draft_ms);
+}
 
 typedef struct {
     M5Model m;
@@ -46,6 +76,8 @@ typedef struct {
     size_t n, held;
     bool stale;
     QW4Sampler sampler;
+    Policy policy;
+    uint64_t depth_count[M5_GPU_ROWS];   /* steps of the last answer per number of drafts */
     float *logits, *rows;          /* rows: the logits of a step's M5_GPU_ROWS rows */
     int32_t id_bos, id_eos, id_inst, id_inst_end, id_sys, id_sys_end, id_set, id_set_end, id_think, id_think_end;
 } Run;
@@ -152,6 +184,7 @@ static bool turn(Run *r, const char *user, QW4Printer *printer, ChatStats *s) {
     uint64_t drafted = 0, kept = 0;
     r->draft_s = r->verify_s = 0;
     r->steps = 0;
+    memset(r->depth_count, 0, sizeof r->depth_count);
     char err[256];
 #define EMIT(id_) do { r->ids[total + made++] = (id_); last = qw4_now(); show(r, &out, (id_)); } while (0)
     while (ready && made < limit && !qw4_stopped) {
@@ -159,7 +192,7 @@ static bool turn(Run *r, const char *user, QW4Printer *printer, ChatStats *s) {
         pending = -1;
         EMIT(id);
         if (id == r->id_eos || made == limit) break;
-        uint32_t k = r->draft;
+        uint32_t k = r->draft ? policy_pick(&r->policy, r->draft) : 0;
         const uint32_t rows = m5_gpu_max_rows(r->gpu);
         if (k + 1 > rows) k = rows ? rows - 1 : 0;
         if (k > limit - made) k = (uint32_t)(limit - made);
@@ -173,10 +206,13 @@ static bool turn(Run *r, const char *user, QW4Printer *printer, ChatStats *s) {
             pairs[n_pairs - 1] = id;
             in[0] = id;
             if (m5_gpu_draft(r->gpu, pairs, n_pairs, k, r->draft_vocab, in + 1, err, sizeof err)) die("pf: %s", err);
-            r->draft_s += m5_gpu_last_seconds(r->gpu);
+            const double draft_s = m5_gpu_last_seconds(r->gpu);
             if (m5_gpu_tokens(r->gpu, in, k + 1, r->rows, greedy, err, sizeof err)) die("pf: %s", err);
-            r->verify_s += m5_gpu_last_seconds(r->gpu);
+            const double step_s = m5_gpu_last_seconds(r->gpu);
+            r->draft_s += draft_s;
+            r->verify_s += step_s;
             r->steps++;
+            r->depth_count[k]++;
             uint32_t a = 0;
             bool stop = false;
             for (; a < k; a++) {                  /* draft a stands if it is row a's token */
@@ -192,6 +228,7 @@ static bool turn(Run *r, const char *user, QW4Printer *printer, ChatStats *s) {
             n_pairs = a + 1;
             drafted += k;
             kept += a;
+            policy_update(&r->policy, k, a, step_s, draft_s);
             if (stop) break;
         }
         qw4_power_pause(r->power, &r->power_decode, qw4_now() - last);
@@ -311,7 +348,8 @@ int m5_cli(int argc, char **argv) {
             puts("Mistral 5 (nemochonk) options: -p TEXT  -c CTX  -n N  --effort none|high  --system TEXT\n"
                  "  --temp T  --top-p P  --top-k K  --min-p P  --seed S  --think / --no-think  --power 1..100\n"
                  "  --experts N (routed experts kept in memory; default 24 GiB of them, filled in the background at start while memory allows)  --kernels FILE\n"
-                 "  --draft N (0-3: MTP drafts per step, the same output)  --draft-vocab N (drafts among the first N tokens)\n"
+                 "  --draft N (0-3: at most N MTP drafts per step, chosen per step; the same output)\n"
+                 "  --draft-vocab N (drafts among the first N tokens; default 131072)\n"
                  "  --runs-jsonl FILE (with -p: the timings of the answer)\nWithout -p, the chat (/help inside).");
             return 0;
         } else die("pf: option %s is not supported for Mistral 5 models (pf -m nano -h)", o);
@@ -321,6 +359,7 @@ int m5_cli(int argc, char **argv) {
     if (r.draft > M5_GPU_ROWS - 1) die("pf: --draft is at most %d", M5_GPU_ROWS - 1);
     if (r.n_ctx < 64) die("pf: context too small");
     if (prompt && !r.max_new) r.max_new = 8192;
+    if (!r.draft_vocab) r.draft_vocab = 131072;   /* the oracle: the same drafts kept as the full head (bench/m5/mtp_20261218) */
     if (!prompt && isatty(STDIN_FILENO) && isatty(STDERR_FILENO)) fprintf(stderr, "loading %s ...\n", r.path);
     char err[512];
     const double t0 = qw4_now();
@@ -328,6 +367,7 @@ int m5_cli(int argc, char **argv) {
     if (m5_tokenizer_load(&r.m.g, &r.tok, err, sizeof err)) die("%s", err);
     if (r.n_ctx > r.m.c.ctx) die("pf: the model's context is %u tokens", r.m.c.ctx);
     qw4_sampler_init(&r.sampler, temp, top_k, top_p, min_p, seed ? seed : 1);
+    policy_init(&r.policy);
     r.logits = malloc(r.m.c.vocab * sizeof *r.logits);
     r.rows = malloc((size_t)M5_GPU_ROWS * r.m.c.vocab * sizeof *r.rows);
     r.ids = malloc(r.n_ctx * sizeof *r.ids);
@@ -352,9 +392,11 @@ int m5_cli(int argc, char **argv) {
                     (double)s.prefilled / s.prefill_s, s.generated,
                     s.generated > 1 ? (double)(s.generated - 1) / s.decode_s : 0.0);
             if (s.accepted >= 0)
-                fprintf(stderr, "[drafts: %.0f%% kept; per step %.1f ms drafting, %.1f ms decoding %.2f tokens]\n",
+                fprintf(stderr, "[drafts: %.0f%% kept; per step %.1f ms drafting, %.1f ms decoding %.2f tokens;"
+                                " steps with 1/2/3 drafts: %llu/%llu/%llu]\n",
                         100 * s.accepted, 1e3 * r.draft_s / (double)r.steps, 1e3 * r.verify_s / (double)r.steps,
-                        (double)(s.generated - 1) / (double)r.steps);
+                        (double)(s.generated - 1) / (double)r.steps, (unsigned long long)r.depth_count[1],
+                        (unsigned long long)r.depth_count[2], (unsigned long long)r.depth_count[3]);
             if (r.runs_path) write_run(&r, &s);
         } else rc = 1;
     } else {
