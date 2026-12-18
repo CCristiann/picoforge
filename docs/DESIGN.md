@@ -122,6 +122,14 @@ A decode command stops once per MoE block on a shared event: the host reads the 
 chose, makes them resident in the pool and lets the command go on. The model's router reads the
 streams of before the block's mixer, so the mixer and the shared expert run while the host works.
 
+A decode step takes 1 to 4 token rows. Every kernel computes each row exactly as a one-row step does,
+so a row's logits do not depend on the rows beside it: a token and its drafts decoded together give
+the logits of decoding them one by one, bit for bit (`tests/m5_spec.c`). The recurrent state of each
+Gated DeltaProduct block has four slots: a step leaves the state after each of its rows in a spare
+slot, and dropping rejected drafts makes the slot of the last kept row the current one, with no copy.
+The MTP layer drafts in one command of its own (`m5_gpu_draft`): it first adds to its key cache the
+pairs of the rows kept since the last draft, then drafts up to three tokens, each from the one before.
+
 ## Shared modules
 
 | Content | Files |

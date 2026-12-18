@@ -1,0 +1,66 @@
+<think>
+I need respond in Italian. User: "Scrivi una funzione C che inverte una stringa in place, con un breve commento." I'll provide C function reverse string in place, brief comment. Should decide signature void reverse_string(char *s) using size_t or int. Include string.h for strlen, swap. Could avoid strlen by two pointers. Should be concise. Perhaps code:
+
+#include <stddef.h>
+
+void inverti_stringa(char *s) {
+    if (s == NULL) return;
+    char *fine = s;
+    while (*fine != '\0') fine++;
+    fine--; // puntatore all'ultimo carattere
+    while (s < fine) {
+        char tmp = *s;
+        *s++ = *fine;
+        *fine-- = tmp;
+    }
+}
+
+But pointer comparison and decrement when empty string: fine = s; while... if empty fine-- => s-1 undefined behavior (forming pointer before array) even if not deref. Better use size_t strlen:
+
+#include <string.h>
+
+void inverti_stringa(char *s) {
+    if (s == NULL) return;
+    size_t i = 0, j = strlen(s);
+    while (i < j && i < --j?) Should be careful.
+
+size_t len = strlen(s);
+for (size_t i=0; i<len/2; i++) {
+ char tmp=s[i]; s[i]=s[len-1-i]; s[len-1-i]=tmp;
+}
+Brief comment: // Scambia i caratteri ai due estremi, senza allocare nuova memoria.
+Could include NULL check optional. C99 for loop declaration. Good.
+
+Perhaps user wants just function and brief comment. Respond in Italian:
+
+```c
+#include <string.h>
+
+void inverti_stringa(char *s) {
+    if (s == NULL) return;
+
+    size_t len = strlen(s);
+    // Scambia i caratteri ai due estremi, modificando la stringa originale.
+    for (size_t i = 0; i < len / 2; ++i) {
+        char tmp = s[i];
+        s[i] = s[len - 1 - i];
+        s[len - 1 - i] = tmp;
+    }
+}
+```
+
+This is correct. Could mention string must be mutable. Not necessary but perhaps one sentence. Should have no extra. Ensure "in place" and brief comment. Good.
+</think>
+
+```c
+#include <string.h>
+
+void inverti_stringa(char *s) {
+    if (s == NULL) return;
+
+    size_t len = strlen(s);
+    // Scambia i caratteri ai due estremi, modificando la stringa originale.
+    for (size_t i = 0; i < len / 2; ++i) {
+        char tmp = s[i];
+        s[i] = s[len - 1 - i];
+        s[len

@@ -44,9 +44,9 @@ static inline float q8_dot(thread const char4 *q, float d, thread const float4 *
 
 /* y[t][r] (+)= act(W[r] . x[t]), W in Q8_0. A simdgroup takes M5_R rows; lane l takes blocks l, l+32,
  * ... of each: the weight blocks are read once, and each token's input block once into registers for
- * all of them. Measured on one token's dense reads (tests/m5_kbench.m, M5_KB_ROWS): 1/3/4 tokens
- * 13.2/14.5/15.8 ms; re-reading the input per row 13.6/17.0/29.2 ms; 4 weight rows per simdgroup
- * 13.9/19.6/22.5 ms. */
+ * all of them. One token's dense reads (tests/m5_kbench.m, M5_KB_ROWS; bench/m5/mtp_20261218) for
+ * 1/2/3/4 tokens: 13.3/14.1/15.7/17.9 ms; re-reading the input per weight row 13.6/14.5/17.0/29.2 ms;
+ * 4 weight rows per simdgroup 13.9/17.1/19.6/22.5 ms. */
 kernel void m5_mv_q8(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
                      device float *y [[buffer(2)]], constant MvArgs &a [[buffer(3)]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],

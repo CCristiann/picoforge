@@ -318,6 +318,7 @@ int m5_cli(int argc, char **argv) {
     uint32_t top_k = QW4_SAMPLE_MAX_K;
     uint64_t seed = (uint64_t)time(NULL);
     r.n_ctx = 32768;
+    r.draft = 3;                                  /* MTP drafts on: the output does not change */
     r.effort = r.on_effort = "high";
     r.show_think = 1;
     r.power = 100;
@@ -348,7 +349,7 @@ int m5_cli(int argc, char **argv) {
             puts("Mistral 5 (nemochonk) options: -p TEXT  -c CTX  -n N  --effort none|high  --system TEXT\n"
                  "  --temp T  --top-p P  --top-k K  --min-p P  --seed S  --think / --no-think  --power 1..100\n"
                  "  --experts N (routed experts kept in memory; default 24 GiB of them, filled in the background at start while memory allows)  --kernels FILE\n"
-                 "  --draft N (0-3: at most N MTP drafts per step, chosen per step; the same output)\n"
+                 "  --draft N (0-3: at most N MTP drafts per step, chosen per step; default 3, 0 is off; the same output)\n"
                  "  --draft-vocab N (drafts among the first N tokens; default 131072)\n"
                  "  --runs-jsonl FILE (with -p: the timings of the answer)\nWithout -p, the chat (/help inside).");
             return 0;

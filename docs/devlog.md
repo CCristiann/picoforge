@@ -6,6 +6,7 @@ and the intermediate steps.
 
 ## [December 2026](devlog/2026-12.md)
 
+* Mistral 5 Nano: MTP drafts (2026-12-18)
 * Mistral 5 Nano: a third engine (2026-12-18)
 * Verify cost, an MMA prototype, and HC matrices in Q8_0 (2026-12-10)
 * A DFlash2 block draft for Qwen4-35B, measured offline (2026-12-10)

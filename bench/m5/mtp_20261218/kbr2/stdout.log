@@ -1,0 +1,4 @@
+dense: 320 matrices, 3.53 GB, 14.53 ms, 243 GB/s (45.4 us per dispatch if latency-bound)
+head: 0.86 GB, 3.12 ms, 275 GB/s
+experts: 28 blocks x 10, 0.94 GB, 4.04 ms, 232 GB/s
+total of these reads: 21.69 ms per token

@@ -11,7 +11,7 @@ defined in the [Glossary](GLOSSARY.md). Hashes of every file are in [`weights.lo
 | Qwen3.8 Flash Next Q4 | `src/qwen4_*` | `qwen4exp` | 165 GiB | experts streamed from the SSD | `q4` | Supported, slower |
 | Qwen4 35B A3B Q4 | `src/qwen4_*` | `qwen4exp` | 59 GiB | 21 GiB | `qwen4` | Supported |
 | Inkling 2 Mini | `src/ink2_*` | `inkling2_loop` | 17.6 GiB | 23 GiB of GPU memory at a 32K context | `ink` | Experimental |
-| Mistral 5 Nano | `src/m5_*` | `nemochonk` | 51.4 GiB | 5.2 GiB, experts streamed from the SSD into a 26 GiB pool | `nano` | Experimental |
+| Mistral 5 Nano | `src/m5_*` | `nemochonk` | 51.4 GiB | 5.2 GiB, experts streamed from the SSD into a 24 GiB pool | `nano` | Experimental |
 
 Model files go in `models/NAME/NAME.gguf`. `./pf models` lists the files found. To verify the ones
 you have:
@@ -186,7 +186,8 @@ mixer, so the experts of a block are known early.
 GGUF without storing the 63 GB original. The routed experts keep the checkpoint's own MXFP4, bit for
 bit. The large dense matrices become Q8_0 (a model change: KL 0.0014 to the original weights, same
 next token at 98.4% of the positions measured, `bench/m5/bringup_20261218`). Small projections,
-norms and gates stay in FP32. The vision encoder is not converted; the MTP layer is kept for later.
+norms and gates stay in FP32. The vision encoder is not converted. The MTP layer is kept: it drafts
+tokens for speculative decoding.
 
 ```sh
 tools/venv/bin/python -I tools/m5/convert.py --out models/Mistral-5-Nano/Mistral-5-Nano.gguf
@@ -195,13 +196,17 @@ tools/venv/bin/python -I tools/m5/convert.py --out models/Mistral-5-Nano/Mistral
 The conversion downloads 58 GB and needs 52 GiB of free disk space.
 
 **Memory.** The dense weights (5.2 GiB) stay on the GPU. The routed experts (46 GiB) are read from
-the SSD into a pool of recently used experts, 26 GiB by default (`--experts N` sets the count); a
-background thread fills it after loading. A full pool of 30 GiB or more raised the memory pressure
-on the reference machine. The context is 32K tokens by default.
+the SSD into a pool of recently used experts, 24 GiB by default (`--experts N` sets the count); a
+background thread fills it after loading and stops if the system's memory pressure rises. Larger
+pools raised the memory pressure on the reference machine. The context is 32K tokens by default.
 
-**Limits.** Experimental. Decode about 35-39 tokens/s and prefill about 100 tokens/s on the
-reference machine (single runs, not the protocol). No speculative decoding yet. Text only. The
-kernels are compiled from `src/m5.metal` at load when `build/m5/m5.metallib` is absent.
+**Speculative decoding.** The MTP layer drafts up to three tokens after each token; one decode step
+checks the token and its drafts together (`--draft`, [Usage](USAGE.md)). The output is the same as
+without drafts, greedy or sampled with the same seed. On the reference machine, 600 tokens: code
+36.5 to 49.8 tokens/s, a story at temperature 0.7 37.3 to 42.9 (single runs, not the protocol).
+
+**Limits.** Experimental. Prefill about 100 tokens/s. Text only. The kernels are compiled from
+`src/m5.metal` at load when `build/m5/m5.metallib` is absent.
 
 **License.** Mistral's license for the preview (`LICENSE.md` in the Hugging Face repository).
 
