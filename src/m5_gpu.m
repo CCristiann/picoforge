@@ -189,7 +189,12 @@ static int open_pool(M5Gpu *g, uint32_t slots, char *err, size_t cap) {
     if (!slots) {   /* default: 24 GiB. A full 30-36 GiB pool (Qwen R5's budget) with the 5.2 GiB of dense
                      * weights raised the memory pressure to warn and stalled the GPU (12-18); 26 GiB
                      * did too once the MTP layer and the multi-row regions were added */
-        const double budget = 24.0 * (1 << 30);
+        double budget = 24.0 * (1 << 30);
+        /* a context past 32K takes its keys from the pool's budget: the footprint stays the measured one */
+        uint32_t attn = (uint32_t)m->has_mtp;
+        for (uint32_t b = 0; b < c->blocks; b++) attn += c->mixer[b] == '*';
+        if (g->n_ctx > 32768)
+            budget -= (double)(g->n_ctx - 32768) * attn * (2.0 * c->head_dim + c->dsa_dim) * sizeof(float);
         slots = (uint32_t)(budget / (double)(bytes[0] + bytes[1]));
     }
     if (slots > g->n_layers * c->experts) slots = g->n_layers * c->experts;
@@ -388,6 +393,71 @@ uint32_t m5_gpu_pos(const M5Gpu *g) { return g->pos; }
 M5PoolStats m5_gpu_pool_stats(const M5Gpu *g) { return m5_pool_stats(g->pool); }
 uint32_t m5_gpu_pool_slots(const M5Gpu *g) { return m5_pool_slots(g->pool); }
 double m5_gpu_last_seconds(const M5Gpu *g) { return g->last_seconds; }
+
+/* ---------------------------------------------------------------- saved state
+ * The state after pos tokens: each GDP block's live slot, the keys, values and indexer keys of the
+ * attention blocks and of the MTP layer for positions 0..pos-1, and the hidden of the last rows (the
+ * MTP layer pairs it with the next token). The key cache is GPU-private: it goes through a shared
+ * buffer. */
+
+static const char STATE_MAGIC[] = "M5ST0001";   /* 8 bytes written, no NUL */
+
+/* One stretch of the key cache to or from f, through `stage`. */
+static int kv_io(M5Gpu *g, id<MTLBuffer> stage, size_t off_floats, size_t floats, FILE *f, int write) {
+    const size_t bytes = floats * sizeof(float);
+    if (!bytes) return 0;
+    if (!write && fread(stage.contents, 1, bytes, f) != bytes) return -1;
+    id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    if (write) [bl copyFromBuffer:g->kv sourceOffset:off_floats * 4 toBuffer:stage destinationOffset:0 size:bytes];
+    else [bl copyFromBuffer:stage sourceOffset:0 toBuffer:g->kv destinationOffset:off_floats * 4 size:bytes];
+    [bl endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (write && fwrite(stage.contents, 1, bytes, f) != bytes) return -1;
+    return cb.error ? -1 : 0;
+}
+
+static int state_io(M5Gpu *g, FILE *f, int write) {
+    const M5Config *c = &g->m->c;
+    const uint32_t hd = c->head_dim, idim = c->dsa_dim, wide = hd > idim ? hd : idim;
+    @autoreleasepool {
+        id<MTLBuffer> stage = g->pos ? [g->dev newBufferWithLength:(size_t)g->pos * wide * 4 options:MTLResourceStorageModeShared] : nil;
+        if (g->pos && !stage) return -1;
+        float *st = g->state.contents;
+        for (uint32_t b = 0; b < c->blocks + (uint32_t)g->m->has_mtp; b++) {
+            if (c->mixer[b] == 'M') {
+                float *slot = st + g->gdp_base[b] + (size_t)g->live * g->slot_floats;
+                if (write ? fwrite(slot, sizeof(float), g->slot_floats, f) != g->slot_floats
+                          : fread(slot, sizeof(float), g->slot_floats, f) != g->slot_floats) return -1;
+            } else if (kv_io(g, stage, g->k_off[b], (size_t)g->pos * hd, f, write) ||
+                       kv_io(g, stage, g->v_off[b], (size_t)g->pos * hd, f, write) ||
+                       kv_io(g, stage, g->ik_off[b], (size_t)g->pos * idim, f, write)) return -1;
+        }
+        float *h = (float *)g->act.contents + g->a_off[R_HFIN];
+        const size_t hn = (size_t)g->h_rows * g->a_ld[R_HFIN];
+        if (write ? fwrite(h, sizeof(float), hn, f) != hn : fread(h, sizeof(float), hn, f) != hn) return -1;
+    }
+    return 0;
+}
+
+int m5_gpu_state_write(M5Gpu *g, FILE *f) {
+    const uint32_t head[2] = {g->pos, g->h_rows};
+    if (fwrite(STATE_MAGIC, 1, 8, f) != 8 || fwrite(head, sizeof head, 1, f) != 1) return -1;
+    return state_io(g, f, 1);
+}
+
+int m5_gpu_state_read(M5Gpu *g, FILE *f) {
+    char magic[8];
+    uint32_t head[2];
+    m5_gpu_reset(g);
+    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, STATE_MAGIC, 8) || fread(head, sizeof head, 1, f) != 1 ||
+        head[0] > g->n_ctx || head[1] > ROWS || head[1] > head[0]) return -1;
+    g->pos = head[0];
+    g->h_rows = head[1];
+    if (state_io(g, f, 0)) { m5_gpu_reset(g); return -1; }
+    return 0;
+}
 
 /* ---------------------------------------------------------------- encoding helpers */
 

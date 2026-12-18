@@ -7,6 +7,7 @@
 #define PICOFORGE_M5_GPU_H
 #include "m5_model.h"
 #include "m5_pool.h"
+#include <stdio.h>
 
 typedef struct M5Gpu M5Gpu;
 
@@ -42,6 +43,10 @@ void m5_gpu_draft_logits(const M5Gpu *g, float *out);   /* tests: the last draft
 int m5_gpu_spec(M5Gpu *g, const int32_t *pairs, uint32_t n_pairs, uint32_t depth, uint32_t head_rows,
                 float *logits, int32_t *drafts, int32_t *greedy, double *draft_s, char *err, size_t cap);
 void m5_gpu_reset(M5Gpu *g);
+/* The decoding state after the tokens so far (pf-server checkpoints): 0, or -1 (after a failed
+ * read the state is empty). */
+int m5_gpu_state_write(M5Gpu *g, FILE *f);
+int m5_gpu_state_read(M5Gpu *g, FILE *f);
 uint32_t m5_gpu_pos(const M5Gpu *g);
 M5PoolStats m5_gpu_pool_stats(const M5Gpu *g);
 uint32_t m5_gpu_pool_slots(const M5Gpu *g);
