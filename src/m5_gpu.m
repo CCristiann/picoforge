@@ -14,6 +14,7 @@
 #include <sys/sysctl.h>
 
 typedef struct { uint32_t rows, cols, act, accumulate; float clamp; uint32_t ldx, ldy, pad; } MvArgs;
+typedef struct { uint64_t woff[4]; uint32_t n, cols; float clamp; uint32_t pad; uint32_t rows[4], act[4], ldx[4], ldy[4], xsel[4], tg0[5]; } MvxArgs;
 typedef struct { uint32_t n, streams; float eps; uint32_t pad, ld_in, ld_out, pad2, pad3; } VecArgs;
 typedef struct { uint32_t heads, dk, dv, steps, taps, channels; float eps; uint32_t pad;
                  uint32_t live, slots, slot_floats, conv_floats; } GdpArgs;
@@ -22,13 +23,13 @@ typedef struct { uint32_t experts, used, normalize, bias_on_logits; float scale;
 typedef struct { uint32_t rows, cols, used, slot_base; float clamp; uint32_t act, pad[2]; } ExpArgs;
 
 static const char *const KERNELS[] = {
-    "m5_embed", "m5_read", "m5_write", "m5_gdp_conv", "m5_gdp_qk_norm",
+    "m5_embed", "m5_write_read", "m5_read", "m5_write", "m5_gdp_conv", "m5_gdp_qk_norm",
     "m5_gdp_scan", "m5_gdp_out", "m5_layer_norm", "m5_attend", "m5_route", "m5_expert_up",
     "m5_expert_down", "m5_expert_sum", "m5_argmax",
     "m5_mm_q8", "m5_mm_f32", "m5_embed_t", "m5_read_t", "m5_write_t", "m5_gdp_conv_t", "m5_gdp_qk_norm_t",
     "m5_gdp_scan_t", "m5_gdp_out_t", "m5_layer_norm_t", "m5_attend_t", "m5_route_t", "m5_expert_mm",
     "m5_expert_sum_t", "m5_idx_scores_t", "m5_topk_t", "m5_attend_sel_t"};
-enum { K_EMBED, K_READ, K_WRITE, K_CONV, K_QKNORM, K_SCAN, K_GOUT, K_LNORM, K_ATTEND,
+enum { K_EMBED, K_WRITE_READ, K_READ, K_WRITE, K_CONV, K_QKNORM, K_SCAN, K_GOUT, K_LNORM, K_ATTEND,
        K_ROUTE, K_EUP, K_EDOWN, K_ESUM, K_ARGMAX,
        K_MM_Q8, K_MM_F32, K_EMBED_T, K_READ_T, K_WRITE_T, K_CONV_T, K_QKNORM_T, K_SCAN_T, K_GOUT_T, K_LNORM_T,
        K_ATTEND_T, K_ROUTE_T, K_EMM, K_ESUM_T, K_IDX_SCORES, K_TOPK, K_ATTEND_SEL, K_COUNT };
@@ -48,6 +49,7 @@ struct M5Gpu {
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pso[K_COUNT];
     id<MTLComputePipelineState> mv_pso[2][ROWS + 1];   /* [Q8_0, F32][rows] */
+    id<MTLComputePipelineState> mvx_pso[2][ROWS + 1];  /* several matrices per dispatch */
     id<MTLBuffer> dense;                          /* every non-expert tensor, copied */
     size_t *dense_off;                            /* per GGUF tensor index, or SIZE_MAX */
     id<MTLBuffer> act, state, kv, table, routes, ids_host;
@@ -153,14 +155,15 @@ static int compile(M5Gpu *g, const char *kernels, char *err, size_t cap) {
         if (!g->pso[k]) return fail(err, cap, "m5 gpu: pipeline %s", KERNELS[k]);
     }
     /* the dense products, specialised on the rows of a decode step (M5_T) */
-    const char *mv[2] = {"m5_mv_q8", "m5_mv_f32"};
-    for (int k = 0; k < 2; k++)
+    const char *mv[4] = {"m5_mv_q8", "m5_mv_f32", "m5_mv_q8x", "m5_mv_f32x"};
+    for (int k = 0; k < 4; k++)
         for (uint32_t t = 1; t <= ROWS; t++) {
             MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
             [cv setConstantValue:&t type:MTLDataTypeUInt atIndex:0];
             id<MTLFunction> f = [lib newFunctionWithName:@(mv[k]) constantValues:cv error:&e];
-            if (f) g->mv_pso[k][t] = [g->dev newComputePipelineStateWithFunction:f error:&e];
-            if (!g->mv_pso[k][t]) return fail(err, cap, "m5 gpu: pipeline %s rows %u", mv[k], t);
+            id<MTLComputePipelineState> pso = f ? [g->dev newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (!pso) return fail(err, cap, "m5 gpu: pipeline %s rows %u", mv[k], t);
+            if (k < 2) g->mv_pso[k][t] = pso; else g->mvx_pso[k - 2][t] = pso;
         }
     return 0;
 }
@@ -374,7 +377,7 @@ void m5_gpu_close(M5Gpu *g) {
     if (g->warm_running) { g->warm_stop = 1; pthread_join(g->warm, NULL); }
     @autoreleasepool {
         for (int k = 0; k < K_COUNT; k++) g->pso[k] = nil;
-        for (int k = 0; k < 2; k++) for (int t = 0; t <= ROWS; t++) g->mv_pso[k][t] = nil;
+        for (int k = 0; k < 2; k++) for (int t = 0; t <= ROWS; t++) g->mv_pso[k][t] = g->mvx_pso[k][t] = nil;
         g->dense = g->act = g->state = g->kv = g->table = g->routes = g->ids_host = g->one = nil;
         g->pact = g->ptok = g->proutes = g->pgroups = g->ppairs = g->pgrid = g->scores = g->sel = nil;
         g->pool_buf[0] = g->pool_buf[1] = nil;
@@ -517,6 +520,34 @@ static void mv(Enc *E, const M5Mat *w, Buf x, Buf y, uint32_t act, uint32_t accu
          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+/* Several matrices of one type and width in one dispatch (m5_mv_q8x / m5_mv_f32x: each row as in mv):
+ * part i reads x0, or x1 when xsel, into y. */
+typedef struct { const M5Mat *w; Buf y; uint32_t act, xsel; } MvPart;
+
+static void mvx(Enc *E, Buf x0, Buf x1, const MvPart *p, uint32_t n) {
+    M5Gpu *g = E->g;
+    const int f32 = p[0].w->type != 8;
+    const uint32_t per = f32 ? 4 : 8;           /* rows per threadgroup, as in mv */
+    MvxArgs a = {{0}, n, p[0].w->cols, g->m->c.clamp, 0, {0}, {0}, {0}, {0}, {0}, {0}};
+    uint32_t tg = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        a.woff[i] = W(g, p[i].w->data).off;
+        a.rows[i] = p[i].w->rows;
+        a.act[i] = p[i].act;
+        a.xsel[i] = p[i].xsel;
+        a.ldx[i] = p[i].xsel ? x1.ld : x0.ld;
+        a.ldy[i] = p[i].y.ld;
+        a.tg0[i] = tg;
+        tg += (p[i].w->rows + per - 1) / per;
+    }
+    a.tg0[n] = tg;
+    bind(E, (Buf){g->dense, 0, 0}, 0); bind(E, x0, 1); bind(E, x1, 2);
+    for (uint32_t i = 0; i < 4; i++) bind(E, p[i < n ? i : 0].y, 3 + i);
+    args(E, &a, sizeof a, 7);
+    [E->e setComputePipelineState:g->mvx_pso[f32][E->T]];
+    [E->e dispatchThreadgroups:MTLSizeMake(tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
 /* out = rms(sum_s r[s] in[s]) * norm (and a second read of the same streams into out2) */
 static void read_norm(Enc *E, Buf in, uint32_t streams, const float *r, const float *norm, Buf out,
                       const float *r2, const float *norm2, Buf out2) {
@@ -537,6 +568,29 @@ static void write_streams(Enc *E, Buf streams, uint32_t n_streams, const float *
     threads2(E, K_WRITE, g->m->c.hidden, E->T);
 }
 
+/* A stream write not yet encoded: the next read takes it (m5_write_read: the same values, one
+ * dispatch fewer). */
+typedef struct { const M5Conn *conn; Buf upd; } Pending;
+
+static void read_after(Enc *E, Pending *pd, Buf in, uint32_t streams, const float *r, const float *norm, Buf out,
+                       const float *r2, const float *norm2, Buf out2) {
+    if (!pd->conn) { read_norm(E, in, streams, r, norm, out, r2, norm2, out2); return; }
+    M5Gpu *g = E->g;
+    VecArgs a = {g->m->c.hidden, streams, g->m->c.eps, r2 != NULL, in.ld, out.ld, pd->upd.ld, 0};
+    bind(E, in, 0); bind(E, W(g, pd->conn->retain), 1); bind(E, W(g, pd->conn->write), 2); bind(E, pd->upd, 3);
+    bind(E, W(g, r), 4); bind(E, W(g, norm), 5); bind(E, out, 6);
+    bind(E, W(g, r2 ? r2 : r), 7); bind(E, W(g, norm2 ? norm2 : norm), 8); bind(E, r2 ? out2 : out, 9);
+    args(E, &a, sizeof a, 10);
+    grid(E, K_WRITE_READ, MTLSizeMake(E->T, 1, 1), 1024);
+    pd->conn = NULL;
+}
+
+static void flush_write(Enc *E, Pending *pd, Buf st, uint32_t streams) {
+    if (!pd->conn) return;
+    write_streams(E, st, streams, pd->conn->retain, pd->conn->write, pd->upd);
+    pd->conn = NULL;
+}
+
 static void new_encoder(Enc *E) {
     if (E->e) [E->e endEncoding];
     E->e = [E->cb computeCommandEncoder];
@@ -554,12 +608,11 @@ static void enc_gdp(Enc *E, uint32_t b) {
     GdpArgs ga = {H, c->gdp_dk, c->gdp_dv, c->gdp_steps, c->gdp_conv, g->channels, c->eps, E->T,
                   g->live, ROWS, (uint32_t)g->slot_floats, (uint32_t)g->conv_floats};
     const Buf cur = A(g, R_CUR), base = {g->state, g->gdp_base[b] * 4, 0};
-    mv(E, &k->gq, cur, A(g, R_QKV), 0, 0);
-    mv(E, &k->gk, cur, AO(g, R_QKV, dq), 0, 0);
-    mv(E, &k->gv, cur, AO(g, R_QKV, dq + dk), 0, 0);
-    mv(E, &k->gdecay, cur, A(g, R_DECAY), 0, 0);
-    mv(E, &k->gbeta, cur, A(g, R_BETA), 0, 0);
-    mv(E, &k->ggate, cur, A(g, R_GATE), 0, 0);
+    const MvPart q8[4] = {{&k->gq, A(g, R_QKV), 0, 0}, {&k->gk, AO(g, R_QKV, dq), 0, 0},
+                          {&k->gv, AO(g, R_QKV, dq + dk), 0, 0}, {&k->ggate, A(g, R_GATE), 0, 0}};
+    const MvPart f32[2] = {{&k->gdecay, A(g, R_DECAY), 0, 0}, {&k->gbeta, A(g, R_BETA), 0, 0}};
+    mvx(E, cur, cur, q8, 4);
+    mvx(E, cur, cur, f32, 2);
     bind(E, A(g, R_QKV), 0); bind(E, base, 1); bind(E, W(g, k->conv), 2); bind(E, A(g, R_MIXED), 3); args(E, &ga, sizeof ga, 4);
     threads(E, K_CONV, g->channels);
     bind(E, A(g, R_MIXED), 0); args(E, &ga, sizeof ga, 1);
@@ -572,16 +625,18 @@ static void enc_gdp(Enc *E, uint32_t b) {
     mv(E, &k->go, A(g, R_Y), A(g, R_UPD), 0, 0);
 }
 
-/* Keys, values and indexer keys of block b for the rows of R_CUR at positions pos..pos+T-1. */
-static void enc_keys(Enc *E, uint32_t b, uint32_t pos) {
+/* Keys, values and indexer keys of block b for the rows of R_CUR at positions pos..pos+T-1 (and,
+ * with_q, the queries into R_Q in the same dispatch). */
+static void enc_keys(Enc *E, uint32_t b, uint32_t pos, int with_q) {
     M5Gpu *g = E->g;
     const M5Config *c = &g->m->c;
     const M5Block *k = &g->m->b[b];
     const uint32_t hd = c->head_dim, id = c->dsa_dim;
     const Buf cur = A(g, R_CUR);
-    mv(E, &k->ak, cur, KV(g, g->k_off[b] + (size_t)pos * hd, hd), 0, 0);
-    mv(E, &k->av, cur, KV(g, g->v_off[b] + (size_t)pos * hd, hd), 0, 0);
-    mv(E, &k->ik, cur, A(g, R_TMP), 0, 0);
+    const MvPart p[4] = {{&k->ak, KV(g, g->k_off[b] + (size_t)pos * hd, hd), 0, 0},
+                         {&k->av, KV(g, g->v_off[b] + (size_t)pos * hd, hd), 0, 0},
+                         {&k->ik, A(g, R_TMP), 0, 0}, {&k->aq, A(g, R_Q), 0, 0}};
+    mvx(E, cur, cur, p, with_q ? 4 : 3);
     VecArgs la = {id, 1, c->dsa_eps, 0, g->a_ld[R_TMP], id, 0, 0};
     bind(E, A(g, R_TMP), 0); bind(E, W(g, k->ik_norm_w), 1); bind(E, W(g, k->ik_norm_b), 2);
     bind(E, KV(g, g->ik_off[b] + (size_t)pos * id, id), 3); args(E, &la, sizeof la, 4);
@@ -589,13 +644,14 @@ static void enc_keys(Enc *E, uint32_t b, uint32_t pos) {
 }
 
 /* The rows cur (positions pos..pos+T-1, keys cached) over their positions: all, or past top_k the
- * indexer's top_k (every row on the same side: m5_gpu_max_rows); the output projection into R_UPD. */
-static void enc_attend(Enc *E, uint32_t b, uint32_t pos, Buf cur) {
+ * indexer's top_k (every row on the same side: m5_gpu_max_rows); the output projection into R_UPD.
+ * have_q: the queries are already in R_Q. */
+static void enc_attend(Enc *E, uint32_t b, uint32_t pos, Buf cur, int have_q) {
     M5Gpu *g = E->g;
     const M5Config *c = &g->m->c;
     const M5Block *k = &g->m->b[b];
     const uint32_t hd = c->head_dim, id = c->dsa_dim;
-    mv(E, &k->aq, cur, A(g, R_Q), 0, 0);
+    if (!have_q) mv(E, &k->aq, cur, A(g, R_Q), 0, 0);
     const Buf kc = KV(g, g->k_off[b], hd), vc = KV(g, g->v_off[b], hd);
     if (pos + 1 > c->dsa_topk) {
         select_positions(E, b, cur, E->T, pos);
@@ -742,32 +798,34 @@ static void encode_step(M5Gpu *g, Enc *E_, Gates *G_, uint64_t base, uint32_t to
         args(&E, &ea, sizeof ea, 3);
         threads2(&E, K_EMBED, D, T);
         const Buf st = A(g, R_STREAMS);
+        Pending pd = {NULL, A(g, R_UPD)};   /* a block's stream write is taken by the next read */
         for (uint32_t b = 0; b < c->blocks; b++) {
             const M5Block *k = &m->b[b];
             uint32_t gate = 0;
             if (c->ffn[b] == 'E') {                   /* the router reads the streams of before the mixer */
-                read_norm(&E, st, S, k->attn_conn.read, k->attn_norm, A(g, R_CUR), k->sc_read, k->sc_norm, A(g, R_SHORT));
+                read_after(&E, &pd, st, S, k->attn_conn.read, k->attn_norm, A(g, R_CUR), k->sc_read, k->sc_norm, A(g, R_SHORT));
                 mv(&E, &k->router, A(g, R_SHORT), A(g, R_LOGIT_E), 0, 0);
                 gate = enc_route(&E, &G, g->moe_index[b], g->moe_index[b], k, base);
             } else {
-                read_norm(&E, st, S, k->attn_conn.read, k->attn_norm, A(g, R_CUR), NULL, NULL, A(g, R_CUR));
+                read_after(&E, &pd, st, S, k->attn_conn.read, k->attn_norm, A(g, R_CUR), NULL, NULL, A(g, R_CUR));
             }
             if (c->mixer[b] == 'M') enc_gdp(&E, b);
-            else { enc_keys(&E, b, g->pos); enc_attend(&E, b, g->pos, A(g, R_CUR)); }
-            write_streams(&E, st, S, k->attn_conn.retain, k->attn_conn.write, A(g, R_UPD));
-            if (c->ffn[b]) read_norm(&E, st, S, k->ffn_conn.read, k->ffn_norm, A(g, R_CUR), NULL, NULL, A(g, R_CUR));
+            else { enc_keys(&E, b, g->pos, 1); enc_attend(&E, b, g->pos, A(g, R_CUR), 1); }
+            pd.conn = &k->attn_conn;
+            if (c->ffn[b]) read_after(&E, &pd, st, S, k->ffn_conn.read, k->ffn_norm, A(g, R_CUR), NULL, NULL, A(g, R_CUR));
             if (c->ffn[b] == '-') {
                 mv(&E, &k->w1, A(g, R_CUR), A(g, R_H), 1, 0);
                 mv(&E, &k->w2, A(g, R_H), A(g, R_UPD), 0, 0);
             } else if (c->ffn[b] == 'E') {
-                mv(&E, &k->sh_w1, A(g, R_CUR), A(g, R_H), 1, 0);
+                const MvPart p[2] = {{&k->sh_w1, A(g, R_H), 1, 0}, {&k->lat_down, A(g, R_LAT), 0, 1}};
+                mvx(&E, A(g, R_CUR), A(g, R_SHORT), p, 2);
                 mv(&E, &k->sh_w2, A(g, R_H), A(g, R_UPD), 0, 0);
-                mv(&E, &k->lat_down, A(g, R_SHORT), A(g, R_LAT), 0, 0);
                 enc_experts(&E, &G, gate, k, base);
                 mv(&E, &k->lat_up, A(g, R_ACC), A(g, R_UPD), 0, 1);
             }
-            if (c->ffn[b]) write_streams(&E, st, S, k->ffn_conn.retain, k->ffn_conn.write, A(g, R_UPD));
+            if (c->ffn[b]) pd.conn = &k->ffn_conn;
             if (trace) {
+                flush_write(&E, &pd, st, S);
                 [E.e endEncoding];
                 id<MTLBlitCommandEncoder> bl = [E.cb blitCommandEncoder];
                 [bl copyFromBuffer:g->act sourceOffset:g->a_off[R_STREAMS] * 4 toBuffer:g->act
@@ -777,7 +835,7 @@ static void encode_step(M5Gpu *g, Enc *E_, Gates *G_, uint64_t base, uint32_t to
             }
         }
         /* the final hidden of each row (the MTP layer reads it too), the head, the greedy picks */
-        read_norm(&E, st, S, m->output_read, m->output_norm, A(g, R_HFIN), NULL, NULL, A(g, R_HFIN));
+        read_after(&E, &pd, st, S, m->output_read, m->output_norm, A(g, R_HFIN), NULL, NULL, A(g, R_HFIN));
         mv(&E, &m->output, A(g, R_HFIN), A(g, R_LOGITS), 0, 0);
         VecArgs aa = {c->vocab, 0, 0, 0, g->a_ld[R_LOGITS], 0, 0, 0};
         bind(&E, A(g, R_LOGITS), 0); bind(&E, (Buf){g->ids_host, IDS_GREEDY * 4, 0}, 1); args(&E, &aa, sizeof aa, 2);
@@ -891,12 +949,12 @@ static void encode_draft(M5Gpu *g, Enc *E_, Gates *G_, uint64_t base, uint32_t n
             mv(&E, &m->mtp_linear, A(g, R_CAT), A(g, R_MX), 0, 0);
             rms1(&E, A(g, R_MX), k->attn_norm, A(g, R_CUR));
             rms1(&E, A(g, R_MX), k->sc_norm, A(g, R_SHORT));      /* the router reads x of before the attention */
-            enc_keys(&E, b, idx);
+            enc_keys(&E, b, idx, 0);
             E.T = 1;
             const Buf x = row_of(A(g, R_MX), lr), sh = row_of(A(g, R_SHORT), lr);
             mv(&E, &k->router, sh, A(g, R_LOGIT_E), 0, 0);
             const uint32_t gate = enc_route(&E, &G, g->mtp_layer, g->n_moe + i, k, base);
-            enc_attend(&E, b, idx + lr, row_of(A(g, R_CUR), lr));
+            enc_attend(&E, b, idx + lr, row_of(A(g, R_CUR), lr), 0);
             add1(&E, x, A(g, R_UPD));
             rms1(&E, x, k->ffn_norm, A(g, R_CUR));
             mv(&E, &k->sh_w1, A(g, R_CUR), A(g, R_H), 1, 0);

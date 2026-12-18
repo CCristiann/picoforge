@@ -134,6 +134,9 @@ complete; the log has the others.
 | 2026-12-18 | Mistral 5: 26 GiB pool with the MTP layer, filled at start | Once a 32 GiB footprint, pressure warn and a GPU stall; default 24 GiB | `bench/m5/mtp_20261218` |
 | 2026-12-18 | Mistral 5: prefill commands of 256-1024 tokens with the LRU pool and the old expert kernels | 85-92 against 106 tokens/s: more misses, the experts still one row per simdgroup | `bench/m5/prefill_20261218` |
 | 2026-12-18 | Mistral 5: the whole prompt in the cyclic pool order | Decode after it 26.5-29.3 against 33 tokens/s; the last 128 tokens now keep their experts | `bench/m5/prefill_20261218` |
+| 2026-12-18 | Mistral 5: next-layer expert prefetch (the next router on the current streams, 66% right) | 31.9 against 33.9 tokens/s: wrong reads, an extra router read, the pool's lock held while reading | `bench/m5/prefetch_20261218`, commit `d96bc4f4` |
+| 2026-12-18 | Mistral 5: other eviction orders for the decode (LFU, a hybrid), simulated on logged routes | 5.07-5.16% misses against LRU's 5.16% (the optimum 3.85%); not built | `bench/m5/prefetch_20261218` |
+| 2026-12-18 | Mistral 5: expert reads split in 4-16 parallel parts | 0.50-0.55 ms per expert against 0.43 in one part per matrix | `bench/m5/prefetch_20261218` |
 | 2026-12-18 | Mistral 5: prefill GEMMs on the Neural Accelerators (FP32 TensorOps; half operands; larger tiles) | FP32 10-12% faster per GEMM, about 6% of the prefill; half 21% on the dense part, a model change; not built | `bench/m5/prefill_nax_20261218`, commit `992176b9` |
 
 ## Before Qwen3.8

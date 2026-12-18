@@ -1,0 +1,6 @@
+gates 14336 tokens 512
+distinct experts used in the decode: 9664
+lru     slots 7563: miss rate 5.16%  (14.5 misses per token)
+hybrid  slots 7563: miss rate 5.07%  (14.2 misses per token)
+lfu     slots 7563: miss rate 5.14%  (14.4 misses per token)
+opt     slots 7563: miss rate 3.85%  (10.8 misses per token)
