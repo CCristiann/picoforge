@@ -150,7 +150,7 @@ static int alphabet_bytes(Qwen4Bytes s, unsigned char *out, const int *alphabet)
     size_t pos = 0; int n = 0;
     while (pos < s.len) {
         unsigned cp; int k = qw4a_utf8(s.data+pos, s.len-pos, &cp);
-        if (k <= 0 || cp >= ALPHABET_CP || alphabet[cp] < 0 || n >= 512) return -1;
+        if (k <= 0 || cp >= ALPHABET_CP || alphabet[cp] < 0 || n >= 1024) return -1;   /* Tekken has 1024-byte tokens */
         out[n++] = (unsigned char)alphabet[cp]; pos += (size_t)k;
     }
     return n;
@@ -163,7 +163,7 @@ Qwen4Status qw4a_bpe_load(Tokenizer *t, const Qwen4Bytes *tokens, size_t count,
     t->n_tokens = (int)count; t->n_merges = (int)merge_count;
     t->offset = calloc(count+1, sizeof *t->offset);
     if (!t->offset) return qw4a_error(e, QW4_OOM, "BPE", "offsets");
-    unsigned char bytes[1024];
+    unsigned char bytes[2048];                  /* a token, or a merge's two sides at 0 and 1024 */
     for (size_t i = 0; i < count; ++i) {
         int len = alphabet_bytes(tokens[i], bytes, alphabet);
         if (len <= 0) return qw4a_error(e, QW4_FORMAT, "BPE", "invalid byte alphabet token");
@@ -193,10 +193,10 @@ Qwen4Status qw4a_bpe_load(Tokenizer *t, const Qwen4Bytes *tokens, size_t count,
         if (!space) return qw4a_error(e, QW4_FORMAT, "BPE", "merge separator");
         size_t left_len = (size_t)(space-m.data);
         int ln = alphabet_bytes((Qwen4Bytes){m.data,left_len}, bytes, alphabet);
-        int rn = alphabet_bytes((Qwen4Bytes){space+1,m.len-left_len-1}, bytes+512, alphabet);
+        int rn = alphabet_bytes((Qwen4Bytes){space+1,m.len-left_len-1}, bytes+1024, alphabet);
         if (ln <= 0 || rn <= 0) return qw4a_error(e, QW4_FORMAT, "BPE", "merge alphabet");
-        int left = tokenizer_find(t, bytes, ln), right = tokenizer_find(t, bytes+512, rn);
-        memmove(bytes+ln, bytes+512, (size_t)rn);
+        int left = tokenizer_find(t, bytes, ln), right = tokenizer_find(t, bytes+1024, rn);
+        memmove(bytes+ln, bytes+1024, (size_t)rn);
         if (left < 0 || right < 0 || tokenizer_find(t, bytes, ln+rn) < 0 ||
             tokenizer_rank(t, left, right) >= 0)
             return qw4a_error(e, QW4_FORMAT, "BPE", "invalid or duplicate merge");

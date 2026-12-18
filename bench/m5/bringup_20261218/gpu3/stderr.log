@@ -1,0 +1,3 @@
+open 2.51 s
+prompt 1000 tokens 10.41 s (96.0 tok/s)
+decode 64 tokens: 35.79 tok/s wall, 27.4 ms GPU/token; pool hits 46875 misses 8707, 2.36 s in reads

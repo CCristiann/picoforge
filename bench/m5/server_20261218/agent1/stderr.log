@@ -1,0 +1,7 @@
+picoforge: -m nano is Mistral-5-Nano
+pf-agent: loading /Users/cristiancirje/Desktop/Dev/picoforge/models/Mistral-5-Nano/Mistral-5-Nano.gguf (context 32768 tokens) ...
+pf-agent: /Users/cristiancirje/Desktop/Dev/picoforge/models/Mistral-5-Nano/Mistral-5-Nano.gguf, context 32768 tokens, workspace /Users/cristiancirje/Desktop/Dev/picoforge/build/m5/agent_ws
+[prefill 1602 tokens 102.8 t/s, reply 74 tokens 41.4 t/s, context 1676/32768]
+[prefill 9 tokens 68.2 t/s, reply 93 tokens 55.1 t/s, context 1777/32768]
+[prefill 13 tokens 83.5 t/s, reply 37 tokens 57.8 t/s, context 1826/32768]
+[prefill 18 tokens 93.8 t/s, reply 192 tokens 51.0 t/s, context 2036/32768]

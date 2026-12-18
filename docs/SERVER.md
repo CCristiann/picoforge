@@ -8,6 +8,7 @@ make pf-server
 ./pf-server -m q2                       # http://127.0.0.1:8080/v1, context 100000 tokens
 ./pf-server -m code5                    # the code-tuned file (USAGE.md: Code-tuned weights)
 ./pf-server -m ink                      # Inkling 2 Mini (USAGE.md; experimental)
+./pf-server -m nano                     # Mistral 5 Nano (MODELS.md; experimental)
 ```
 
 The model loads once (a minute or so for Q2); the server prints `serving <id> on ...` when ready.
@@ -138,9 +139,9 @@ conversations: the file is readable only by you, keep it private.
 | `--api-key KEY` | none | require `Authorization: Bearer KEY` or `x-api-key: KEY` |
 | `--alias NAME` | the file name | the model id clients see |
 | `--no-think`, `--effort E` | on, medium | reasoning defaults (`low`, `medium`, `high`, `xhigh`) |
-| `--temp`, `--top-p`, `--top-k`, `--min-p` | 0.6, 0.95, 20, 0 | sampling defaults (Inkling: 1, 1, none, 0, unless the request sets them) |
+| `--temp`, `--top-p`, `--top-k`, `--min-p` | 0.6, 0.95, 20, 0 | sampling defaults (Inkling: 1, 1, none, 0; Mistral 5: 0.7, 0.95, none, 0.005; unless the request sets them) |
 | `-n N` | 32768 | reply limit when the request sets none |
-| `--no-mtp` | MTP on | |
+| `--no-mtp` | MTP on | Qwen and Mistral 5 drafts; the output does not change |
 | `--power N` | 100 | GPU duty cycle in percent, for a cooler machine; output unchanged |
 | `--cors` | off | browser cross-origin headers (no access control) |
 | `--cache-dir`, `--cache-mb`, `--cache-free-mb`, `--cache-min`, `--no-cache` | see above | checkpoints |
@@ -231,7 +232,9 @@ opencode 2.4.3 also reads this format. Select `picoforge/pf` with `/models`.
   `none` and one with `"reasoningEffort": "medium"`. Keep one level for a whole session. With Qwen,
   a change to or from `low` or `high` changes the start of the prompt, so the conversation may be
   read again; `none` and `medium` start the same. With Inkling, a change comes after the system
-  prompt, so the conversation after it may be read again.
+  prompt, so the conversation after it may be read again. Mistral 5 also has two levels (its
+  settings `high` and `none`, placed before the first user message): a change reads the
+  conversation again from there.
 - **Titles.** opencode asks for a session title in a separate request, to the same model unless
   another one is set for it. With checkpoints on, that costs the main conversation one checkpoint
   save and load, not a new prefill. opencode 2.4.3 uses the `none` variant for it when it comes
@@ -319,4 +322,6 @@ print(r.choices[0].message.content)
 the synthetic checkpoint (under the GPU lock). Canned replies (`--script`) stand in for the model
 where the text matters; real generations check that a restored state decodes the same tokens.
 `make test-ink2` and `make test-ink2-model` do the same for Inkling, on a tiny fixture and on the real
-weights.
+weights. `tests/m5_server_check.py MODEL OUT_DIR` checks Mistral 5 on the real weights (under the GPU
+lock): both formats, tool calls streamed or not, reasoning on and off, the reuse of the live state,
+and a checkpoint read after a restart.

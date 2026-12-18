@@ -1,6 +1,5 @@
 /* pf_cache.c — see pf_cache.h. */
 #include "pf_cache.h"
-#include "pf_ink.h"
 #include "common.h"
 #include <dirent.h>
 #include <errno.h>
@@ -48,7 +47,7 @@ static FILE *entry_open(const PfSession *s, const char *path, Header *h, int32_t
     bool old = fread(h, offsetof(Header, parent), 1, f) == 1 && !memcmp(h->magic, "PFKVC01", 8);
     if (!old && (memcmp(h->magic, "PFKVC02", 8) || fread(&h->parent, sizeof h->parent, 1, f) != 1)) { fclose(f); return NULL; }
     if (h->capacity != s->run.capacity || h->mtp != (uint32_t)s->run.mtp || h->model_id != s->model_id || !h->n ||
-        h->n > h->capacity || h->parent >= h->n || (h->parent && s->ink)) { fclose(f); return NULL; }
+        h->n > h->capacity || h->parent >= h->n || (h->parent && s->be)) { fclose(f); return NULL; }
     *ids = malloc(h->n*sizeof **ids);
     if (!*ids) die("out of memory");
     if (fread(*ids, sizeof **ids, h->n, f) != h->n) { free(*ids); *ids = NULL; fclose(f); return NULL; }
@@ -94,11 +93,11 @@ static bool chain_open(const PfCache *c, const PfSession *s, const int32_t *ids,
 
 /* The engine's state, whichever engine it is; on a failed read the graph is empty. */
 static bool state_write(PfSession *s, FILE *f, Chain bases, Qwen4Error *e) {
-    return s->ink ? !pf_ink_state_write(s->ink, f) : !qwen4_gpu_state_write(s->run.graph, f, bases, e);
+    return s->be ? !s->be->state_write(s->bctx, f) : !qwen4_gpu_state_write(s->run.graph, f, bases, e);
 }
 static bool state_read(PfSession *s, FILE *f, Chain bases, Qwen4Error *e) {
-    if (!s->ink) return !qwen4_gpu_state_read(s->run.graph, f, bases, e);
-    if (!pf_ink_state_read(s->ink, f)) return true;
+    if (!s->be) return !qwen4_gpu_state_read(s->run.graph, f, bases, e);
+    if (!s->be->state_read(s->bctx, f)) return true;
     snprintf(e->detail, sizeof e->detail, "damaged, or truncated");
     return false;
 }
@@ -189,7 +188,7 @@ bool pf_cache_save(const PfCache *c, PfSession *s, size_t n) {
         return false;
     }
     double start = qw4_now(); long long bytes = 0;
-    size_t parent = s->ink ? 0 : longest(c, s, s->ids, n-1, 0);     /* Inkling's state has no blocks to share yet */
+    size_t parent = s->be ? 0 : longest(c, s, s->ids, n-1, 0);     /* Inkling's state has no blocks to share yet */
     bool ok = entry_write(c, s, n, parent, &bytes);
     if (!ok && parent) ok = entry_write(c, s, n, parent = 0, &bytes);   /* a damaged ancestor: whole */
     if (!ok) { if (s->note) s->note(s->note_ctx, "kv cache: saving failed\n"); return false; }

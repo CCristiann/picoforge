@@ -1,0 +1,2 @@
+draft_prefill: max|diff| 3.74e-05, relative to max|logit| 2.36e-06; top-5 GPU [4728, 9480, 6712, 4068, 3288], oracle [4728, 9480, 6712, 4068, 3288]
+draft_decode: max|diff| 3.71e-05, relative to max|logit| 2.34e-06; top-5 GPU [4728, 9480, 6712, 4068, 3288], oracle [4728, 9480, 6712, 4068, 3288]

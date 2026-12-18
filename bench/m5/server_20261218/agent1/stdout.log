@@ -1,0 +1,29 @@
+I need act in Italian. I'll create hello.c in workspace, compile cc run. Must look before change list/search/read. Should have tools approval perhaps automatic. I should list root first to see existing hello.c. Then if absent write. Should read before editing existing. User specifically create file. I can list.
+
+
+
+...
+
+-> list path=.
+   ./ (0 entries)
+Empty. Write hello.c simple #include <stdio.h> int main(void){ printf("ciao\n"); return 0;} Then bash cc hello.c -o hello && ./hello. Could combine write then bash sequential not parallel.
+
+
+
+...
+
+-> write path=hello.c content=<7 lines>
+   Wrote 75 bytes to hello.c.
+Now compile execute.
+
+
+
+...
+
+-> bash command=cc hello.c -o hello && ./hello timeout_sec=60 refresh_sec=60
+   ciao
+   [exit code 0 after 0.2 s]
+Respond in Italian one line output. User says "Poi dimmi in una riga l'output." Could just "Output: `ciao`". Perhaps mention created compiled? User only wants output one line. I should concise one line. "Output: `ciao`". Ensure no extra summary? Instructions say when task done short summary what changed and verified, but user specifically one line output. Could say "Creato `hello.c`, compilato ed eseguito con successo; output: `ciao`." One line includes summary and output. But user asked output in one line, likely just output. Higher instructions ask short summary what changed and how verified. I can one line: "Creato `hello.c`, compilato con `cc` ed eseguito con successo; output: `ciao`." That satisfies both.
+
+
+Creato `hello.c`, compilato con `cc` ed eseguito con successo; output: `ciao`.

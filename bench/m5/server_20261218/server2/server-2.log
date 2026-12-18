@@ -1,0 +1,9 @@
+pf-server 20:34:37 loading /Users/cristiancirje/Desktop/Dev/picoforge/models/Mistral-5-Nano/Mistral-5-Nano.gguf (context 32768 tokens) ...
+pf-server 20:34:39 kv cache: /Users/cristiancirje/Desktop/Dev/picoforge/build/m5/server2/out/kvcache (budget 16384 MiB, prefixes of 64+ tokens)
+pf-server 20:34:39 serving Mistral-5-Nano on http://127.0.0.1:57412/v1 (context 32768, thinking on)
+pf-server 20:34:39 kv cache: loaded 88 tokens in 0.03 s
+pf-server 20:34:39 #1 chat, 2 messages, 1 tools: 98 tokens, 88 from a checkpoint, 10 to read
+pf-server 20:34:40 #1 first token after 1.0 s
+pf-server 20:34:42 #1 done in 2.6 s: read 10 tokens at 10.7 t/s, wrote 52 at 30.6 t/s, calls get_weather, tool_calls
+pf-server 20:34:42 stopping
+pf-server 20:34:42 kv cache: saved 150 tokens (34 MiB in 0.02 s)

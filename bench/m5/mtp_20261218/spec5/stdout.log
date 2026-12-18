@@ -1,0 +1,9 @@
+40 tokens in 20 multi-row steps: every kept row bit-identical
+rows 1: 24.0 ms GPU per step (1 steps)
+rows 2: 34.1 ms GPU per step (7 steps)
+rows 3: 43.5 ms GPU per step (6 steps)
+rows 4: 51.0 ms GPU per step (6 steps)
+warm rows 1: 27.1 ms GPU (min 25.4, max 27.9)
+warm rows 2: 29.5 ms GPU (min 29.0, max 30.8)
+warm rows 3: 34.8 ms GPU (min 34.4, max 36.4)
+warm rows 4: 41.1 ms GPU (min 40.7, max 42.1)

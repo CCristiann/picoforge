@@ -10,18 +10,19 @@
 #define PICOFORGE_PF_SESSION_H
 #include "pf_util.h"
 #include "pf_tools.h"
+#include "pf_backend.h"
 #include "qwen4_run.h"
 #include <limits.h>
 
-typedef struct { const char *role, *content; } PfMsg;     /* "user", "assistant", "tool" */
+typedef struct PfMsg { const char *role, *content; } PfMsg;     /* "user", "assistant", "tool" */
 
-typedef struct {
+typedef struct PfStream {
     void (*text)(void *ctx, const uint8_t *, size_t);       /* reply bytes as they are decoded */
     void (*progress)(void *ctx, size_t prefilled, size_t prompt, size_t generated);   /* optional */
     void *ctx;
 } PfStream;
 
-typedef struct {
+typedef struct PfReplyStats {
     size_t prefilled, generated;      /* tokens */
     double prefill_s, decode_s;
     bool replayed, cancelled, length; /* graph rebuilt; stopped by the user; hit the token limit */
@@ -33,11 +34,9 @@ typedef struct {
     bool mtp; float temperature; int power;
 } PfSessionOptions;
 
-struct PfInk;                             /* the Inkling 2 backend (src/pf_ink.c) */
-
-typedef struct {
-    QW4Run run;                           /* qwen4 engine; with an Inkling model only run.capacity is set */
-    struct PfInk *ink;                    /* non-NULL: the model is Inkling 2 and every turn goes there */
+typedef struct PfSession {
+    QW4Run run;                           /* qwen4 engine; with another backend only run.capacity is set */
+    const PfBackend *be; void *bctx;      /* non-NULL: another engine (pf_backend.h), every turn goes there */
     int32_t *ids, *generated; size_t n;   /* the transcript is ids[0..n) */
     int32_t im_end, newline;              /* the end-of-turn token; "\n" */
     bool thinking;                        /* reasoning before each reply */

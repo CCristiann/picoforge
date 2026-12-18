@@ -46,7 +46,9 @@ programs use `PICOFORGE_MODEL`, or the only model found, or ask.
 | `--think`, `--no-think` | all | Reasoning. Off by default in `pf` for Qwen; on in `pf-agent` and `pf-server`. |
 | `--temp T` | all | Sampling temperature. |
 | `--no-mtp` | Qwen4 engine | Disable MTP drafts. The output does not change, only the speed. |
-| `--draft N` | `pf`, Inkling engine | DSpark drafts: 0 is off, 1 to 7 is a fixed number. Default `auto`. |
+| `--draft N` | `pf`, Inkling and Mistral 5 engines | Inkling: DSpark drafts, 0 is off, 1 to 7 is a fixed number, default `auto`. Mistral 5: at most N MTP drafts per step (0 to 3), chosen per step from measured costs, default 3. The output does not change. |
+| `--draft-vocab N` | `pf`, Mistral 5 engine | MTP drafts among the first N tokens of the vocabulary. Default 131072. The output does not change. |
+| `--experts N` | `pf`, Mistral 5 engine | Routed experts kept in memory. Default: 24 GiB of them. |
 | `--power N` | all | GPU duty cycle from 1 to 100, for a cooler machine. The output does not change. Default 100. |
 | `--prefill-precision fp32\|half` | Qwen4 engine | Operands of the prefill matrix products. Half is faster with slightly different logits. Default: `half` for Qwen4 35B A3B, `fp32` for Qwen3.8. |
 | `--chunk 2048` | `pf`, Qwen4 engine | Prefill blocks of 2048 tokens instead of 1024: about 5% faster on long prompts, 1.2 GB more memory. |

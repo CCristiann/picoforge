@@ -19,7 +19,7 @@ replaced by a paraphrase elsewhere.
 | Recurrent state | The state a Gated DeltaNet layer carries from one token to the next. It cannot be rewound to an earlier position. |
 | Speculative decoding | A cheaper model proposes several next tokens (drafts); the main model verifies them in one pass and rejects the first that differs from its own choice. Under greedy decoding the output is identical to plain decoding. |
 | Draft | A token proposed by speculative decoding and not yet verified. |
-| MTP | Multi-token prediction: the draft layer stored in the Qwen checkpoints. |
+| MTP | Multi-token prediction: the draft layer stored in the Qwen and Mistral 5 checkpoints. |
 | DSpark | The draft model published with Inkling 2 Mini. |
 | Checkpoint (server) | A saved model state on disk, found again by the token prefix that produced it. |
 
