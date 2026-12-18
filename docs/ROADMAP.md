@@ -18,7 +18,7 @@ context. Figures marked A/B come from alternating pairs, not from the 20-run pro
 | Cheap long verifies | Kernels that serve a decode row and an 8-row verify on the matrix units, for the experts, the dense and the HC matrices; the Q8_0 prototype alone was slower at 1-3 rows. |
 | Inkling in `pf-agent` | Saved sessions and compaction are missing. |
 | Inkling protocol benchmarks | Decode and prefill figures of stages L5 to L10 are A/B pairs. The 20-run protocol covers only the comparison with Qwen4. |
-| Mistral 5 Nano | Saved `pf-agent` sessions and compaction, prefill on the Neural Accelerators, fewer expert gates, each expert read once per multi-row step, next-layer expert prefetch, protocol benchmarks. |
+| Mistral 5 Nano | Saved `pf-agent` sessions and compaction, prefill matrices on the Neural Accelerators (needs the Metal toolchain or a runtime-compile probe), fewer expert gates, each expert read once per multi-row step, next-layer expert prefetch, protocol benchmarks. |
 
 Not goals: image or audio input, batched sessions, GPU backends other than Metal.
 
@@ -92,8 +92,8 @@ Experimental. Stages L0 to L11.
 
 ## Mistral 5 Nano
 
-Experimental. Stages N0 to N7, all on 2026-12-18; single runs, evidence in `bench/m5/bringup_20261218`
-(N0-N5), `bench/m5/mtp_20261218` (N6) and `bench/m5/server_20261218` (N7).
+Experimental. Stages N0 to N8, all on 2026-12-18; single runs, evidence in `bench/m5/bringup_20261218`
+(N0-N5), `bench/m5/mtp_20261218` (N6), `bench/m5/server_20261218` (N7) and `bench/m5/prefill_20261218` (N8).
 
 | Stage | Content | Result |
 |:-|:-|:-|
@@ -105,6 +105,7 @@ Experimental. Stages N0 to N7, all on 2026-12-18; single runs, evidence in `benc
 | N5 | Expert kernels that share their inputs, pool filled at start | Experts 169 to 240 GB/s; decode 35.8 to 38.7 tokens/s; 26 GiB pool at normal memory pressure |
 | N6 | MTP drafts: decode steps of 1-4 rows, the draft head, drafts per step chosen from measured costs | Same output, greedy and sampled; 600 tokens of code 36.5 to 49.8 tokens/s, a story 37.3 to 42.9 |
 | N7 | `pf-server` and `pf-agent`: the v15 template with tools, checkpoints | 14 of 14 server checks (`bench/m5/server_20261218`); an agent task with three tools at 51 tokens/s |
+| N8 | Prefill: the experts as grouped GEMMs, commands of 1024 tokens, a cyclic pool order | 4096 tokens 106 to 272 tokens/s, 12K 103 to 266; G3 1.6e-6; decode after a long prompt unchanged |
 
 ## Negative results
 
@@ -131,6 +132,8 @@ complete; the log has the others.
 | 2026-12-18 | Mistral 5: expert pool of 30-36 GiB | Memory pressure warn once full; default 26 GiB | `bench/m5/bringup_20261218` |
 | 2026-12-18 | Mistral 5: multi-row matvec reading each token's input once per weight row; 4 weight rows per simdgroup | 4 rows 29.2 and 22.5 ms against 17.9 ms for one token's dense reads | `bench/m5/mtp_20261218` |
 | 2026-12-18 | Mistral 5: 26 GiB pool with the MTP layer, filled at start | Once a 32 GiB footprint, pressure warn and a GPU stall; default 24 GiB | `bench/m5/mtp_20261218` |
+| 2026-12-18 | Mistral 5: prefill commands of 256-1024 tokens with the LRU pool and the old expert kernels | 85-92 against 106 tokens/s: more misses, the experts still one row per simdgroup | `bench/m5/prefill_20261218` |
+| 2026-12-18 | Mistral 5: the whole prompt in the cyclic pool order | Decode after it 26.5-29.3 against 33 tokens/s; the last 128 tokens now keep their experts | `bench/m5/prefill_20261218` |
 
 ## Before Qwen3.8
 

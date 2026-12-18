@@ -1,0 +1,5 @@
+dense: 320 matrices, 3.53 GB, 13.58 ms, 260 GB/s (42.4 us per dispatch if latency-bound)
+head: 0.86 GB, 3.17 ms, 270 GB/s
+experts: 28 blocks x 10, 0.94 GB, 4.09 ms, 229 GB/s
+total of these reads: 20.85 ms per token
+prefill T=1024: dense GEMMs 1177.3 ms (1.150 ms/token), experts 28 blocks x 512 groups 6725.3 ms (6.568 ms/token)

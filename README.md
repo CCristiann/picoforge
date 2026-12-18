@@ -11,6 +11,9 @@ MacBook Pro with an M5 Pro and 64 GB of memory:
 * **Qwen3.8 Flash Next**, a 137 GiB model, generates 33 to 48 tokens per second.
 * **Qwen4 35B A3B**, converted from the official weights with picoforge's own tools, generates
   54 to 74 tokens per second.
+* **Mistral 5 Nano**, a 95B-parameter model whose experts are read from the SSD, generates about
+  37 to 50 tokens per second and reads prompts at about 270 tokens per second (first single runs,
+  not yet the protocol below).
 
 The speed depends on the text: speculative decoding, on by default, gives the most on code.
 
@@ -34,7 +37,8 @@ the generation of the reply; *prefill* is the processing of the prompt.
 | Inkling 2 Mini | 40.8 tokens/s | 43.7 tokens/s | 7,992 tokens in 15.6 s |
 
 All three models run the same prompts; the Inkling row was measured on 2026-12-06, the others on
-2026-12-10. Token counts of different models are not comparable, because each model has its own
+2026-12-10. Mistral 5 Nano is not in the table yet: its figures so far are single runs
+([Models](docs/MODELS.md#mistral-5-nano)). Token counts of different models are not comparable, because each model has its own
 tokenizer. [Benchmarks](docs/BENCHMARKS.md#results)
 has the method, the spread of every figure and the links to the raw data in [`bench/`](bench/README.md).
 
@@ -62,7 +66,9 @@ matrices, to 4 bits would read fewer bytes again, for a few percent of speed, bu
 the distance from the original model: those formats were measured and not kept.
 
 The BF16 weights of Qwen3.8 Flash Next do not fit in 64 GB, so its Q2 file is measured against the
-Q4 file instead (KL 0.40, mostly from the 2-bit experts). [Benchmarks](docs/BENCHMARKS.md) and
+Q4 file instead (KL 0.40, mostly from the 2-bit experts). Mistral publishes the experts of Mistral 5
+Nano at 4 bits (MXFP4); picoforge keeps them bit for bit and stores the dense matrices at 8 bits:
+KL 0.0014 to the original weights, the same most likely token at 98.4% of 64 positions of code. [Benchmarks](docs/BENCHMARKS.md) and
 [`bench/`](bench/README.md) have the method and the data of every measurement.
 
 ## How a large model fits in 64 GB
@@ -72,7 +78,9 @@ Q4 file instead (KL 0.40, mostly from the 2-bit experts). [Benchmarks](docs/BENC
   token reads only the rows it needs.
 * **Experts streamed from the SSD.** A mixture-of-experts model uses a few of its experts for each
   token: 10 of 512 in Qwen3.8. The 165 GiB Q4 file keeps the experts used most in memory and reads
-  the others from the SSD, at 18 to 19 tokens/s.
+  the others from the SSD, at 18 to 19 tokens/s. Mistral 5 Nano keeps 24 GiB of its 46 GiB of
+  experts in memory; its router chooses a block's experts before the block's attention runs, so
+  they are read while the GPU works.
 * **Prompts processed on the Neural Accelerators.** The large matrix products of the prefill run
   on the Neural Accelerators of the M5 GPU. An 8K-token prompt on Qwen3.8 went from 46.2 s to
   26.9 s.
@@ -96,6 +104,7 @@ Q4 file instead (KL 0.40, mostly from the 2-bit experts). [Benchmarks](docs/BENC
 | Qwen3.8 Flash Next Q4 | 4-bit experts | 165 GiB | experts read from the SSD | Supported, slower |
 | Qwen4 35B A3B Q4 | Mixture of experts, 40 layers | 59 GiB | 21 GiB | Supported, built locally |
 | Inkling 2 Mini | Looped transformer, 24 stored layers | 17.6 GiB | 23 GiB at a 32K context | Experimental |
+| Mistral 5 Nano | Mixture of experts, 40 blocks of DeltaProduct and sparse attention | 51.4 GiB | 5.2 GiB, experts from the SSD into a 24 GiB pool | Experimental, built locally |
 
 [Models](docs/MODELS.md) describes the architecture, files, setup, memory and limits of each.
 
@@ -104,7 +113,8 @@ Q4 file instead (KL 0.40, mostly from the 2-bit experts). [Benchmarks](docs/BENC
 * A Mac with an M5 family chip and 64 GB of unified memory
 * macOS 26.2 or later
 * Xcode with the Metal toolchain
-* Free disk space for the model: 150 GB for Qwen3.8 Q2, 180 GB for Q4, 40 GB to convert Inkling
+* Free disk space for the model: 150 GB for Qwen3.8 Q2, 180 GB for Q4, 40 GB to convert Inkling,
+  52 GB to convert Mistral 5 Nano
 * Python 3.12 or later, only to convert models or run the tests
 
 All development and measurements use a MacBook Pro with an M5 Pro and 64 GB. Other configurations
@@ -199,8 +209,8 @@ make test-all
 * Only the architectures listed above. Each new architecture needs its own implementation.
 * Text input only.
 * One request at a time, without batching.
-* Inkling support is experimental. With Inkling, `pf-agent` cannot save sessions or compact
-  conversations.
+* Inkling and Mistral 5 Nano support is experimental. With them, `pf-agent` cannot save sessions or
+  compact conversations.
 * The dense 27B Qwen4 model is not supported.
 * Tested on one machine.
 
@@ -227,8 +237,8 @@ Bug reports and pull requests are welcome. See [Contributing](CONTRIBUTING.md).
 
 picoforge is released under the [MIT License](LICENSE). Model weights are distributed separately
 under their own licenses: the Qwen Community License for Qwen3.8 Flash Next, Apache 2.0 for
-Qwen4 35B A3B and for Inkling 2 Mini. Review the license of a model before using or redistributing
-it.
+Qwen4 35B A3B and for Inkling 2 Mini, Mistral's license for the Mistral 5 Nano preview. Review the
+license of a model before using or redistributing it.
 
 ## Credits
 
@@ -237,4 +247,6 @@ publishes the Qwen3.8 GGUF files used by this project. Ideas adapted from DwarfS
 the source code.
 
 Qwen3.8 Flash Next and Qwen4 35B A3B are developed by the Qwen team. Inkling 2 Mini and its DSpark
-draft model are published by Thinking Machines Lab.
+draft model are published by Thinking Machines Lab. Mistral 5 Nano is developed by Mistral AI; the
+order of its MTP layer and of its chat template with tools follows an implementation written at
+Mistral for DwarfStar.

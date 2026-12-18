@@ -1,0 +1,2 @@
+open 1.42 s
+prompt 4096 tokens 44.50 s (92.0 tok/s): GPU 44.39 s, pool misses 77394, 13.66 s in reads

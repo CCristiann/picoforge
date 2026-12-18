@@ -69,6 +69,8 @@ greedily.
 | `PICOFORGE_NGRAM_ADVISE` | `0` disables the read-ahead advice for Qwen's n-gram table. On by default. |
 | `PICOFORGE_MTP_DRAFT` | MTP drafts per verify for Qwen: `auto` (default), or 0 to 3. |
 | `PICOFORGE_MTP_VOCAB` | Rows of the LM head that score an MTP draft. Default 131072, 0 for all. The output does not change, only how many drafts are accepted. |
+| `PICOFORGE_M5_CHUNK` | Tokens per prefill command for Mistral 5, 32 to 2048. Default 1024; larger commands read each expert once for more tokens but hold more memory, taken from the expert pool. |
+| `PICOFORGE_M5_KERNELS` | The Mistral 5 kernels: a `.metallib`, or a `.metal` source compiled at load. Default `build/m5/m5.metallib`, else `src/m5.metal`. |
 | `PICOFORGE_HC_Q8` | Hyper-connection matrices of Qwen in Q8_0, rewritten at load: the default for Qwen4-35B and Qwen3.8 Q2, whose quality was measured (decode about 4 to 5% faster). `0` keeps F16; `1` converts another Qwen file too, such as the Code5 and Code10 builds. |
 | `PICOFORGE_INK2_DRAFT` | DSpark for Inkling: `auto`, or 0 to 7. |
 | `PICOFORGE_INK2_DENSE8` | `1` rounds Inkling's dense weights to 8 bits at load. A model change, off by default. |

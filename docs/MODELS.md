@@ -197,7 +197,7 @@ The conversion downloads 58 GB and needs 52 GiB of free disk space.
 
 **Memory.** The dense weights (5.2 GiB) stay on the GPU. The routed experts (46 GiB) are read from
 the SSD into a pool of recently used experts, 24 GiB by default (`--experts N` sets the count; a
-context past 32K takes its keys from that budget); a
+context past 32K and the prefill's commands of 1024 tokens take their memory from that budget); a
 background thread fills it after loading and stops if the system's memory pressure rises. Larger
 pools raised the memory pressure on the reference machine. The context is 32K tokens by default.
 
@@ -209,8 +209,12 @@ without drafts, greedy or sampled with the same seed. On the reference machine, 
 **Commands.** `pf`, `pf-agent` and `pf-server` ([Server](SERVER.md)), with tool calls and
 checkpoints. Saved `pf-agent` sessions and compaction are not available yet.
 
-**Limits.** Experimental. Prefill about 100 tokens/s. Text only. The kernels are compiled from
-`src/m5.metal` at load when `build/m5/m5.metallib` is absent.
+**Prefill.** About 270 tokens/s on long prompts (4K to 12K tokens), in commands of 1024 tokens
+(`PICOFORGE_M5_CHUNK`, [Usage](USAGE.md)): a 12K-token prompt takes about 45 s. Shorter prompts run
+slower per token, since every command reads and decodes all the experts it uses.
+
+**Limits.** Experimental. Text only. The kernels are compiled from `src/m5.metal` at load when
+`build/m5/m5.metallib` is absent.
 
 **License.** Mistral's license for the preview (`LICENSE.md` in the Hugging Face repository).
 

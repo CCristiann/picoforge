@@ -1,0 +1,10 @@
+picoforge: -m nano is Mistral-5-Nano
+pf-server 20:39:46 loading /Users/cristiancirje/Desktop/Dev/picoforge/models/Mistral-5-Nano/Mistral-5-Nano.gguf (context 65536 tokens) ...
+pf-server 20:39:47 kv cache: /Users/cristiancirje/Desktop/Dev/picoforge/build/m5/oc1/out/kv (budget 16384 MiB, prefixes of 4096+ tokens)
+pf-server 20:39:47 serving Mistral-5-Nano on http://127.0.0.1:57896/v1 (context 65536, thinking on)
+pf-server 20:39:49 #1 chat, 2 messages, 11 tools: 12824 tokens, 0 reused, 12824 to read
+mistral 5: the prefill failed: m5 gpu: router event never came
+pf-server 20:39:55 #1 done in 6.4 s: read 0 tokens at 0.0 t/s, wrote 0 at 0.0 t/s, stop
+pf-server 20:39:55 #2 chat, 2 messages, 0 tools: 469 tokens, 0 reused, 469 to read
+pf-server 20:39:57 #2 done in 1.5 s: read 128 tokens at 85.4 t/s, wrote 0 at 0.0 t/s, client gone
+pf-server 20:39:57 stopping

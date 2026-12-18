@@ -1,0 +1,5 @@
+Last position of 4 sequences of 1024 tokens against the original weights run in FP32 (final hidden x BF16 head):
+seq 0: before KL 5.06e-09 top-1 same; after KL 5.06e-09 top-1 same; before vs after scaled 2.35e-06
+seq 1: before KL 8.30e-08 top-1 same; after KL 8.30e-08 top-1 same; before vs after scaled 1.51e-06
+seq 2: before KL 9.19e-06 top-1 same; after KL 9.19e-06 top-1 same; before vs after scaled 1.76e-06
+seq 3: before KL 1.64e-04 top-1 same; after KL 1.65e-04 top-1 same; before vs after scaled 1.55e-03
