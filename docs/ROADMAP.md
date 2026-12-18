@@ -18,7 +18,7 @@ context. Figures marked A/B come from alternating pairs, not from the 20-run pro
 | Cheap long verifies | Kernels that serve a decode row and an 8-row verify on the matrix units, for the experts, the dense and the HC matrices; the Q8_0 prototype alone was slower at 1-3 rows. |
 | Inkling in `pf-agent` | Saved sessions and compaction are missing. |
 | Inkling protocol benchmarks | Decode and prefill figures of stages L5 to L10 are A/B pairs. The 20-run protocol covers only the comparison with Qwen4. |
-| Mistral 5 Nano | Saved `pf-agent` sessions and compaction, prefill matrices on the Neural Accelerators (needs the Metal toolchain or a runtime-compile probe), fewer expert gates, each expert read once per multi-row step, next-layer expert prefetch, protocol benchmarks. |
+| Mistral 5 Nano | Saved `pf-agent` sessions and compaction, fewer expert reads in the prefill (a third of its time), fewer expert gates, each expert read once per multi-row step, next-layer expert prefetch, protocol benchmarks. |
 
 Not goals: image or audio input, batched sessions, GPU backends other than Metal.
 
@@ -134,6 +134,7 @@ complete; the log has the others.
 | 2026-12-18 | Mistral 5: 26 GiB pool with the MTP layer, filled at start | Once a 32 GiB footprint, pressure warn and a GPU stall; default 24 GiB | `bench/m5/mtp_20261218` |
 | 2026-12-18 | Mistral 5: prefill commands of 256-1024 tokens with the LRU pool and the old expert kernels | 85-92 against 106 tokens/s: more misses, the experts still one row per simdgroup | `bench/m5/prefill_20261218` |
 | 2026-12-18 | Mistral 5: the whole prompt in the cyclic pool order | Decode after it 26.5-29.3 against 33 tokens/s; the last 128 tokens now keep their experts | `bench/m5/prefill_20261218` |
+| 2026-12-18 | Mistral 5: prefill GEMMs on the Neural Accelerators (FP32 TensorOps; half operands; larger tiles) | FP32 10-12% faster per GEMM, about 6% of the prefill; half 21% on the dense part, a model change; not built | `bench/m5/prefill_nax_20261218`, commit `992176b9` |
 
 ## Before Qwen3.8
 
