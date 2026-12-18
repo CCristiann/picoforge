@@ -37,7 +37,7 @@ typedef struct { uint32_t heads, dim, tokens, pos; float wscale; uint32_t topk, 
 enum { ROWS = M5_GPU_ROWS };                      /* token rows of one decode step */
 /* decode activation regions: ROWS rows of a_ld[r] floats each */
 enum { R_STREAMS, R_CUR, R_SHORT, R_UPD, R_QKV, R_MIXED, R_Y, R_GATE, R_DECAY, R_BETA, R_Q, R_O, R_TMP, R_H,
-       R_LOGIT_E, R_LAT, R_EH, R_EY, R_ACC, R_LOGITS, R_HFIN, R_CAT, R_MX, R_MH, R_PX, R_PLOG, R_TRACE, R_COUNT };
+       R_LOGIT_E, R_LAT, R_EH, R_EY, R_ACC, R_LOGITS, R_HFIN, R_CAT, R_MX, R_MH, R_TRACE, R_COUNT };
 typedef struct { uint32_t rows, cols, tokens, act, accumulate; float clamp; uint32_t ldx, ldy; } MmArgs;
 typedef struct { uint32_t rows, cols, groups, used; float clamp; uint32_t act, pad[2]; } GroupArgs;
 
@@ -57,16 +57,6 @@ struct M5Gpu {
     M5Pool *pool;
     int fd;
     pthread_t warm;                               /* fills the pool's free slots after open */
-    /* prefetch: at each MoE block's gate the next MoE block's router, applied to the streams the
-     * block read, predicts that block's experts (66% right, bench/m5/prefetch_20261218); a thread
-     * reads the missing ones while the GPU goes on */
-    int next_moe[M5_MAX_BLOCKS];                  /* the next MoE block, -1 if none */
-    pthread_t pf_thread;
-    pthread_mutex_t pf_lock;
-    pthread_cond_t pf_cond;
-    struct { uint32_t layer, n; int32_t ids[M5_GPU_ROWS * 16]; } pf_queue[64];
-    uint32_t pf_head, pf_tail;
-    int pf_running, pf_stop, prefetch;
     _Atomic int warm_stop, warm_running;
     id<MTLSharedEvent> event;
     uint64_t event_value;
@@ -272,36 +262,6 @@ static void *warm_pool(void *arg) {
     return NULL;
 }
 
-static void *prefetch_thread(void *arg) {
-    M5Gpu *g = arg;
-    for (;;) {
-        pthread_mutex_lock(&g->pf_lock);
-        while (g->pf_head == g->pf_tail && !g->pf_stop) pthread_cond_wait(&g->pf_cond, &g->pf_lock);
-        if (g->pf_stop) { pthread_mutex_unlock(&g->pf_lock); return NULL; }
-        const uint32_t at = g->pf_head % 64;
-        const uint32_t layer = g->pf_queue[at].layer, n = g->pf_queue[at].n;
-        int32_t ids[M5_GPU_ROWS * 16];
-        memcpy(ids, g->pf_queue[at].ids, n * sizeof(int32_t));
-        g->pf_head++;
-        pthread_mutex_unlock(&g->pf_lock);
-        m5_pool_prefetch(g->pool, layer, ids, n);
-    }
-}
-
-/* Queues the predicted experts of a layer (dropped when the queue is full: a hint, not a need). */
-static void prefetch_post(M5Gpu *g, uint32_t layer, const int32_t *ids, uint32_t n) {
-    pthread_mutex_lock(&g->pf_lock);
-    if (g->pf_tail - g->pf_head < 64) {
-        const uint32_t at = g->pf_tail % 64;
-        g->pf_queue[at].layer = layer;
-        g->pf_queue[at].n = n;
-        memcpy(g->pf_queue[at].ids, ids, n * sizeof(int32_t));
-        g->pf_tail++;
-        pthread_cond_signal(&g->pf_cond);
-    }
-    pthread_mutex_unlock(&g->pf_lock);
-}
-
 int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_ctx, uint32_t pool_slots,
                 char *err, size_t cap) {
     @autoreleasepool {
@@ -332,7 +292,7 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
             [R_BETA] = c->gdp_steps * H, [R_Q] = c->heads * c->head_dim, [R_O] = c->heads * c->head_dim,
             [R_TMP] = 1024, [R_H] = hmax, [R_LOGIT_E] = c->experts, [R_LAT] = c->latent,
             [R_EH] = c->used * c->expert_hidden, [R_EY] = c->used * c->latent, [R_ACC] = c->latent,
-            [R_LOGITS] = c->vocab, [R_HFIN] = D, [R_CAT] = 2 * D, [R_MX] = D, [R_MH] = D, [R_PX] = D, [R_PLOG] = c->experts,
+            [R_LOGITS] = c->vocab, [R_HFIN] = D, [R_CAT] = 2 * D, [R_MX] = D, [R_MH] = D,
             [R_TRACE] = c->blocks * c->streams * D};
         for (int r = 0; r < R_COUNT; r++) {
             g->a_ld[r] = (ld[r] + 3) / 4 * 4;      /* rows stay float4-aligned */
@@ -393,9 +353,9 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
         }
         g->state = [g->dev newBufferWithLength:st * sizeof(float) options:MTLResourceStorageModeShared];
         g->kv = [g->dev newBufferWithLength:(kv ? kv : 64) * sizeof(float) options:MTLResourceStorageModePrivate];
-        /* route slots: one per MoE block, one per draft of a chain, then one per MoE block's prediction */
-        g->table = [g->dev newBufferWithLength:(size_t)(2 * g->n_moe + ROWS) * ROWS * c->used * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        g->routes = [g->dev newBufferWithLength:(size_t)(2 * g->n_moe + ROWS) * ROWS * c->used * 2 * sizeof(float) options:MTLResourceStorageModeShared];
+        /* route slots: one per MoE block, then one per draft of a chain */
+        g->table = [g->dev newBufferWithLength:(size_t)(g->n_moe + ROWS) * ROWS * c->used * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        g->routes = [g->dev newBufferWithLength:(size_t)(g->n_moe + ROWS) * ROWS * c->used * 2 * sizeof(float) options:MTLResourceStorageModeShared];
         const float ones[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         g->one = [g->dev newBufferWithBytes:ones length:sizeof ones options:MTLResourceStorageModeShared];
         g->ids_host = [g->dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
@@ -407,16 +367,6 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
         }
         m5_gpu_reset(g);
         if (!getenv("PICOFORGE_M5_NO_WARM") && pthread_create(&g->warm, NULL, warm_pool, g) == 0) g->warm_running = 1;
-        for (uint32_t b = 0, last = UINT32_MAX; b < c->blocks; b++) {
-            g->next_moe[b] = -1;
-            if (c->ffn[b] != 'E') continue;
-            if (last != UINT32_MAX) g->next_moe[last] = (int)b;
-            last = b;
-        }
-        pthread_mutex_init(&g->pf_lock, NULL);
-        pthread_cond_init(&g->pf_cond, NULL);
-        g->prefetch = !getenv("PICOFORGE_M5_NO_PREFETCH") && pthread_create(&g->pf_thread, NULL, prefetch_thread, g) == 0;
-        g->pf_running = g->prefetch;
         *out = g;
         return 0;
     }
@@ -425,13 +375,6 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
 void m5_gpu_close(M5Gpu *g) {
     if (!g) return;
     if (g->warm_running) { g->warm_stop = 1; pthread_join(g->warm, NULL); }
-    if (g->pf_running) {
-        pthread_mutex_lock(&g->pf_lock);
-        g->pf_stop = 1;
-        pthread_cond_signal(&g->pf_cond);
-        pthread_mutex_unlock(&g->pf_lock);
-        pthread_join(g->pf_thread, NULL);
-    }
     @autoreleasepool {
         for (int k = 0; k < K_COUNT; k++) g->pso[k] = nil;
         for (int k = 0; k < 2; k++) for (int t = 0; t <= ROWS; t++) g->mv_pso[k][t] = g->mvx_pso[k][t] = nil;
@@ -731,26 +674,9 @@ static void enc_attend(Enc *E, uint32_t b, uint32_t pos, Buf cur, int have_q) {
  * routes are at route slot slot[i] (ROWS * used ids, then ROWS * used weights; its pool slots in
  * table), for rows[i] token rows of pool layer layer[i]. */
 
-typedef struct {
-    uint32_t n, layer[M5_MAX_BLOCKS + ROWS], slot[M5_MAX_BLOCKS + ROWS], rows[M5_MAX_BLOCKS + ROWS];
-    int pred_layer[M5_MAX_BLOCKS + ROWS];         /* the layer the gate's prediction is for, -1: none */
-} Gates;
+typedef struct { uint32_t n, layer[M5_MAX_BLOCKS + ROWS], slot[M5_MAX_BLOCKS + ROWS], rows[M5_MAX_BLOCKS + ROWS]; } Gates;
 
 static size_t route_at(M5Gpu *g, uint32_t slot) { return (size_t)slot * ROWS * g->m->c.used * 2; }
-
-/* The predicted routes of pool layer `layer` (route slot 2*n_moe+ROWS... : after the drafts' slots)
- * from logits in R_PLOG; the next gate carries them to the host. */
-static uint32_t pred_slot(const M5Gpu *g, uint32_t layer) { return g->n_moe + ROWS + layer; }
-
-static void enc_predict(Enc *E, const M5Block *next, uint32_t layer) {
-    M5Gpu *g = E->g;
-    const M5Config *c = &g->m->c;
-    const size_t at = route_at(g, pred_slot(g, layer));
-    RouteArgs ra = {c->experts, c->used, (uint32_t)c->normalize_weights, (uint32_t)c->bias_on_logits, c->routed_scale, {0}};
-    bind(E, A(g, R_PLOG), 0); bind(E, W(g, next->router_bias), 1); bind(E, (Buf){g->routes, at * 4, 0}, 2);
-    bind(E, (Buf){g->routes, (at + (size_t)ROWS * c->used) * 4, 0}, 3); args(E, &ra, sizeof ra, 4);
-    grid(E, K_ROUTE, MTLSizeMake(E->T, 1, 1), c->experts);
-}
 
 /* The routes of the E->T rows from the router logits in R_LOGIT_E, then the gate's signal: the host
  * reads the experts while the GPU goes on with the mixer. Returns the gate. */
@@ -764,7 +690,6 @@ static uint32_t enc_route(Enc *E, Gates *G, uint32_t layer, uint32_t slot, const
     grid(E, K_ROUTE, MTLSizeMake(E->T, 1, 1), c->experts);
     const uint32_t i = G->n++;
     G->layer[i] = layer; G->slot[i] = slot; G->rows[i] = E->T;
-    G->pred_layer[i] = -1;
     [E->e endEncoding];
     E->e = nil;
     [E->cb encodeSignalEvent:g->event value:base + 2 * i + 1];
@@ -823,8 +748,6 @@ static int serve(M5Gpu *g, id<MTLCommandBuffer> cb, const Gates *G, uint64_t bas
         memcpy(pinned + n_pinned, slots, n * sizeof(uint32_t));
         n_pinned += n;
         g->event.signaledValue = base + 2 * i + 2;
-        if (G->pred_layer[i] >= 0 && g->prefetch)
-            prefetch_post(g, (uint32_t)G->pred_layer[i], routes + route_at(g, pred_slot(g, (uint32_t)G->pred_layer[i])), (uint32_t)n);
     }
     if (bad && g->event.signaledValue < base + 2 * G->n + 2) g->event.signaledValue = base + 2 * G->n + 2;   /* let the GPU finish */
     [cb waitUntilCompleted];
@@ -881,18 +804,8 @@ static void encode_step(M5Gpu *g, Enc *E_, Gates *G_, uint64_t base, uint32_t to
             uint32_t gate = 0;
             if (c->ffn[b] == 'E') {                   /* the router reads the streams of before the mixer */
                 read_after(&E, &pd, st, S, k->attn_conn.read, k->attn_norm, A(g, R_CUR), k->sc_read, k->sc_norm, A(g, R_SHORT));
-                const int nb = g->prefetch ? g->next_moe[b] : -1;
-                if (nb >= 0) {                        /* the next MoE block's router on these streams */
-                    const M5Block *kn = &m->b[nb];
-                    read_norm(&E, st, S, kn->sc_read, kn->sc_norm, A(g, R_PX), NULL, NULL, A(g, R_PX));
-                    const MvPart p[2] = {{&k->router, A(g, R_LOGIT_E), 0, 0}, {&kn->router, A(g, R_PLOG), 0, 1}};
-                    mvx(&E, A(g, R_SHORT), A(g, R_PX), p, 2);
-                    enc_predict(&E, kn, g->moe_index[nb]);
-                } else {
-                    mv(&E, &k->router, A(g, R_SHORT), A(g, R_LOGIT_E), 0, 0);
-                }
+                mv(&E, &k->router, A(g, R_SHORT), A(g, R_LOGIT_E), 0, 0);
                 gate = enc_route(&E, &G, g->moe_index[b], g->moe_index[b], k, base);
-                if (nb >= 0) G.pred_layer[gate] = (int)g->moe_index[nb];
             } else {
                 read_after(&E, &pd, st, S, k->attn_conn.read, k->attn_norm, A(g, R_CUR), NULL, NULL, A(g, R_CUR));
             }

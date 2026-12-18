@@ -171,19 +171,6 @@ void m5_pool_release(M5Pool *p, const uint32_t *slots, size_t n) {
     pthread_mutex_unlock(&p->lock);
 }
 
-uint32_t m5_pool_prefetch(M5Pool *p, uint32_t layer, const int32_t *experts, size_t n) {
-    uint32_t slots[64];
-    if (n > 64) n = 64;
-    pthread_mutex_lock(&p->lock);
-    const uint64_t before = p->stats.misses;
-    const int rc = acquire_locked(p, layer, experts, n, slots);
-    if (!rc) release_locked(p, slots, n, 0);
-    const uint32_t read = (uint32_t)(p->stats.misses - before);
-    p->stats.prefetched += rc ? 0 : read;
-    pthread_mutex_unlock(&p->lock);
-    return read;
-}
-
 void m5_pool_release_first(M5Pool *p, const uint32_t *slots, size_t n) {
     pthread_mutex_lock(&p->lock);
     release_locked(p, slots, n, 1);

@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 typedef struct M5Pool M5Pool;
-typedef struct { uint64_t hits, misses, evictions, bytes_read, acquire_ns, prefetched; } M5PoolStats;
+typedef struct { uint64_t hits, misses, evictions, bytes_read, acquire_ns; } M5PoolStats;
 
 /* offsets[l * 2 + m]: file offset of MoE layer l's tensor m; bytes[m]: one expert's slice. */
 M5Pool *m5_pool_create(int fd, const uint64_t *offsets, uint32_t layers, uint32_t experts,
@@ -27,10 +27,6 @@ void m5_pool_release(M5Pool *, const uint32_t *slots, size_t n);
  * layer just finished is the one needed furthest ahead (keeping it, as LRU does, evicts what the
  * next command needs first once its experts outnumber the slots). */
 void m5_pool_release_first(M5Pool *, const uint32_t *slots, size_t n);
-/* Makes up to 64 experts of `layer` resident without keeping them pinned (evicting as an acquire
- * does); returns how many it read. Holds the pool's lock while it reads, so an acquire of the same
- * experts waits for those reads instead of repeating them. */
-uint32_t m5_pool_prefetch(M5Pool *, uint32_t layer, const int32_t *experts, size_t n);
 void *m5_pool_region(const M5Pool *, int matrix, size_t *bytes);
 uint32_t m5_pool_slots(const M5Pool *);
 /* Warm-up: loads up to `count` (<= 16) missing experts of `layer` from `first` into free slots,
