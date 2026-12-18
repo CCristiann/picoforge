@@ -11,36 +11,42 @@
 #include <unistd.h>
 #include <pthread.h>
 
-typedef struct { uint32_t rows, cols, act, accumulate; float clamp; } MvArgs;
-typedef struct { uint32_t n, streams; float eps; uint32_t pad; } VecArgs;
-typedef struct { uint32_t heads, dk, dv, steps, taps, channels; float eps; uint32_t pad; } GdpArgs;
+typedef struct { uint32_t rows, cols, act, accumulate; float clamp; uint32_t ldx, ldy, pad; } MvArgs;
+typedef struct { uint32_t n, streams; float eps; uint32_t pad, ld_in, ld_out, pad2, pad3; } VecArgs;
+typedef struct { uint32_t heads, dk, dv, steps, taps, channels; float eps; uint32_t pad;
+                 uint32_t live, slots, slot_floats, conv_floats; } GdpArgs;
 typedef struct { uint32_t heads, dim, n, pos; float scale, eps; uint32_t idim, pad; } AttArgs;
 typedef struct { uint32_t experts, used, normalize, bias_on_logits; float scale; uint32_t pad[3]; } RouteArgs;
 typedef struct { uint32_t rows, cols, used, slot_base; float clamp; uint32_t act, pad[2]; } ExpArgs;
 
 static const char *const KERNELS[] = {
-    "m5_mv_q8", "m5_mv_f32", "m5_embed", "m5_read", "m5_write", "m5_gdp_conv", "m5_gdp_qk_norm",
+    "m5_embed", "m5_read", "m5_write", "m5_gdp_conv", "m5_gdp_qk_norm",
     "m5_gdp_scan", "m5_gdp_out", "m5_layer_norm", "m5_attend", "m5_route", "m5_expert_up",
     "m5_expert_down", "m5_expert_sum", "m5_argmax",
     "m5_mm_q8", "m5_mm_f32", "m5_embed_t", "m5_read_t", "m5_write_t", "m5_gdp_conv_t", "m5_gdp_qk_norm_t",
     "m5_gdp_scan_t", "m5_gdp_out_t", "m5_layer_norm_t", "m5_attend_t", "m5_route_t", "m5_expert_up_g",
     "m5_expert_down_g", "m5_expert_sum_t", "m5_idx_scores_t", "m5_topk_t", "m5_attend_sel_t"};
-enum { K_MV_Q8, K_MV_F32, K_EMBED, K_READ, K_WRITE, K_CONV, K_QKNORM, K_SCAN, K_GOUT, K_LNORM, K_ATTEND,
+enum { K_EMBED, K_READ, K_WRITE, K_CONV, K_QKNORM, K_SCAN, K_GOUT, K_LNORM, K_ATTEND,
        K_ROUTE, K_EUP, K_EDOWN, K_ESUM, K_ARGMAX,
        K_MM_Q8, K_MM_F32, K_EMBED_T, K_READ_T, K_WRITE_T, K_CONV_T, K_QKNORM_T, K_SCAN_T, K_GOUT_T, K_LNORM_T,
        K_ATTEND_T, K_ROUTE_T, K_EUP_G, K_EDOWN_G, K_ESUM_T, K_IDX_SCORES, K_TOPK, K_ATTEND_SEL, K_COUNT };
 typedef struct { uint32_t heads, dim, tokens, pos; float wscale; uint32_t topk, ld, pad; } IdxArgs;
 enum { TMAX = 128 };                              /* tokens of one prefill command */
+enum { ROWS = M5_GPU_ROWS };                      /* token rows of one decode step */
+/* decode activation regions: ROWS rows of a_ld[r] floats each */
+enum { R_STREAMS, R_CUR, R_SHORT, R_UPD, R_QKV, R_MIXED, R_Y, R_GATE, R_DECAY, R_BETA, R_Q, R_O, R_TMP, R_H,
+       R_LOGIT_E, R_LAT, R_EH, R_EY, R_ACC, R_LOGITS, R_HFIN, R_TRACE, R_COUNT };
 typedef struct { uint32_t rows, cols, tokens, act, accumulate; float clamp; uint32_t ldx, ldy; } MmArgs;
 typedef struct { uint32_t rows, cols, groups, used; float clamp; uint32_t act, pad[2]; } GroupArgs;
 
-typedef struct { id<MTLBuffer> b; NSUInteger off; } Buf;
+typedef struct { id<MTLBuffer> b; NSUInteger off; uint32_t ld; } Buf;    /* ld: floats between token rows */
 
 struct M5Gpu {
     const M5Model *m;
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pso[K_COUNT];
+    id<MTLComputePipelineState> mv_pso[2][ROWS + 1];   /* [Q8_0, F32][rows] */
     id<MTLBuffer> dense;                          /* every non-expert tensor, copied */
     size_t *dense_off;                            /* per GGUF tensor index, or SIZE_MAX */
     id<MTLBuffer> act, state, kv, table, routes, ids_host;
@@ -52,10 +58,12 @@ struct M5Gpu {
     id<MTLSharedEvent> event;
     uint64_t event_value;
     uint32_t moe_index[M5_MAX_BLOCKS], n_moe;    /* MoE block -> its pool layer */
-    size_t conv_off[M5_MAX_BLOCKS], st_off[M5_MAX_BLOCKS], k_off[M5_MAX_BLOCKS], v_off[M5_MAX_BLOCKS], ik_off[M5_MAX_BLOCKS];
-    /* activation regions (floats) */
-    size_t a_streams, a_cur, a_short, a_upd, a_qkv, a_mixed, a_y, a_gate, a_decay, a_beta, a_q, a_o,
-           a_tmp, a_h, a_logit_e, a_lat, a_eh, a_ey, a_acc, a_logits, a_trace;
+    /* GDP state: per block ROWS slots of (conv window, state matrices); slot `live` is current */
+    size_t gdp_base[M5_MAX_BLOCKS], slot_floats, conv_floats;
+    uint32_t live, step_rows;                      /* step_rows: rows of the last decode step */
+    size_t k_off[M5_MAX_BLOCKS], v_off[M5_MAX_BLOCKS], ik_off[M5_MAX_BLOCKS];
+    size_t a_off[R_COUNT];                         /* activation regions (floats) */
+    uint32_t a_ld[R_COUNT];
     uint32_t n_ctx, pos, channels;
     double last_seconds;
     /* prefill: activations for TMAX tokens, the tokens, per MoE layer its routes, expert groups,
@@ -88,7 +96,7 @@ static size_t tensor_index(const M5Model *m, const void *ptr) {
 
 static Buf W(M5Gpu *g, const void *ptr) {
     const size_t i = tensor_index(g->m, ptr);
-    return (Buf){g->dense, (NSUInteger)(g->dense_off[i] + ((size_t)((const uint8_t *)ptr - g->m->map) - g->m->g.tensors[i].file_offset))};
+    return (Buf){g->dense, (NSUInteger)(g->dense_off[i] + ((size_t)((const uint8_t *)ptr - g->m->map) - g->m->g.tensors[i].file_offset)), 0};
 }
 
 static int load_dense(M5Gpu *g, char *err, size_t cap) {
@@ -138,6 +146,16 @@ static int compile(M5Gpu *g, const char *kernels, char *err, size_t cap) {
         g->pso[k] = [g->dev newComputePipelineStateWithFunction:f error:&e];
         if (!g->pso[k]) return fail(err, cap, "m5 gpu: pipeline %s", KERNELS[k]);
     }
+    /* the dense products, specialised on the rows of a decode step (M5_T) */
+    const char *mv[2] = {"m5_mv_q8", "m5_mv_f32"};
+    for (int k = 0; k < 2; k++)
+        for (uint32_t t = 1; t <= ROWS; t++) {
+            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+            [cv setConstantValue:&t type:MTLDataTypeUInt atIndex:0];
+            id<MTLFunction> f = [lib newFunctionWithName:@(mv[k]) constantValues:cv error:&e];
+            if (f) g->mv_pso[k][t] = [g->dev newComputePipelineStateWithFunction:f error:&e];
+            if (!g->mv_pso[k][t]) return fail(err, cap, "m5 gpu: pipeline %s rows %u", mv[k], t);
+        }
     return 0;
 }
 
@@ -209,27 +227,24 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
         const uint32_t D = c->hidden, H = c->gdp_heads;
         g->channels = H * c->gdp_dk + c->gdp_steps * H * (c->gdp_dk + c->gdp_dv);
         size_t top = 0;
-        g->a_streams = region(&top, (size_t)c->streams * D);
-        g->a_cur = region(&top, D);
-        g->a_short = region(&top, D);
-        g->a_upd = region(&top, D);
-        g->a_qkv = region(&top, g->channels);
-        g->a_mixed = region(&top, g->channels);
-        g->a_y = region(&top, (size_t)H * c->gdp_dv);
-        g->a_gate = region(&top, (size_t)H * c->gdp_dv);
-        g->a_decay = region(&top, H);
-        g->a_beta = region(&top, (size_t)c->gdp_steps * H);
-        g->a_q = region(&top, (size_t)c->heads * c->head_dim);
-        g->a_o = region(&top, (size_t)c->heads * c->head_dim);
-        g->a_tmp = region(&top, 1024);
-        g->a_h = region(&top, c->ffn_hidden > c->expert_hidden ? c->ffn_hidden : c->expert_hidden);
-        g->a_logit_e = region(&top, c->experts);
-        g->a_lat = region(&top, c->latent);
-        g->a_eh = region(&top, (size_t)c->used * c->expert_hidden);
-        g->a_ey = region(&top, (size_t)c->used * c->latent);
-        g->a_acc = region(&top, c->latent);
-        g->a_logits = region(&top, c->vocab);
-        g->a_trace = region(&top, (size_t)c->blocks * c->streams * D);
+        const uint32_t hmax = c->ffn_hidden > c->expert_hidden ? c->ffn_hidden : c->expert_hidden;
+        const uint32_t ld[R_COUNT] = {
+            [R_STREAMS] = c->streams * D, [R_CUR] = D, [R_SHORT] = D, [R_UPD] = D, [R_QKV] = g->channels,
+            [R_MIXED] = g->channels, [R_Y] = H * c->gdp_dv, [R_GATE] = H * c->gdp_dv, [R_DECAY] = H,
+            [R_BETA] = c->gdp_steps * H, [R_Q] = c->heads * c->head_dim, [R_O] = c->heads * c->head_dim,
+            [R_TMP] = 1024, [R_H] = hmax, [R_LOGIT_E] = c->experts, [R_LAT] = c->latent,
+            [R_EH] = c->used * c->expert_hidden, [R_EY] = c->used * c->latent, [R_ACC] = c->latent,
+            [R_LOGITS] = c->vocab, [R_HFIN] = D, [R_TRACE] = c->blocks * c->streams * D};
+        for (int r = 0; r < R_COUNT; r++) {
+            g->a_ld[r] = (ld[r] + 3) / 4 * 4;      /* rows stay float4-aligned */
+            g->a_off[r] = region(&top, (size_t)(r == R_TRACE ? 1 : ROWS) * g->a_ld[r]);
+        }
+        /* the kernels step rows by these widths themselves (principle 5) */
+        for (int r = 0; r < R_COUNT; r++)
+            if (r != R_TMP && r != R_LOGITS && r != R_TRACE && g->a_ld[r] != ld[r]) {
+                m5_gpu_close(g);
+                return fail(err, cap, "m5 gpu: activation width %u is not a multiple of 4", ld[r]);
+            }
         g->act = [g->dev newBufferWithLength:top * sizeof(float) options:MTLResourceStorageModeShared];
         size_t pt = 0;
         const size_t T = TMAX, U = c->used;
@@ -264,10 +279,11 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
         g->scores = [g->dev newBufferWithLength:T * n_ctx * sizeof(float) options:MTLResourceStorageModePrivate];
         g->sel = [g->dev newBufferWithLength:T * c->dsa_topk * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
         size_t st = 0, kv = 0;
+        g->conv_floats = (size_t)(c->gdp_conv - 1) * g->channels;
+        g->slot_floats = (g->conv_floats + (size_t)H * c->gdp_dv * c->gdp_dk + 63) / 64 * 64;
         for (uint32_t b = 0; b < c->blocks; b++) {
             if (c->mixer[b] == 'M') {
-                g->conv_off[b] = region(&st, (size_t)(c->gdp_conv - 1) * g->channels);
-                g->st_off[b] = region(&st, (size_t)H * c->gdp_dv * c->gdp_dk);
+                g->gdp_base[b] = region(&st, ROWS * g->slot_floats);
             } else {
                 g->k_off[b] = region(&kv, (size_t)n_ctx * c->head_dim);
                 g->v_off[b] = region(&kv, (size_t)n_ctx * c->head_dim);
@@ -276,9 +292,9 @@ int m5_gpu_open(M5Gpu **out, const M5Model *m, const char *kernels, uint32_t n_c
         }
         g->state = [g->dev newBufferWithLength:st * sizeof(float) options:MTLResourceStorageModeShared];
         g->kv = [g->dev newBufferWithLength:(kv ? kv : 64) * sizeof(float) options:MTLResourceStorageModePrivate];
-        g->table = [g->dev newBufferWithLength:(size_t)g->n_moe * c->used * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        g->routes = [g->dev newBufferWithLength:(size_t)g->n_moe * c->used * 2 * sizeof(float) options:MTLResourceStorageModeShared];
-        g->ids_host = [g->dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        g->table = [g->dev newBufferWithLength:(size_t)g->n_moe * ROWS * c->used * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        g->routes = [g->dev newBufferWithLength:(size_t)g->n_moe * ROWS * c->used * 2 * sizeof(float) options:MTLResourceStorageModeShared];
+        g->ids_host = [g->dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
         g->event = [g->dev newSharedEvent];
         if (!g->act || !g->state || !g->kv || !g->table || !g->routes || !g->event || !g->pact || !g->ptok ||
             !g->proutes || !g->pgroups || !g->ppairs || !g->pgrid || !g->scores || !g->sel) {
@@ -297,6 +313,7 @@ void m5_gpu_close(M5Gpu *g) {
     if (g->warm_running) { g->warm_stop = 1; pthread_join(g->warm, NULL); }
     @autoreleasepool {
         for (int k = 0; k < K_COUNT; k++) g->pso[k] = nil;
+        for (int k = 0; k < 2; k++) for (int t = 0; t <= ROWS; t++) g->mv_pso[k][t] = nil;
         g->dense = g->act = g->state = g->kv = g->table = g->routes = g->ids_host = nil;
         g->pact = g->ptok = g->proutes = g->pgroups = g->ppairs = g->pgrid = g->scores = g->sel = nil;
         g->pool_buf[0] = g->pool_buf[1] = nil;
@@ -313,6 +330,21 @@ void m5_gpu_close(M5Gpu *g) {
 void m5_gpu_reset(M5Gpu *g) {
     memset(g->state.contents, 0, g->state.length);
     g->pos = 0;
+    g->live = 0;
+    g->step_rows = 0;
+}
+
+/* A block's live GDP state: the conv window, then the state matrices. */
+static Buf conv_live(M5Gpu *g, uint32_t b) { return (Buf){g->state, (g->gdp_base[b] + g->live * g->slot_floats) * 4, 0}; }
+static Buf state_live(M5Gpu *g, uint32_t b) {
+    return (Buf){g->state, (g->gdp_base[b] + g->live * g->slot_floats + g->conv_floats) * 4, 0};
+}
+
+void m5_gpu_keep(M5Gpu *g, uint32_t n) {
+    if (!g->step_rows || n >= g->step_rows || !n) return;
+    g->pos -= g->step_rows - n;
+    g->live = (g->live + n) % ROWS;               /* the state after row n-1 (m5_gdp_scan's slots) */
+    g->step_rows = n;
 }
 
 uint32_t m5_gpu_pos(const M5Gpu *g) { return g->pos; }
@@ -322,9 +354,15 @@ double m5_gpu_last_seconds(const M5Gpu *g) { return g->last_seconds; }
 
 /* ---------------------------------------------------------------- encoding helpers */
 
-typedef struct { M5Gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; } Enc;
+typedef struct { M5Gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; uint32_t T; } Enc;
 
-static Buf A(M5Gpu *g, size_t floats) { return (Buf){g->act, floats * sizeof(float)}; }
+static Buf A(M5Gpu *g, int r) { return (Buf){g->act, g->a_off[r] * sizeof(float), g->a_ld[r]}; }
+static Buf AO(M5Gpu *g, int r, size_t at) {          /* `at` floats into each row of region r */
+    Buf b = A(g, r);
+    b.off += at * sizeof(float);
+    return b;
+}
+static Buf KV(M5Gpu *g, size_t off, uint32_t ld) { return (Buf){g->kv, off * sizeof(float), ld}; }
 static void bind(Enc *E, Buf b, NSUInteger i) { [E->e setBuffer:b.b offset:b.off atIndex:i]; }
 static void args(Enc *E, const void *p, size_t n, NSUInteger i) { [E->e setBytes:p length:n atIndex:i]; }
 static void grid(Enc *E, int k, MTLSize tgs, NSUInteger threads) {
@@ -335,30 +373,39 @@ static void threads(Enc *E, int k, NSUInteger n) {
     [E->e setComputePipelineState:E->g->pso[k]];
     [E->e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(n < 256 ? n : 256, 1, 1)];
 }
-
-/* y (+)= act(W x), W Q8_0 or F32 */
-static void mv(Enc *E, const M5Mat *w, Buf x, Buf y, uint32_t act, uint32_t accumulate) {
-    MvArgs a = {w->rows, w->cols, act, accumulate, E->g->m->c.clamp};
-    bind(E, W(E->g, w->data), 0); bind(E, x, 1); bind(E, y, 2); args(E, &a, sizeof a, 3);
-    if (w->type == 8) grid(E, K_MV_Q8, MTLSizeMake((w->rows + 7) / 8, 1, 1), 128);
-    else grid(E, K_MV_F32, MTLSizeMake((w->rows + 3) / 4, 1, 1), 128);
+static void threads2(Enc *E, int k, NSUInteger n, NSUInteger rows) {
+    [E->e setComputePipelineState:E->g->pso[k]];
+    [E->e dispatchThreads:MTLSizeMake(n, rows, 1) threadsPerThreadgroup:MTLSizeMake(n < 256 ? n : 256, 1, 1)];
 }
 
-static void read_norm(Enc *E, const float *r, const float *norm, Buf out, const float *r2, const float *norm2, Buf out2) {
+/* y[t] (+)= act(W x[t]) for the step's E->T rows, W Q8_0 or F32 */
+static void mv(Enc *E, const M5Mat *w, Buf x, Buf y, uint32_t act, uint32_t accumulate) {
+    MvArgs a = {w->rows, w->cols, act, accumulate, E->g->m->c.clamp, x.ld, y.ld, 0};
+    bind(E, W(E->g, w->data), 0); bind(E, x, 1); bind(E, y, 2); args(E, &a, sizeof a, 3);
+    const int f32 = w->type != 8;
+    [E->e setComputePipelineState:E->g->mv_pso[f32][E->T]];
+    [E->e dispatchThreadgroups:MTLSizeMake(f32 ? (w->rows + 3) / 4 : (w->rows + 7) / 8, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+/* out = rms(sum_s r[s] in[s]) * norm (and a second read of the same streams into out2) */
+static void read_norm(Enc *E, Buf in, uint32_t streams, const float *r, const float *norm, Buf out,
+                      const float *r2, const float *norm2, Buf out2) {
     M5Gpu *g = E->g;
-    VecArgs a = {g->m->c.hidden, g->m->c.streams, g->m->c.eps, r2 != NULL};
-    bind(E, A(g, g->a_streams), 0); bind(E, W(g, r), 1); bind(E, W(g, norm), 2); bind(E, out, 3);
+    VecArgs a = {g->m->c.hidden, streams, g->m->c.eps, r2 != NULL, in.ld, out.ld, 0, 0};
+    bind(E, in, 0); bind(E, W(g, r), 1); bind(E, W(g, norm), 2); bind(E, out, 3);
     bind(E, W(g, r2 ? r2 : r), 4); bind(E, W(g, norm2 ? norm2 : norm), 5); bind(E, r2 ? out2 : out, 6);
     args(E, &a, sizeof a, 7);
-    grid(E, K_READ, MTLSizeMake(1, 1, 1), 1024);
+    grid(E, K_READ, MTLSizeMake(E->T, 1, 1), 1024);
 }
 
-static void write_streams(Enc *E, const M5Conn *c) {
+/* stream[s] = stream[s] * retain[s] + upd * write[s] */
+static void write_streams(Enc *E, Buf streams, uint32_t n_streams, const float *retain, const float *write, Buf upd) {
     M5Gpu *g = E->g;
-    VecArgs a = {g->m->c.hidden, g->m->c.streams, 0, 0};
-    bind(E, A(g, g->a_streams), 0); bind(E, W(g, c->retain), 1); bind(E, W(g, c->write), 2); bind(E, A(g, g->a_upd), 3);
+    VecArgs a = {g->m->c.hidden, n_streams, 0, 0, streams.ld, upd.ld, 0, 0};
+    bind(E, streams, 0); bind(E, W(g, retain), 1); bind(E, W(g, write), 2); bind(E, upd, 3);
     args(E, &a, sizeof a, 4);
-    threads(E, K_WRITE, g->m->c.hidden);
+    threads2(E, K_WRITE, g->m->c.hidden, E->T);
 }
 
 static void new_encoder(Enc *E) {
@@ -375,58 +422,112 @@ static void enc_gdp(Enc *E, uint32_t b) {
     const M5Config *c = &g->m->c;
     const M5Block *k = &g->m->b[b];
     const uint32_t H = c->gdp_heads, dq = H * c->gdp_dk, dk = c->gdp_steps * H * c->gdp_dk;
-    GdpArgs ga = {H, c->gdp_dk, c->gdp_dv, c->gdp_steps, c->gdp_conv, g->channels, c->eps, 0};
-    Buf cur = A(g, g->a_cur);
-    mv(E, &k->gq, cur, A(g, g->a_qkv), 0, 0);
-    mv(E, &k->gk, cur, A(g, g->a_qkv + dq), 0, 0);
-    mv(E, &k->gv, cur, A(g, g->a_qkv + dq + dk), 0, 0);
-    mv(E, &k->gdecay, cur, A(g, g->a_decay), 0, 0);
-    mv(E, &k->gbeta, cur, A(g, g->a_beta), 0, 0);
-    mv(E, &k->ggate, cur, A(g, g->a_gate), 0, 0);
-    bind(E, A(g, g->a_qkv), 0); bind(E, (Buf){g->state, g->conv_off[b] * 4}, 1); bind(E, W(g, k->conv), 2);
-    bind(E, A(g, g->a_mixed), 3); args(E, &ga, sizeof ga, 4);
+    GdpArgs ga = {H, c->gdp_dk, c->gdp_dv, c->gdp_steps, c->gdp_conv, g->channels, c->eps, E->T,
+                  g->live, ROWS, (uint32_t)g->slot_floats, (uint32_t)g->conv_floats};
+    const Buf cur = A(g, R_CUR), base = {g->state, g->gdp_base[b] * 4, 0};
+    mv(E, &k->gq, cur, A(g, R_QKV), 0, 0);
+    mv(E, &k->gk, cur, AO(g, R_QKV, dq), 0, 0);
+    mv(E, &k->gv, cur, AO(g, R_QKV, dq + dk), 0, 0);
+    mv(E, &k->gdecay, cur, A(g, R_DECAY), 0, 0);
+    mv(E, &k->gbeta, cur, A(g, R_BETA), 0, 0);
+    mv(E, &k->ggate, cur, A(g, R_GATE), 0, 0);
+    bind(E, A(g, R_QKV), 0); bind(E, base, 1); bind(E, W(g, k->conv), 2); bind(E, A(g, R_MIXED), 3); args(E, &ga, sizeof ga, 4);
     threads(E, K_CONV, g->channels);
-    bind(E, A(g, g->a_mixed), 0); args(E, &ga, sizeof ga, 1);
-    grid(E, K_QKNORM, MTLSizeMake(H + c->gdp_steps * H, 1, 1), 32);
-    bind(E, A(g, g->a_mixed), 0); bind(E, (Buf){g->state, g->st_off[b] * 4}, 1); bind(E, A(g, g->a_decay), 2);
-    bind(E, A(g, g->a_beta), 3); bind(E, W(g, k->a_log), 4); bind(E, W(g, k->dt_bias), 5); bind(E, A(g, g->a_y), 6);
-    args(E, &ga, sizeof ga, 7);
+    bind(E, A(g, R_MIXED), 0); args(E, &ga, sizeof ga, 1);
+    grid(E, K_QKNORM, MTLSizeMake(H + c->gdp_steps * H, E->T, 1), 32);
+    bind(E, A(g, R_MIXED), 0); bind(E, base, 1); bind(E, A(g, R_DECAY), 2); bind(E, A(g, R_BETA), 3);
+    bind(E, W(g, k->a_log), 4); bind(E, W(g, k->dt_bias), 5); bind(E, A(g, R_Y), 6); args(E, &ga, sizeof ga, 7);
     grid(E, K_SCAN, MTLSizeMake(c->gdp_dv / 4, H, 1), 128);
-    bind(E, A(g, g->a_y), 0); bind(E, A(g, g->a_gate), 1); bind(E, W(g, k->o_norm), 2); args(E, &ga, sizeof ga, 3);
-    grid(E, K_GOUT, MTLSizeMake(H, 1, 1), 32);
-    mv(E, &k->go, A(g, g->a_y), A(g, g->a_upd), 0, 0);
+    bind(E, A(g, R_Y), 0); bind(E, A(g, R_GATE), 1); bind(E, W(g, k->o_norm), 2); args(E, &ga, sizeof ga, 3);
+    grid(E, K_GOUT, MTLSizeMake(H, E->T, 1), 32);
+    mv(E, &k->go, A(g, R_Y), A(g, R_UPD), 0, 0);
 }
 
-static void enc_attention(Enc *E, uint32_t b) {
+/* Attention of block b for the rows at positions pos..pos+T-1: their keys, values and indexer keys
+ * into the caches, then each row over its positions (all, or the indexer's top_k past top_k). */
+static void enc_attention(Enc *E, uint32_t b, uint32_t pos) {
     M5Gpu *g = E->g;
     const M5Config *c = &g->m->c;
     const M5Block *k = &g->m->b[b];
-    const uint32_t hd = c->head_dim;
-    Buf cur = A(g, g->a_cur);
-    mv(E, &k->aq, cur, A(g, g->a_q), 0, 0);
-    mv(E, &k->ak, cur, (Buf){g->kv, (g->k_off[b] + (size_t)g->pos * hd) * 4}, 0, 0);
-    mv(E, &k->av, cur, (Buf){g->kv, (g->v_off[b] + (size_t)g->pos * hd) * 4}, 0, 0);
-    mv(E, &k->ik, cur, A(g, g->a_tmp), 0, 0);
-    VecArgs la = {c->dsa_dim, 1, c->dsa_eps, 0};
-    bind(E, A(g, g->a_tmp), 0); bind(E, W(g, k->ik_norm_w), 1); bind(E, W(g, k->ik_norm_b), 2);
-    bind(E, (Buf){g->kv, (g->ik_off[b] + (size_t)g->pos * c->dsa_dim) * 4}, 3); args(E, &la, sizeof la, 4);
-    grid(E, K_LNORM, MTLSizeMake(1, 1, 1), 128);
-    if (g->pos + 1 > c->dsa_topk) {               /* the indexer's top_k positions only */
-        select_positions(E, b, A(g, g->a_cur), 1);
-        AttArgs sa = {c->heads, hd, c->dsa_topk, g->pos, 1.0f / sqrtf((float)hd), 0, c->dsa_dim, 0};
-        bind(E, A(g, g->a_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4}, 2);
-        bind(E, A(g, g->a_o), 3); bind(E, (Buf){g->sel, 0}, 4); args(E, &sa, sizeof sa, 5);
-        grid(E, K_ATTEND_SEL, MTLSizeMake(c->heads, 1, 1), 512);
+    const uint32_t hd = c->head_dim, id = c->dsa_dim;
+    const Buf cur = A(g, R_CUR);
+    mv(E, &k->aq, cur, A(g, R_Q), 0, 0);
+    mv(E, &k->ak, cur, KV(g, g->k_off[b] + (size_t)pos * hd, hd), 0, 0);
+    mv(E, &k->av, cur, KV(g, g->v_off[b] + (size_t)pos * hd, hd), 0, 0);
+    mv(E, &k->ik, cur, A(g, R_TMP), 0, 0);
+    VecArgs la = {id, 1, c->dsa_eps, 0, g->a_ld[R_TMP], id, 0, 0};
+    bind(E, A(g, R_TMP), 0); bind(E, W(g, k->ik_norm_w), 1); bind(E, W(g, k->ik_norm_b), 2);
+    bind(E, KV(g, g->ik_off[b] + (size_t)pos * id, id), 3); args(E, &la, sizeof la, 4);
+    grid(E, K_LNORM, MTLSizeMake(E->T, 1, 1), 128);
+    const Buf kc = KV(g, g->k_off[b], hd), vc = KV(g, g->v_off[b], hd);
+    if (pos + 1 > c->dsa_topk) {                  /* every row past top_k (m5_gpu_max_rows) */
+        select_positions(E, b, cur, E->T);
+        AttArgs sa = {c->heads, hd, c->dsa_topk, pos, 1.0f / sqrtf((float)hd), 0, id, 0};
+        bind(E, A(g, R_Q), 0); bind(E, kc, 1); bind(E, vc, 2); bind(E, A(g, R_O), 3); bind(E, (Buf){g->sel, 0, 0}, 4);
+        args(E, &sa, sizeof sa, 5);
+        grid(E, K_ATTEND_SEL, MTLSizeMake(c->heads, E->T, 1), 512);
     } else {
-        AttArgs aa = {c->heads, hd, g->pos + 1, g->pos, 1.0f / sqrtf((float)hd), 0, c->dsa_dim, 0};
-        bind(E, A(g, g->a_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4}, 2);
-        bind(E, A(g, g->a_o), 3); bind(E, A(g, g->a_tmp), 4); args(E, &aa, sizeof aa, 5);
-        grid(E, K_ATTEND, MTLSizeMake(c->heads, 1, 1), 512);
+        AttArgs aa = {c->heads, hd, pos + 1, pos, 1.0f / sqrtf((float)hd), 0, id, 0};
+        bind(E, A(g, R_Q), 0); bind(E, kc, 1); bind(E, vc, 2); bind(E, A(g, R_O), 3); bind(E, A(g, R_TMP), 4);
+        args(E, &aa, sizeof aa, 5);
+        grid(E, K_ATTEND, MTLSizeMake(c->heads, E->T, 1), 512);
     }
-    mv(E, &k->ao, A(g, g->a_o), A(g, g->a_upd), 0, 0);
+    mv(E, &k->ao, A(g, R_O), A(g, R_UPD), 0, 0);
 }
 
-/* ---------------------------------------------------------------- token */
+/* ---------------------------------------------------------------- MoE gates
+ * A command stops after each MoE router on the shared event (signal base+2i+1, wait base+2i+2 for
+ * gate i): the host reads the chosen experts, makes them resident and lets the GPU go on. Gate i's
+ * routes are at route slot slot[i] (ROWS * used ids, then ROWS * used weights; its pool slots in
+ * table), for rows[i] token rows of pool layer layer[i]. */
+
+typedef struct { uint32_t n, layer[M5_MAX_BLOCKS + ROWS], slot[M5_MAX_BLOCKS + ROWS], rows[M5_MAX_BLOCKS + ROWS]; } Gates;
+
+static size_t route_at(M5Gpu *g, uint32_t slot) { return (size_t)slot * ROWS * g->m->c.used * 2; }
+
+/* The routes of the E->T rows from the router logits in R_LOGIT_E, then the gate's signal: the host
+ * reads the experts while the GPU goes on with the mixer. Returns the gate. */
+static uint32_t enc_route(Enc *E, Gates *G, uint32_t layer, uint32_t slot, const M5Block *k, uint64_t base) {
+    M5Gpu *g = E->g;
+    const M5Config *c = &g->m->c;
+    const size_t at = route_at(g, slot);
+    RouteArgs ra = {c->experts, c->used, (uint32_t)c->normalize_weights, (uint32_t)c->bias_on_logits, c->routed_scale, {0}};
+    bind(E, A(g, R_LOGIT_E), 0); bind(E, W(g, k->router_bias), 1); bind(E, (Buf){g->routes, at * 4, 0}, 2);
+    bind(E, (Buf){g->routes, (at + (size_t)ROWS * c->used) * 4, 0}, 3); args(E, &ra, sizeof ra, 4);
+    grid(E, K_ROUTE, MTLSizeMake(E->T, 1, 1), c->experts);
+    const uint32_t i = G->n++;
+    G->layer[i] = layer; G->slot[i] = slot; G->rows[i] = E->T;
+    [E->e endEncoding];
+    E->e = nil;
+    [E->cb encodeSignalEvent:g->event value:base + 2 * i + 1];
+    new_encoder(E);
+    return i;
+}
+
+/* Gate i's wait, then its experts on the latent rows R_LAT: the routed sum, rms-normed, into R_ACC. */
+static void enc_experts(Enc *E, const Gates *G, uint32_t i, const M5Block *k, uint64_t base) {
+    M5Gpu *g = E->g;
+    const M5Config *c = &g->m->c;
+    const uint32_t U = c->used, T = E->T, slot = G->slot[i];
+    const size_t at = route_at(g, slot);
+    const Buf ids = {g->routes, at * 4, 0}, wts = {g->routes, (at + (size_t)ROWS * U) * 4, 0};
+    [E->e endEncoding];
+    E->e = nil;
+    [E->cb encodeWaitForEvent:g->event value:base + 2 * i + 2];
+    new_encoder(E);
+    const Buf table = {g->table, 0, 0};
+    ExpArgs xa = {k->ex_w1.rows, k->ex_w1.cols, U, slot * ROWS * U, c->clamp, 1, {0}};
+    bind(E, (Buf){g->pool_buf[0], 0, 0}, 0); bind(E, A(g, R_LAT), 1); bind(E, A(g, R_EH), 2);
+    bind(E, ids, 3); bind(E, table, 4); args(E, &xa, sizeof xa, 5);
+    grid(E, K_EUP, MTLSizeMake(k->ex_w1.rows / 16, T * U, 1), 128);
+    ExpArgs ya = {k->ex_w2.rows, k->ex_w2.cols, U, slot * ROWS * U, c->clamp, 0, {0}};
+    bind(E, (Buf){g->pool_buf[1], 0, 0}, 0); bind(E, A(g, R_EH), 1); bind(E, A(g, R_EY), 2);
+    bind(E, ids, 3); bind(E, table, 4); bind(E, wts, 5); args(E, &ya, sizeof ya, 6);
+    grid(E, K_EDOWN, MTLSizeMake(k->ex_w2.rows / 16, T * U, 1), 128);
+    VecArgs sa = {c->latent, U, c->eps, 0, 0, 0, 0, 0};
+    bind(E, A(g, R_EY), 0); bind(E, W(g, k->lat_norm), 1); bind(E, A(g, R_ACC), 2); args(E, &sa, sizeof sa, 3);
+    grid(E, K_ESUM, MTLSizeMake(T, 1, 1), 256);
+}
 
 static uint64_t now_ns(void) {
     struct timespec t;
@@ -434,120 +535,127 @@ static uint64_t now_ns(void) {
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
-int m5_gpu_token(M5Gpu *g, int32_t token, float *logits, float *trace, int32_t *greedy, char *err, size_t cap) {
+/* Commits E's command and serves its gates; returns 0, or -1 with err. */
+static int run_gated(M5Gpu *g, Enc *E, const Gates *G, uint64_t base, char *err, size_t cap) {
+    const uint32_t U = g->m->c.used;
+    [E->e endEncoding];
+    [E->cb commit];
+    uint32_t pinned[(M5_MAX_BLOCKS + ROWS) * 16 * ROWS];
+    size_t n_pinned = 0;
+    int bad = 0;
+    const int32_t *routes = g->routes.contents;
+    uint32_t *table = g->table.contents;
+    for (uint32_t i = 0; i < G->n && !bad; i++) {
+        const uint64_t ready = base + 2 * i + 1, t0 = now_ns();
+        while (g->event.signaledValue < ready) {
+            if (E->cb.status >= MTLCommandBufferStatusCompleted || now_ns() - t0 > 4000000000ull) { bad = 1; break; }
+        }
+        if (bad) break;
+        const size_t n = (size_t)G->rows[i] * U;
+        uint32_t *slots = table + (size_t)G->slot[i] * ROWS * U;
+        if (m5_pool_acquire(g->pool, G->layer[i], routes + route_at(g, G->slot[i]), n, slots)) { bad = 2; break; }
+        memcpy(pinned + n_pinned, slots, n * sizeof(uint32_t));
+        n_pinned += n;
+        g->event.signaledValue = base + 2 * i + 2;
+    }
+    if (bad) g->event.signaledValue = base + 2 * G->n + 2;   /* let the GPU finish */
+    [E->cb waitUntilCompleted];
+    m5_pool_release(g->pool, pinned, n_pinned);
+    g->event_value = base + 2 * G->n + 2;
+    if (bad) return fail(err, cap, bad == 1 ? "m5 gpu: router event never came" : "m5 gpu: expert pool read failed");
+    if (E->cb.error) return fail(err, cap, "m5 gpu: %s", E->cb.error.localizedDescription.UTF8String);
+    g->last_seconds = E->cb.GPUEndTime - E->cb.GPUStartTime;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- decode step */
+
+uint32_t m5_gpu_max_rows(const M5Gpu *g) {
+    uint32_t n = g->n_ctx - g->pos < ROWS ? g->n_ctx - g->pos : ROWS;
+    const uint32_t topk = g->m->c.dsa_topk;          /* a step is all dense or all sparse attention */
+    if (g->pos < topk && g->pos + n > topk) n = topk - g->pos;
+    return n;
+}
+
+static int step(M5Gpu *g, const int32_t *tokens, uint32_t T, float *logits, float *trace, int32_t *greedy,
+                char *err, size_t cap) {
     const M5Model *m = g->m;
     const M5Config *c = &m->c;
-    if (g->pos >= g->n_ctx) return fail(err, cap, "m5 gpu: context full (%u)", g->n_ctx);
+    if (!T || T > m5_gpu_max_rows(g)) return fail(err, cap, "m5 gpu: %u rows do not fit at position %u", T, g->pos);
     @autoreleasepool {
-        const uint32_t D = c->hidden, S = c->streams, U = c->used;
-        ((int32_t *)g->ids_host.contents)[0] = token;
-        Enc E = {g, [g->queue commandBuffer], nil};
+        const uint32_t D = c->hidden, S = c->streams;
+        memcpy(g->ids_host.contents, tokens, T * sizeof(int32_t));
+        Enc E = {g, [g->queue commandBuffer], nil, T};
         new_encoder(&E);
-        VecArgs ea = {D, S, 0, 0};
-        bind(&E, W(g, m->embed.data), 0); bind(&E, (Buf){g->ids_host, 0}, 1); bind(&E, A(g, g->a_streams), 2);
+        VecArgs ea = {D, S, 0, 0, 0, 0, 0, 0};
+        bind(&E, W(g, m->embed.data), 0); bind(&E, (Buf){g->ids_host, 0, 0}, 1); bind(&E, A(g, R_STREAMS), 2);
         args(&E, &ea, sizeof ea, 3);
-        threads(&E, K_EMBED, D);
+        threads2(&E, K_EMBED, D, T);
         const uint64_t base = g->event_value;
+        Gates G = {0};
+        const Buf st = A(g, R_STREAMS);
         for (uint32_t b = 0; b < c->blocks; b++) {
             const M5Block *k = &m->b[b];
-            const uint32_t l = g->moe_index[b];
-            if (c->ffn[b] == 'E') {
-                read_norm(&E, k->attn_conn.read, k->attn_norm, A(g, g->a_cur), k->sc_read, k->sc_norm, A(g, g->a_short));
-                mv(&E, &k->router, A(g, g->a_short), A(g, g->a_logit_e), 0, 0);
-                RouteArgs ra = {c->experts, U, (uint32_t)c->normalize_weights, (uint32_t)c->bias_on_logits, c->routed_scale, {0}};
-                bind(&E, A(g, g->a_logit_e), 0); bind(&E, W(g, k->router_bias), 1);
-                bind(&E, (Buf){g->routes, (size_t)l * U * 8}, 2); bind(&E, (Buf){g->routes, (size_t)l * U * 8 + U * 4}, 3);
-                args(&E, &ra, sizeof ra, 4);
-                grid(&E, K_ROUTE, MTLSizeMake(1, 1, 1), c->experts);
-                [E.e endEncoding];
-                E.e = nil;
-                [E.cb encodeSignalEvent:g->event value:base + 2 * l + 1];
-                new_encoder(&E);
+            uint32_t gate = 0;
+            if (c->ffn[b] == 'E') {                   /* the router reads the streams of before the mixer */
+                read_norm(&E, st, S, k->attn_conn.read, k->attn_norm, A(g, R_CUR), k->sc_read, k->sc_norm, A(g, R_SHORT));
+                mv(&E, &k->router, A(g, R_SHORT), A(g, R_LOGIT_E), 0, 0);
+                gate = enc_route(&E, &G, g->moe_index[b], g->moe_index[b], k, base);
             } else {
-                read_norm(&E, k->attn_conn.read, k->attn_norm, A(g, g->a_cur), NULL, NULL, A(g, g->a_cur));
+                read_norm(&E, st, S, k->attn_conn.read, k->attn_norm, A(g, R_CUR), NULL, NULL, A(g, R_CUR));
             }
-            if (c->mixer[b] == 'M') enc_gdp(&E, b); else enc_attention(&E, b);
-            write_streams(&E, &k->attn_conn);
-            if (c->ffn[b]) read_norm(&E, k->ffn_conn.read, k->ffn_norm, A(g, g->a_cur), NULL, NULL, A(g, g->a_cur));
+            if (c->mixer[b] == 'M') enc_gdp(&E, b); else enc_attention(&E, b, g->pos);
+            write_streams(&E, st, S, k->attn_conn.retain, k->attn_conn.write, A(g, R_UPD));
+            if (c->ffn[b]) read_norm(&E, st, S, k->ffn_conn.read, k->ffn_norm, A(g, R_CUR), NULL, NULL, A(g, R_CUR));
             if (c->ffn[b] == '-') {
-                mv(&E, &k->w1, A(g, g->a_cur), A(g, g->a_h), 1, 0);
-                mv(&E, &k->w2, A(g, g->a_h), A(g, g->a_upd), 0, 0);
+                mv(&E, &k->w1, A(g, R_CUR), A(g, R_H), 1, 0);
+                mv(&E, &k->w2, A(g, R_H), A(g, R_UPD), 0, 0);
             } else if (c->ffn[b] == 'E') {
-                mv(&E, &k->sh_w1, A(g, g->a_cur), A(g, g->a_h), 1, 0);
-                mv(&E, &k->sh_w2, A(g, g->a_h), A(g, g->a_upd), 0, 0);
-                mv(&E, &k->lat_down, A(g, g->a_short), A(g, g->a_lat), 0, 0);
-                [E.e endEncoding];
-                E.e = nil;
-                [E.cb encodeWaitForEvent:g->event value:base + 2 * l + 2];
-                new_encoder(&E);
-                ExpArgs xa = {k->ex_w1.rows, k->ex_w1.cols, U, l * U, c->clamp, 1, {0}};
-                bind(&E, (Buf){g->pool_buf[0], 0}, 0); bind(&E, A(g, g->a_lat), 1); bind(&E, A(g, g->a_eh), 2);
-                bind(&E, (Buf){g->routes, (size_t)l * U * 8}, 3); bind(&E, (Buf){g->table, 0}, 4); args(&E, &xa, sizeof xa, 5);
-                grid(&E, K_EUP, MTLSizeMake(k->ex_w1.rows / 16, U, 1), 128);
-                ExpArgs ya = {k->ex_w2.rows, k->ex_w2.cols, U, l * U, c->clamp, 0, {0}};
-                bind(&E, (Buf){g->pool_buf[1], 0}, 0); bind(&E, A(g, g->a_eh), 1); bind(&E, A(g, g->a_ey), 2);
-                bind(&E, (Buf){g->routes, (size_t)l * U * 8}, 3); bind(&E, (Buf){g->table, 0}, 4);
-                bind(&E, (Buf){g->routes, (size_t)l * U * 8 + U * 4}, 5); args(&E, &ya, sizeof ya, 6);
-                grid(&E, K_EDOWN, MTLSizeMake(k->ex_w2.rows / 16, U, 1), 128);
-                VecArgs sa = {c->latent, U, c->eps, 0};
-                bind(&E, A(g, g->a_ey), 0); bind(&E, W(g, k->lat_norm), 1); bind(&E, A(g, g->a_acc), 2); args(&E, &sa, sizeof sa, 3);
-                grid(&E, K_ESUM, MTLSizeMake(1, 1, 1), 256);
-                mv(&E, &k->lat_up, A(g, g->a_acc), A(g, g->a_upd), 0, 1);
+                mv(&E, &k->sh_w1, A(g, R_CUR), A(g, R_H), 1, 0);
+                mv(&E, &k->sh_w2, A(g, R_H), A(g, R_UPD), 0, 0);
+                mv(&E, &k->lat_down, A(g, R_SHORT), A(g, R_LAT), 0, 0);
+                enc_experts(&E, &G, gate, k, base);
+                mv(&E, &k->lat_up, A(g, R_ACC), A(g, R_UPD), 0, 1);
             }
-            if (c->ffn[b]) write_streams(&E, &k->ffn_conn);
+            if (c->ffn[b]) write_streams(&E, st, S, k->ffn_conn.retain, k->ffn_conn.write, A(g, R_UPD));
             if (trace) {
                 [E.e endEncoding];
                 id<MTLBlitCommandEncoder> bl = [E.cb blitCommandEncoder];
-                [bl copyFromBuffer:g->act sourceOffset:g->a_streams * 4 toBuffer:g->act
-                 destinationOffset:(g->a_trace + (size_t)b * S * D) * 4 size:(size_t)S * D * 4];
+                [bl copyFromBuffer:g->act sourceOffset:g->a_off[R_STREAMS] * 4 toBuffer:g->act
+                 destinationOffset:(g->a_off[R_TRACE] + (size_t)b * S * D) * 4 size:(size_t)S * D * 4];
                 [bl endEncoding];
                 E.e = [E.cb computeCommandEncoder];
             }
         }
-        read_norm(&E, m->output_read, m->output_norm, A(g, g->a_cur), NULL, NULL, A(g, g->a_cur));
-        mv(&E, &m->output, A(g, g->a_cur), A(g, g->a_logits), 0, 0);
-        VecArgs aa = {c->vocab, 0, 0, 0};
-        bind(&E, A(g, g->a_logits), 0); bind(&E, (Buf){g->ids_host, 16}, 1); args(&E, &aa, sizeof aa, 2);
-        grid(&E, K_ARGMAX, MTLSizeMake(1, 1, 1), 1024);
-        [E.e endEncoding];
-        [E.cb commit];
-        /* the host side of every MoE block: wait for its router, make its experts resident */
-        uint32_t pinned[M5_MAX_BLOCKS * 16];
-        size_t n_pinned = 0;
-        int bad = 0;
-        const int32_t *routes = g->routes.contents;
-        uint32_t *table = g->table.contents;
-        for (uint32_t l = 0; l < g->n_moe && !bad; l++) {
-            const uint64_t ready = base + 2 * l + 1, t0 = now_ns();
-            while (g->event.signaledValue < ready) {
-                if (E.cb.status >= MTLCommandBufferStatusCompleted || now_ns() - t0 > 4000000000ull) { bad = 1; break; }
-            }
-            if (bad) break;
-            const int32_t *ids = routes + (size_t)l * U * 2;
-            if (m5_pool_acquire(g->pool, l, ids, U, table + (size_t)l * U)) { bad = 2; break; }
-            memcpy(pinned + n_pinned, table + (size_t)l * U, U * sizeof(uint32_t));
-            n_pinned += U;
-            g->event.signaledValue = base + 2 * l + 2;
-        }
-        if (bad) g->event.signaledValue = base + 2 * g->n_moe + 2;   /* let the GPU finish */
-        [E.cb waitUntilCompleted];
-        m5_pool_release(g->pool, pinned, n_pinned);
-        g->event_value = base + 2 * g->n_moe + 2;
-        if (bad) return fail(err, cap, bad == 1 ? "m5 gpu: router event never came" : "m5 gpu: expert pool read failed");
-        if (E.cb.error) return fail(err, cap, "m5 gpu: %s", E.cb.error.localizedDescription.UTF8String);
-        g->last_seconds = E.cb.GPUEndTime - E.cb.GPUStartTime;
+        /* the final hidden of each row (the MTP layer reads it too), the head, the greedy picks */
+        read_norm(&E, st, S, m->output_read, m->output_norm, A(g, R_HFIN), NULL, NULL, A(g, R_HFIN));
+        mv(&E, &m->output, A(g, R_HFIN), A(g, R_LOGITS), 0, 0);
+        VecArgs aa = {c->vocab, 0, 0, 0, g->a_ld[R_LOGITS], 0, 0, 0};
+        bind(&E, A(g, R_LOGITS), 0); bind(&E, (Buf){g->ids_host, 64, 0}, 1); args(&E, &aa, sizeof aa, 2);
+        grid(&E, K_ARGMAX, MTLSizeMake(T, 1, 1), 1024);
+        if (run_gated(g, &E, &G, base, err, cap)) return -1;
         const float *act = g->act.contents;
-        if (logits) memcpy(logits, act + g->a_logits, (size_t)c->vocab * sizeof(float));
-        if (trace) memcpy(trace, act + g->a_trace, (size_t)c->blocks * S * D * sizeof(float));
-        if (greedy) *greedy = ((const int32_t *)g->ids_host.contents)[4];
-        g->pos++;
+        for (uint32_t t = 0; logits && t < T; t++)
+            memcpy(logits + (size_t)t * c->vocab, act + g->a_off[R_LOGITS] + (size_t)t * g->a_ld[R_LOGITS], (size_t)c->vocab * sizeof(float));
+        if (trace) memcpy(trace, act + g->a_off[R_TRACE], (size_t)c->blocks * S * D * sizeof(float));
+        if (greedy) memcpy(greedy, (const int32_t *)g->ids_host.contents + 16, T * sizeof(int32_t));
+        g->pos += T;
+        g->step_rows = T;
         return 0;
     }
 }
 
+int m5_gpu_token(M5Gpu *g, int32_t token, float *logits, float *trace, int32_t *greedy, char *err, size_t cap) {
+    return step(g, &token, 1, logits, trace, greedy, err, cap);
+}
+
+int m5_gpu_tokens(M5Gpu *g, const int32_t *tokens, uint32_t T, float *logits, int32_t *greedy, char *err, size_t cap) {
+    return step(g, tokens, T, logits, NULL, greedy, err, cap);
+}
+
 /* ================================================================== prefill */
 
-static Buf P(M5Gpu *g, size_t floats) { return (Buf){g->pact, floats * sizeof(float)}; }
+static Buf P(M5Gpu *g, size_t floats) { return (Buf){g->pact, floats * sizeof(float), 0}; }
 
 /* Y (+)= act(X W^T) for T token rows; ldx, ldy in floats. */
 static void mm(Enc *E, const M5Mat *w, Buf x, uint32_t ldx, Buf y, uint32_t ldy, uint32_t T, uint32_t act, uint32_t accumulate) {
@@ -559,7 +667,7 @@ static void mm(Enc *E, const M5Mat *w, Buf x, uint32_t ldx, Buf y, uint32_t ldy,
 
 static void read_t(Enc *E, uint32_t T, const float *r, const float *norm, Buf out, const float *r2, const float *norm2, Buf out2) {
     M5Gpu *g = E->g;
-    VecArgs a = {g->m->c.hidden, g->m->c.streams, g->m->c.eps, r2 != NULL};
+    VecArgs a = {g->m->c.hidden, g->m->c.streams, g->m->c.eps, r2 != NULL, 0, 0, 0, 0};
     bind(E, P(g, g->p_streams), 0); bind(E, W(g, r), 1); bind(E, W(g, norm), 2); bind(E, out, 3);
     bind(E, W(g, r2 ? r2 : r), 4); bind(E, W(g, norm2 ? norm2 : norm), 5); bind(E, r2 ? out2 : out, 6);
     args(E, &a, sizeof a, 7);
@@ -568,7 +676,7 @@ static void read_t(Enc *E, uint32_t T, const float *r, const float *norm, Buf ou
 
 static void write_t(Enc *E, uint32_t T, const M5Conn *c) {
     M5Gpu *g = E->g;
-    VecArgs a = {g->m->c.hidden, g->m->c.streams, 0, 0};
+    VecArgs a = {g->m->c.hidden, g->m->c.streams, 0, 0, 0, 0, 0, 0};
     bind(E, P(g, g->p_streams), 0); bind(E, W(g, c->retain), 1); bind(E, W(g, c->write), 2); bind(E, P(g, g->p_upd), 3);
     args(E, &a, sizeof a, 4);
     [E->e setComputePipelineState:g->pso[K_WRITE_T]];
@@ -580,7 +688,7 @@ static void gdp_t(Enc *E, uint32_t b, uint32_t T) {
     const M5Config *c = &g->m->c;
     const M5Block *k = &g->m->b[b];
     const uint32_t H = c->gdp_heads, C = g->channels, D = c->hidden, dq = H * c->gdp_dk, dk = c->gdp_steps * H * c->gdp_dk;
-    GdpArgs ga = {H, c->gdp_dk, c->gdp_dv, c->gdp_steps, c->gdp_conv, C, c->eps, T};
+    GdpArgs ga = {H, c->gdp_dk, c->gdp_dv, c->gdp_steps, c->gdp_conv, C, c->eps, T, 0, 0, 0, 0};
     Buf cur = P(g, g->p_cur);
     mm(E, &k->gq, cur, D, P(g, g->p_qkv), C, T, 0, 0);
     mm(E, &k->gk, cur, D, P(g, g->p_qkv + dq), C, T, 0, 0);
@@ -588,12 +696,12 @@ static void gdp_t(Enc *E, uint32_t b, uint32_t T) {
     mm(E, &k->gdecay, cur, D, P(g, g->p_decay), H, T, 0, 0);
     mm(E, &k->gbeta, cur, D, P(g, g->p_beta), c->gdp_steps * H, T, 0, 0);
     mm(E, &k->ggate, cur, D, P(g, g->p_gate), H * c->gdp_dv, T, 0, 0);
-    bind(E, P(g, g->p_qkv), 0); bind(E, (Buf){g->state, g->conv_off[b] * 4}, 1); bind(E, W(g, k->conv), 2);
+    bind(E, P(g, g->p_qkv), 0); bind(E, conv_live(g, b), 1); bind(E, W(g, k->conv), 2);
     bind(E, P(g, g->p_mixed), 3); args(E, &ga, sizeof ga, 4);
     threads(E, K_CONV_T, C);
     bind(E, P(g, g->p_mixed), 0); args(E, &ga, sizeof ga, 1);
     grid(E, K_QKNORM_T, MTLSizeMake(H + c->gdp_steps * H, T, 1), 32);
-    bind(E, P(g, g->p_mixed), 0); bind(E, (Buf){g->state, g->st_off[b] * 4}, 1); bind(E, P(g, g->p_decay), 2);
+    bind(E, P(g, g->p_mixed), 0); bind(E, state_live(g, b), 1); bind(E, P(g, g->p_decay), 2);
     bind(E, P(g, g->p_beta), 3); bind(E, W(g, k->a_log), 4); bind(E, W(g, k->dt_bias), 5); bind(E, P(g, g->p_y), 6);
     args(E, &ga, sizeof ga, 7);
     grid(E, K_SCAN_T, MTLSizeMake(c->gdp_dv / 4, H, 1), 128);
@@ -609,22 +717,22 @@ static void attention_t(Enc *E, uint32_t b, uint32_t T) {
     const uint32_t hd = c->head_dim, D = c->hidden, Q = c->heads * hd;
     Buf cur = P(g, g->p_cur);
     mm(E, &k->aq, cur, D, P(g, g->p_q), Q, T, 0, 0);
-    mm(E, &k->ak, cur, D, (Buf){g->kv, (g->k_off[b] + (size_t)g->pos * hd) * 4}, hd, T, 0, 0);
-    mm(E, &k->av, cur, D, (Buf){g->kv, (g->v_off[b] + (size_t)g->pos * hd) * 4}, hd, T, 0, 0);
+    mm(E, &k->ak, cur, D, (Buf){g->kv, (g->k_off[b] + (size_t)g->pos * hd) * 4, 0}, hd, T, 0, 0);
+    mm(E, &k->av, cur, D, (Buf){g->kv, (g->v_off[b] + (size_t)g->pos * hd) * 4, 0}, hd, T, 0, 0);
     mm(E, &k->ik, cur, D, P(g, g->p_tmp), c->dsa_dim, T, 0, 0);
-    VecArgs la = {c->dsa_dim, 1, c->dsa_eps, 0};
+    VecArgs la = {c->dsa_dim, 1, c->dsa_eps, 0, 0, 0, 0, 0};
     bind(E, P(g, g->p_tmp), 0); bind(E, W(g, k->ik_norm_w), 1); bind(E, W(g, k->ik_norm_b), 2);
-    bind(E, (Buf){g->kv, (g->ik_off[b] + (size_t)g->pos * c->dsa_dim) * 4}, 3); args(E, &la, sizeof la, 4);
+    bind(E, (Buf){g->kv, (g->ik_off[b] + (size_t)g->pos * c->dsa_dim) * 4, 0}, 3); args(E, &la, sizeof la, 4);
     grid(E, K_LNORM_T, MTLSizeMake(T, 1, 1), 128);
     if (g->pos + 1 > c->dsa_topk) {               /* the whole command is past top_k (prefill splits there) */
         select_positions(E, b, cur, T);
         AttArgs sa = {c->heads, hd, c->dsa_topk, g->pos, 1.0f / sqrtf((float)hd), 0, c->dsa_dim, 0};
-        bind(E, P(g, g->p_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4}, 2);
-        bind(E, P(g, g->p_o), 3); bind(E, (Buf){g->sel, 0}, 4); args(E, &sa, sizeof sa, 5);
+        bind(E, P(g, g->p_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4, 0}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4, 0}, 2);
+        bind(E, P(g, g->p_o), 3); bind(E, (Buf){g->sel, 0, 0}, 4); args(E, &sa, sizeof sa, 5);
         grid(E, K_ATTEND_SEL, MTLSizeMake(c->heads, T, 1), 512);
     } else {
         AttArgs aa = {c->heads, hd, 0, g->pos, 1.0f / sqrtf((float)hd), 0, c->dsa_dim, 0};
-        bind(E, P(g, g->p_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4}, 2);
+        bind(E, P(g, g->p_q), 0); bind(E, (Buf){g->kv, g->k_off[b] * 4, 0}, 1); bind(E, (Buf){g->kv, g->v_off[b] * 4, 0}, 2);
         bind(E, P(g, g->p_o), 3); args(E, &aa, sizeof aa, 4);
         grid(E, K_ATTEND_T, MTLSizeMake(c->heads, T, 1), 512);
     }
@@ -680,10 +788,10 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
     const M5Config *c = &m->c;
     const uint32_t D = c->hidden, S = c->streams, U = c->used;
     memcpy(g->ptok.contents, tokens, T * sizeof(int32_t));
-    Enc E = {g, [g->queue commandBuffer], nil};
+    Enc E = {g, [g->queue commandBuffer], nil, 1};
     new_encoder(&E);
-    VecArgs ea = {D, S, 0, 0};
-    bind(&E, W(g, m->embed.data), 0); bind(&E, (Buf){g->ptok, 0}, 1); bind(&E, P(g, g->p_streams), 2);
+    VecArgs ea = {D, S, 0, 0, 0, 0, 0, 0};
+    bind(&E, W(g, m->embed.data), 0); bind(&E, (Buf){g->ptok, 0, 0}, 1); bind(&E, P(g, g->p_streams), 2);
     args(&E, &ea, sizeof ea, 3);
     [E.e setComputePipelineState:g->pso[K_EMBED_T]];
     [E.e dispatchThreads:MTLSizeMake(D, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -697,7 +805,7 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
             RouteArgs ra = {c->experts, U, (uint32_t)c->normalize_weights, (uint32_t)c->bias_on_logits, c->routed_scale, {0}};
             const size_t at = (size_t)l * TMAX * U * 8;
             bind(&E, P(g, g->p_logit_e), 0); bind(&E, W(g, k->router_bias), 1);
-            bind(&E, (Buf){g->proutes, at}, 2); bind(&E, (Buf){g->proutes, at + (size_t)TMAX * U * 4}, 3);
+            bind(&E, (Buf){g->proutes, at, 0}, 2); bind(&E, (Buf){g->proutes, at + (size_t)TMAX * U * 4, 0}, 3);
             args(&E, &ra, sizeof ra, 4);
             grid(&E, K_ROUTE_T, MTLSizeMake(T, 1, 1), c->experts);
             [E.e endEncoding];
@@ -724,17 +832,17 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
             new_encoder(&E);
             const size_t gat = (size_t)l * TMAX * U * 3 * 4, pat = (size_t)l * TMAX * U * 4, rat = (size_t)l * TMAX * U * 8;
             GroupArgs ua = {k->ex_w1.rows, k->ex_w1.cols, 0, U, c->clamp, 1, {0}};
-            bind(&E, (Buf){g->pool_buf[0], 0}, 0); bind(&E, P(g, g->p_lat), 1); bind(&E, P(g, g->p_eh), 2);
-            bind(&E, (Buf){g->pgroups, gat}, 3); bind(&E, (Buf){g->ppairs, pat}, 4); args(&E, &ua, sizeof ua, 5);
+            bind(&E, (Buf){g->pool_buf[0], 0, 0}, 0); bind(&E, P(g, g->p_lat), 1); bind(&E, P(g, g->p_eh), 2);
+            bind(&E, (Buf){g->pgroups, gat, 0}, 3); bind(&E, (Buf){g->ppairs, pat, 0}, 4); args(&E, &ua, sizeof ua, 5);
             [E.e setComputePipelineState:g->pso[K_EUP_G]];
             [E.e dispatchThreadgroupsWithIndirectBuffer:g->pgrid indirectBufferOffset:(size_t)l * 24 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             GroupArgs da = {k->ex_w2.rows, k->ex_w2.cols, 0, U, c->clamp, 0, {0}};
-            bind(&E, (Buf){g->pool_buf[1], 0}, 0); bind(&E, P(g, g->p_eh), 1); bind(&E, P(g, g->p_ey), 2);
-            bind(&E, (Buf){g->pgroups, gat}, 3); bind(&E, (Buf){g->ppairs, pat}, 4);
-            bind(&E, (Buf){g->proutes, rat + (size_t)TMAX * U * 4}, 5); args(&E, &da, sizeof da, 6);
+            bind(&E, (Buf){g->pool_buf[1], 0, 0}, 0); bind(&E, P(g, g->p_eh), 1); bind(&E, P(g, g->p_ey), 2);
+            bind(&E, (Buf){g->pgroups, gat, 0}, 3); bind(&E, (Buf){g->ppairs, pat, 0}, 4);
+            bind(&E, (Buf){g->proutes, rat + (size_t)TMAX * U * 4, 0}, 5); args(&E, &da, sizeof da, 6);
             [E.e setComputePipelineState:g->pso[K_EDOWN_G]];
             [E.e dispatchThreadgroupsWithIndirectBuffer:g->pgrid indirectBufferOffset:(size_t)l * 24 + 12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            VecArgs sa = {Lt, U, c->eps, 0};
+            VecArgs sa = {Lt, U, c->eps, 0, 0, 0, 0, 0};
             bind(&E, P(g, g->p_ey), 0); bind(&E, W(g, k->lat_norm), 1); bind(&E, P(g, g->p_acc), 2); args(&E, &sa, sizeof sa, 3);
             grid(&E, K_ESUM_T, MTLSizeMake(T, 1, 1), 256);
             mm(&E, &k->lat_up, P(g, g->p_acc), Lt, P(g, g->p_upd), D, T, 0, 1);
@@ -743,15 +851,15 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
     }
     /* the head on the last token only */
     {
-        VecArgs a = {D, S, c->eps, 0};
+        VecArgs a = {D, S, c->eps, 0, 0, 0, 0, 0};
         Buf st = P(g, g->p_streams + (size_t)(T - 1) * S * D);
-        bind(&E, st, 0); bind(&E, W(g, m->output_read), 1); bind(&E, W(g, m->output_norm), 2); bind(&E, A(g, g->a_cur), 3);
-        bind(&E, W(g, m->output_read), 4); bind(&E, W(g, m->output_norm), 5); bind(&E, A(g, g->a_cur), 6);
+        bind(&E, st, 0); bind(&E, W(g, m->output_read), 1); bind(&E, W(g, m->output_norm), 2); bind(&E, A(g, R_HFIN), 3);
+        bind(&E, W(g, m->output_read), 4); bind(&E, W(g, m->output_norm), 5); bind(&E, A(g, R_HFIN), 6);
         args(&E, &a, sizeof a, 7);
         grid(&E, K_READ, MTLSizeMake(1, 1, 1), 1024);
-        mv(&E, &m->output, A(g, g->a_cur), A(g, g->a_logits), 0, 0);
-        VecArgs aa = {c->vocab, 0, 0, 0};
-        bind(&E, A(g, g->a_logits), 0); bind(&E, (Buf){g->ids_host, 16}, 1); args(&E, &aa, sizeof aa, 2);
+        mv(&E, &m->output, A(g, R_HFIN), A(g, R_LOGITS), 0, 0);
+        VecArgs aa = {c->vocab, 0, 0, 0, 0, 0, 0, 0};
+        bind(&E, A(g, R_LOGITS), 0); bind(&E, (Buf){g->ids_host, 64, 0}, 1); args(&E, &aa, sizeof aa, 2);
         grid(&E, K_ARGMAX, MTLSizeMake(1, 1, 1), 1024);
     }
     [E.e endEncoding];
@@ -780,8 +888,9 @@ static int prefill_chunk(M5Gpu *g, const int32_t *tokens, uint32_t T, float *log
     if (bad) return fail(err, cap, bad == 1 ? "m5 gpu: router event never came" : "m5 gpu: expert pool failed");
     if (E.cb.error) return fail(err, cap, "m5 gpu: %s", E.cb.error.localizedDescription.UTF8String);
     g->last_seconds = E.cb.GPUEndTime - E.cb.GPUStartTime;
-    if (logits) memcpy(logits, (const float *)g->act.contents + g->a_logits, (size_t)c->vocab * sizeof(float));
-    if (greedy) *greedy = ((const int32_t *)g->ids_host.contents)[4];
+    if (logits) memcpy(logits, (const float *)g->act.contents + g->a_off[R_LOGITS], (size_t)c->vocab * sizeof(float));
+    if (greedy) *greedy = ((const int32_t *)g->ids_host.contents)[16];
+    g->step_rows = 0;
     g->pos += T;
     return 0;
 }
@@ -810,17 +919,17 @@ static void select_positions(Enc *E, uint32_t b, Buf x, uint32_t T) {
     const M5Config *c = &g->m->c;
     const M5Block *k = &g->m->b[b];
     const uint32_t D = c->hidden, ih = c->dsa_heads, id = c->dsa_dim;
-    VecArgs la = {D, 1, c->dsa_eps, 0};
+    VecArgs la = {D, 1, c->dsa_eps, 0, 0, 0, 0, 0};
     bind(E, x, 0); bind(E, W(g, k->iq_norm_w), 1); bind(E, W(g, k->iq_norm_b), 2); bind(E, P(g, g->p_xn), 3);
     args(E, &la, sizeof la, 4);
     grid(E, K_LNORM_T, MTLSizeMake(T, 1, 1), 1024);
     mm(E, &k->iq, P(g, g->p_xn), D, P(g, g->p_qi), ih * id, T, 0, 0);
     mm(E, &k->iw, x, D, P(g, g->p_iw), ih, T, 0, 0);
     IdxArgs ia = {ih, id, T, g->pos, 1.0f / sqrtf((float)(id * ih)), c->dsa_topk, g->n_ctx, 0};
-    bind(E, P(g, g->p_qi), 0); bind(E, P(g, g->p_iw), 1); bind(E, (Buf){g->kv, g->ik_off[b] * 4}, 2);
-    bind(E, (Buf){g->scores, 0}, 3); args(E, &ia, sizeof ia, 4);
+    bind(E, P(g, g->p_qi), 0); bind(E, P(g, g->p_iw), 1); bind(E, (Buf){g->kv, g->ik_off[b] * 4, 0}, 2);
+    bind(E, (Buf){g->scores, 0, 0}, 3); args(E, &ia, sizeof ia, 4);
     [E->e setComputePipelineState:g->pso[K_IDX_SCORES]];
     [E->e dispatchThreads:MTLSizeMake(g->pos + T, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    bind(E, (Buf){g->scores, 0}, 0); bind(E, (Buf){g->sel, 0}, 1); args(E, &ia, sizeof ia, 2);
+    bind(E, (Buf){g->scores, 0, 0}, 0); bind(E, (Buf){g->sel, 0, 0}, 1); args(E, &ia, sizeof ia, 2);
     grid(E, K_TOPK, MTLSizeMake(T, 1, 1), 1024);
 }

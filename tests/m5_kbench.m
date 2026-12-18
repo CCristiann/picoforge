@@ -1,13 +1,14 @@
 /* m5_kbench GGUF KERNELS: GPU time and effective bandwidth of the decode products on the real
  * weights: every dense Q8_0 matrix of the trunk once (one token's dense reads), the output head,
- * and ten experts of every MoE block (w1 then w2). Each set runs 5 times; the median is printed. */
+ * and ten experts of every MoE block (w1 then w2). Each set runs 5 times; the median is printed.
+ * M5_KB_ROWS (1-4): token rows of the dense products (a speculative verify step). */
 #import <Metal/Metal.h>
 #include "m5_model.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { uint32_t rows, cols, act, accumulate; float clamp; } MvArgs;
+typedef struct { uint32_t rows, cols, act, accumulate; float clamp; uint32_t ldx, ldy, pad; } MvArgs;
 typedef struct { uint32_t rows, cols, used, slot_base; float clamp; uint32_t act, pad[2]; } ExpArgs;
 
 static double run(id<MTLCommandQueue> q, void (^encode)(id<MTLComputeCommandEncoder>)) {
@@ -42,7 +43,12 @@ int main(int argc, char **argv) {
         NSString *src = [NSString stringWithContentsOfFile:@(argv[2]) encoding:NSUTF8StringEncoding error:&e];
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:o error:&e];
         if (!lib) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
-        id<MTLComputePipelineState> mv = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(kmv)] error:&e];
+        uint32_t rows = getenv("M5_KB_ROWS") ? (uint32_t)atoi(getenv("M5_KB_ROWS")) : 1;
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        [cv setConstantValue:&rows type:MTLDataTypeUInt atIndex:0];
+        const uint32_t per_tg = 8;                  /* 4 simdgroups of 2 rows */
+        id<MTLFunction> fmv = [lib newFunctionWithName:@(kmv) constantValues:cv error:&e];
+        id<MTLComputePipelineState> mv = fmv ? [dev newComputePipelineStateWithFunction:fmv error:&e] : nil;
         id<MTLComputePipelineState> up = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(kup)] error:&e];
         id<MTLComputePipelineState> dn = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(kdown)] error:&e];
         if (!mv || !up || !dn) { fprintf(stderr, "kernel missing\n"); return 1; }
@@ -65,16 +71,16 @@ int main(int argc, char **argv) {
             off[i] = at;
             at += n;
         }
-        id<MTLBuffer> X = [dev newBufferWithLength:16384 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> X = [dev newBufferWithLength:4 * 16384 * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> Y = [dev newBufferWithLength:300000 * 4 options:MTLResourceStorageModeShared];
         for (int i = 0; i < 16384; i++) ((float *)X.contents)[i] = (float)((i * 37) % 101) / 101.0f - 0.5f;
         double td = run(q, ^(id<MTLComputeCommandEncoder> enc) {
             [enc setComputePipelineState:mv];
             for (size_t i = 0; i < nm; i++) {
-                MvArgs a = {mats[i]->rows, mats[i]->cols, 0, 0, 16};
+                MvArgs a = {mats[i]->rows, mats[i]->cols, 0, 0, 16, 16384, 0, 0};
                 [enc setBuffer:W offset:off[i] atIndex:0]; [enc setBuffer:X offset:0 atIndex:1];
                 [enc setBuffer:Y offset:0 atIndex:2]; [enc setBytes:&a length:sizeof a atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((mats[i]->rows + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((mats[i]->rows + per_tg - 1) / per_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         });
         printf("dense: %zu matrices, %.2f GB, %.2f ms, %.0f GB/s (%.1f us per dispatch if latency-bound)\n",
@@ -87,11 +93,11 @@ int main(int argc, char **argv) {
         const size_t hoff = (uintptr_t)m.output.data & 16383;
         id<MTLBuffer> HY = [dev newBufferWithLength:(size_t)c->vocab * 4 options:MTLResourceStorageModeShared];
         double th = run(q, ^(id<MTLComputeCommandEncoder> enc) {
-            MvArgs a = {c->vocab, c->hidden, 0, 0, 16};
+            MvArgs a = {c->vocab, c->hidden, 0, 0, 16, 16384, 0, 0};
             [enc setComputePipelineState:mv];
             [enc setBuffer:H offset:hoff atIndex:0]; [enc setBuffer:X offset:0 atIndex:1];
             [enc setBuffer:HY offset:0 atIndex:2]; [enc setBytes:&a length:sizeof a atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((c->vocab + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((c->vocab + per_tg - 1) / per_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         });
         printf("head: %.2f GB, %.2f ms, %.0f GB/s\n", (double)hb / 1e9, th * 1e3, (double)hb / th / 1e9);
         /* ten experts of every MoE block */

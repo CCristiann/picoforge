@@ -21,6 +21,14 @@ int m5_gpu_token(M5Gpu *g, int32_t token, float *logits, float *trace, int32_t *
 /* Decodes n prompt tokens in commands of up to 128 (dense products as GEMMs, routed experts grouped
  * so each is read once per command); logits and greedy as for the last token of m5_gpu_token. */
 int m5_gpu_prefill(M5Gpu *g, const int32_t *tokens, uint32_t n, float *logits, int32_t *greedy, char *err, size_t cap);
+/* Speculative decoding. m5_gpu_tokens decodes T (1..M5_GPU_ROWS, at most m5_gpu_max_rows) tokens
+ * at the next positions in one command: per row the arithmetic of m5_gpu_token, so each row's
+ * logits (rows of vocab floats, may be NULL) and greedy pick equal those of decoding the tokens one
+ * by one. m5_gpu_keep(n) then keeps the first n rows (the recurrent state after row n-1). */
+enum { M5_GPU_ROWS = 4 };
+int m5_gpu_tokens(M5Gpu *g, const int32_t *tokens, uint32_t T, float *logits, int32_t *greedy, char *err, size_t cap);
+uint32_t m5_gpu_max_rows(const M5Gpu *g);
+void m5_gpu_keep(M5Gpu *g, uint32_t n);
 void m5_gpu_reset(M5Gpu *g);
 uint32_t m5_gpu_pos(const M5Gpu *g);
 M5PoolStats m5_gpu_pool_stats(const M5Gpu *g);

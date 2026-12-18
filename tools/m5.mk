@@ -27,3 +27,9 @@ build/m5_tokenize: $(M5_TOK_SRC) src/m5_tokenizer.h src/ink2_unicode.h src/qwen4
 build/m5_kbench: tests/m5_kbench.m src/m5_model.c src/gguf.c src/gguf_reader.c src/common.c src/m5_model.h
 	@mkdir -p build
 	$(CC) $(M5_CFLAGS) -fobjc-arc -O2 -o $@ tests/m5_kbench.m src/m5_model.c src/gguf.c src/gguf_reader.c src/common.c $(LDFLAGS) $(FRAMEWORKS)
+
+# Speculative decoding: the multi-row step and its rollback against one-by-one decoding.
+M5_SPEC_SRC := tests/m5_spec.c src/m5_model.c src/m5_gpu.m src/m5_pool.c src/gguf.c src/gguf_reader.c src/common.c
+build/m5_spec: $(M5_SPEC_SRC) src/m5_model.h src/m5_gpu.h src/m5_pool.h src/gguf.h src/common.h
+	@mkdir -p build
+	$(CC) $(M5_CFLAGS) -fobjc-arc -O2 -o $@ $(M5_SPEC_SRC) $(LDFLAGS) $(FRAMEWORKS)
