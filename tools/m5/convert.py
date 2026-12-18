@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ink2"))
 from gguf_write import write_gguf  # noqa: E402
 from remote import Remote, bf16_to_f32  # noqa: E402
 
-REPO, REVISION = "mistralai/NemoChonk-Nano-95B-A7B-Preview", "main"
+REPO, REVISION = "mistralai/NemoChonk-Nano-95B-A7B-Preview", "734979ee6f2e51b194a223139ce58b00f7a6dde2"
 F32, Q8_0, MXFP4 = 0, 8, 39
 SKIP = ("vision_encoder", "patch_merger", "pre_mm_projector_norm", "vision_language_adapter")
 
