@@ -196,7 +196,8 @@ tools/venv/bin/python -I tools/m5/convert.py --out models/Mistral-5-Nano/Mistral
 The conversion downloads 58 GB and needs 52 GiB of free disk space.
 
 **Memory.** The dense weights (5.2 GiB) stay on the GPU. The routed experts (46 GiB) are read from
-the SSD into a pool of recently used experts, 24 GiB by default (`--experts N` sets the count); a
+the SSD into a pool of recently used experts, 24 GiB by default (`--experts N` sets the count; a
+context past 32K takes its keys from that budget); a
 background thread fills it after loading and stops if the system's memory pressure rises. Larger
 pools raised the memory pressure on the reference machine. The context is 32K tokens by default.
 
@@ -204,6 +205,9 @@ pools raised the memory pressure on the reference machine. The context is 32K to
 checks the token and its drafts together (`--draft`, [Usage](USAGE.md)). The output is the same as
 without drafts, greedy or sampled with the same seed. On the reference machine, 600 tokens: code
 36.5 to 49.8 tokens/s, a story at temperature 0.7 37.3 to 42.9 (single runs, not the protocol).
+
+**Commands.** `pf`, `pf-agent` and `pf-server` ([Server](SERVER.md)), with tool calls and
+checkpoints. Saved `pf-agent` sessions and compaction are not available yet.
 
 **Limits.** Experimental. Prefill about 100 tokens/s. Text only. The kernels are compiled from
 `src/m5.metal` at load when `build/m5/m5.metallib` is absent.

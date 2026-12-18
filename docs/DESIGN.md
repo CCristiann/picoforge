@@ -116,11 +116,18 @@ never implement an operator again.
 | CPU forward, the reference path | `m5_cpu.c` |
 | Metal decode and prefill, sparse attention, the expert gates | `m5_gpu.*`, `m5.metal` |
 | Routed experts read from the SSD into a pool | `m5_pool.*` |
+| Decoding with MTP drafts and the choice of how many | `m5_decode.*` |
 | `pf` entry and terminal chat backend | `m5_run.*` |
+| `pf-agent` and `pf-server` backend | `pf_m5.*` (`pf_backend.h`) |
 
 A decode command stops once per MoE block on a shared event: the host reads the experts the GPU
 chose, makes them resident in the pool and lets the command go on. The model's router reads the
 streams of before the block's mixer, so the mixer and the shared expert run while the host works.
+
+`pf-agent` and `pf-server` reach the engine through `pf_m5.c`, an implementation of
+`pf_backend.h` (as `pf_ink.c` is for Inkling): it renders conversations in Mistral's v15 format,
+turns the generated text into the canonical form the parsers read, and saves the state for
+checkpoints (`m5_gpu_state_write`). Decoding with drafts is shared with `pf` (`m5_decode.*`).
 
 A decode step takes 1 to 4 token rows. Every kernel computes each row exactly as a one-row step does,
 so a row's logits do not depend on the rows beside it: a token and its drafts decoded together give

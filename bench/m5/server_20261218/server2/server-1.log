@@ -1,0 +1,30 @@
+pf-server 20:34:26 loading /Users/cristiancirje/Desktop/Dev/picoforge/models/Mistral-5-Nano/Mistral-5-Nano.gguf (context 32768 tokens) ...
+pf-server 20:34:27 kv cache: /Users/cristiancirje/Desktop/Dev/picoforge/build/m5/server2/out/kvcache (budget 16384 MiB, prefixes of 64+ tokens)
+pf-server 20:34:27 serving Mistral-5-Nano on http://127.0.0.1:57400/v1 (context 32768, thinking on)
+pf-server 20:34:27 #1 chat, 1 messages, 0 tools: 31 tokens, 0 reused, 31 to read
+pf-server 20:34:29 #1 first token after 1.3 s
+pf-server 20:34:30 #1 done in 2.6 s: read 31 tokens at 23.7 t/s, wrote 59 at 45.3 t/s, stop
+pf-server 20:34:30 #2 chat, 3 messages, 0 tools: 99 tokens, 90 in the live cache (our reply recognized), 9 to read
+pf-server 20:34:30 #2 first token after 0.1 s
+pf-server 20:34:31 #2 done in 1.1 s: read 9 tokens at 73.4 t/s, wrote 55 at 55.6 t/s, stop
+pf-server 20:34:31 #3 cache miss: 153 tokens live, the prompt shares the first 10: another system prompt or other tools
+pf-server 20:34:31 kv cache: saved 153 tokens (34 MiB in 0.02 s)
+pf-server 20:34:31 #3 chat, 1 messages, 0 tools: 25 tokens, 0 reused, 25 to read
+pf-server 20:34:31 #3 first token after 0.3 s
+pf-server 20:34:31 #3 done in 0.4 s: read 25 tokens at 81.4 t/s, wrote 3 at 39.5 t/s, stop
+pf-server 20:34:31 #4 cache miss: 27 tokens live, the prompt shares the first 1: another system prompt or other tools
+pf-server 20:34:31 #4 chat, 2 messages, 1 tools: 98 tokens, 0 reused, 98 to read
+pf-server 20:34:32 kv cache: saved 88 tokens (32 MiB in 0.01 s)
+pf-server 20:34:32 #4 first token after 1.0 s
+pf-server 20:34:34 #4 done in 2.2 s: read 98 tokens at 95.1 t/s, wrote 53 at 46.3 t/s, calls get_weather, tool_calls
+pf-server 20:34:34 #5 chat, 4 messages, 1 tools: 167 tokens, 151 in the live cache (our reply recognized), 16 to read
+pf-server 20:34:34 #5 first token after 0.2 s
+pf-server 20:34:35 #5 done in 1.5 s: read 16 tokens at 83.0 t/s, wrote 60 at 44.5 t/s, stop
+pf-server 20:34:35 #6 cache miss: 226 tokens live, the prompt shares the first 1: another system prompt or other tools
+pf-server 20:34:35 kv cache: saved 226 tokens (35 MiB in 0.02 s)
+pf-server 20:34:35 #6 messages, 1 messages, 1 tools: 89 tokens, 0 reused, 89 to read
+pf-server 20:34:36 kv cache: saved 80 tokens (32 MiB in 0.01 s)
+pf-server 20:34:36 #6 first token after 1.0 s
+pf-server 20:34:37 #6 done in 2.0 s: read 89 tokens at 95.7 t/s, wrote 56 at 54.4 t/s, calls get_weather, tool_calls
+pf-server 20:34:37 stopping
+pf-server 20:34:37 kv cache: saved 145 tokens (33 MiB in 0.02 s)

@@ -18,7 +18,7 @@ context. Figures marked A/B come from alternating pairs, not from the 20-run pro
 | Cheap long verifies | Kernels that serve a decode row and an 8-row verify on the matrix units, for the experts, the dense and the HC matrices; the Q8_0 prototype alone was slower at 1-3 rows. |
 | Inkling in `pf-agent` | Saved sessions and compaction are missing. |
 | Inkling protocol benchmarks | Decode and prefill figures of stages L5 to L10 are A/B pairs. The 20-run protocol covers only the comparison with Qwen4. |
-| Mistral 5 Nano | `pf-server` and `pf-agent`, prefill on the Neural Accelerators, fewer expert gates, each expert read once per multi-row step, protocol benchmarks. |
+| Mistral 5 Nano | Saved `pf-agent` sessions and compaction, prefill on the Neural Accelerators, fewer expert gates, each expert read once per multi-row step, next-layer expert prefetch, protocol benchmarks. |
 
 Not goals: image or audio input, batched sessions, GPU backends other than Metal.
 
@@ -92,8 +92,8 @@ Experimental. Stages L0 to L11.
 
 ## Mistral 5 Nano
 
-Experimental. Stages N0 to N6, all on 2026-12-18; single runs, evidence in `bench/m5/bringup_20261218`
-(N0-N5) and `bench/m5/mtp_20261218` (N6).
+Experimental. Stages N0 to N7, all on 2026-12-18; single runs, evidence in `bench/m5/bringup_20261218`
+(N0-N5), `bench/m5/mtp_20261218` (N6) and `bench/m5/server_20261218` (N7).
 
 | Stage | Content | Result |
 |:-|:-|:-|
@@ -104,6 +104,7 @@ Experimental. Stages N0 to N6, all on 2026-12-18; single runs, evidence in `benc
 | N4 | Sparse attention past 2048 positions on the GPU | 1.5e-6 against the CPU path at top_k 16; 3000-token prompt at 107 tokens/s |
 | N5 | Expert kernels that share their inputs, pool filled at start | Experts 169 to 240 GB/s; decode 35.8 to 38.7 tokens/s; 26 GiB pool at normal memory pressure |
 | N6 | MTP drafts: decode steps of 1-4 rows, the draft head, drafts per step chosen from measured costs | Same output, greedy and sampled; 600 tokens of code 36.5 to 49.8 tokens/s, a story 37.3 to 42.9 |
+| N7 | `pf-server` and `pf-agent`: the v15 template with tools, checkpoints | 14 of 14 server checks (`bench/m5/server_20261218`); an agent task with three tools at 51 tokens/s |
 
 ## Negative results
 

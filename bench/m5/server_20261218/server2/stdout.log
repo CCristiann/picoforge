@@ -1,0 +1,15 @@
+PASS openai answer: '391'
+PASS openai reasoning: 183 chars
+PASS continuation reuses the cache: cached 90 of 99
+PASS continuation answer: '414'
+PASS thinking off: no reasoning: None
+PASS thinking off: answer: 'ciao'
+PASS tool call (stream): {'name': 'get_weather', 'args': '{"city":"Roma"}'}, finish tool_calls
+PASS tool finish reason: tool_calls
+PASS tool result answer: 'A Roma adesso ci sono **21 °C** e il cielo è **sereno**. ☀️'
+PASS tool turn reuses the cache: cached 151 of 167
+PASS anthropic tool_use: [{"type": "tool_use", "id": "call_f7bbf88b2ffd5fd6922e57c4", "name": "get_weather", "input": {"city": "Milano"}}] stop tool_use
+PASS count_tokens: {'input_tokens': 31}
+PASS checkpoint after restart: from a checkpoint
+PASS tool call after restart: [{"index": 0, "id": "call_57bfabb534c9d7285f2b68b3", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Napoli\"}"}}]
+14 of 14 checks passed
