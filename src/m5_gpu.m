@@ -463,12 +463,12 @@ int m5_gpu_token(M5Gpu *g, int32_t token, float *logits, float *trace, int32_t *
                 ExpArgs xa = {k->ex_w1.rows, k->ex_w1.cols, U, l * U, c->clamp, 1, {0}};
                 bind(&E, (Buf){g->pool_buf[0], 0}, 0); bind(&E, A(g, g->a_lat), 1); bind(&E, A(g, g->a_eh), 2);
                 bind(&E, (Buf){g->routes, (size_t)l * U * 8}, 3); bind(&E, (Buf){g->table, 0}, 4); args(&E, &xa, sizeof xa, 5);
-                grid(&E, K_EUP, MTLSizeMake(k->ex_w1.rows / 4, U, 1), 128);
+                grid(&E, K_EUP, MTLSizeMake(k->ex_w1.rows / 16, U, 1), 128);
                 ExpArgs ya = {k->ex_w2.rows, k->ex_w2.cols, U, l * U, c->clamp, 0, {0}};
                 bind(&E, (Buf){g->pool_buf[1], 0}, 0); bind(&E, A(g, g->a_eh), 1); bind(&E, A(g, g->a_ey), 2);
                 bind(&E, (Buf){g->routes, (size_t)l * U * 8}, 3); bind(&E, (Buf){g->table, 0}, 4);
                 bind(&E, (Buf){g->routes, (size_t)l * U * 8 + U * 4}, 5); args(&E, &ya, sizeof ya, 6);
-                grid(&E, K_EDOWN, MTLSizeMake(k->ex_w2.rows / 4, U, 1), 128);
+                grid(&E, K_EDOWN, MTLSizeMake(k->ex_w2.rows / 16, U, 1), 128);
                 VecArgs sa = {c->latent, U, c->eps, 0};
                 bind(&E, A(g, g->a_ey), 0); bind(&E, W(g, k->lat_norm), 1); bind(&E, A(g, g->a_acc), 2); args(&E, &sa, sizeof sa, 3);
                 grid(&E, K_ESUM, MTLSizeMake(1, 1, 1), 256);

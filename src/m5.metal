@@ -341,56 +341,6 @@ kernel void m5_route(device const float *logits [[buffer(0)]], device const floa
 
 struct ExpArgs { uint rows, cols, used, slot_base; float clamp; uint act, pad[2]; };
 
-/* One MXFP4 row (cols/32 blocks) dotted with x, lane l taking blocks l, l+32, ... */
-static inline float mx4_row(device const uchar *row, device const float *x, uint nb, uint lane) {
-    float s = 0.0f;
-    for (uint b = lane; b < nb; b += 32) {
-        device const uchar *blk = row + ulong(b) * 17;
-        const float scale = m5_e8m0(blk[0]);
-        device const float *xb = x + b * 32;
-        float t = 0.0f;
-        for (uint i = 0; i < 16; i++) {
-            const uint c = blk[1 + i];
-            t += M5_E2M1[c & 15u] * xb[i] + M5_E2M1[c >> 4] * xb[16 + i];
-        }
-        s += t * scale;
-    }
-    return simd_sum(s);
-}
-
-/* h[j][r] = act(W_e[r] . x_j) for the used experts e = slot of ids[j]: grid (rows/sgs, used).
- * slots: the pool's slot for each used expert ([used], written by the host before this runs), or
- * NULL-equivalent (slot_base = 0xffffffff) to read expert ids[j] of the full tensor. x_j = x (shared). */
-kernel void m5_expert_up(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
-                         device float *h [[buffer(2)]], device const int *ids [[buffer(3)]],
-                         device const uint *slots [[buffer(4)]], constant ExpArgs &a [[buffer(5)]],
-                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
-    const uint r = tg.x * sgs + sg, j = tg.y;
-    if (r >= a.rows) return;
-    const uint nb = a.cols / 32;
-    const uint e = a.slot_base == 0xffffffffu ? uint(ids[j]) : slots[a.slot_base + j];
-    device const uchar *row = w + (ulong(e) * a.rows + r) * nb * 17;
-    float s = mx4_row(row, x, nb, lane);
-    if (lane == 0) h[j * a.rows + r] = a.act ? m5_sq_relu(s, a.clamp) : s;
-}
-
-/* y[j][r] = weight_j * (W_e[r] . h_j): the down projection of each used expert, input h_j. */
-kernel void m5_expert_down(device const uchar *w [[buffer(0)]], device const float *h [[buffer(1)]],
-                           device float *y [[buffer(2)]], device const int *ids [[buffer(3)]],
-                           device const uint *slots [[buffer(4)]], device const float *weights [[buffer(5)]],
-                           constant ExpArgs &a [[buffer(6)]],
-                           uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
-    const uint r = tg.x * sgs + sg, j = tg.y;
-    if (r >= a.rows) return;
-    const uint nb = a.cols / 32;
-    const uint e = a.slot_base == 0xffffffffu ? uint(ids[j]) : slots[a.slot_base + j];
-    device const uchar *row = w + (ulong(e) * a.rows + r) * nb * 17;
-    float s = mx4_row(row, h + j * a.cols, nb, lane);
-    if (lane == 0) y[j * a.rows + r] = s * weights[j];
-}
-
 /* acc = rms(sum_j y[j]) * norm over n latent values: one threadgroup. */
 kernel void m5_expert_sum(device const float *y [[buffer(0)]], device const float *norm [[buffer(1)]],
                           device float *out [[buffer(2)]], constant VecArgs &a [[buffer(3)]],
@@ -995,3 +945,82 @@ kernel void m5_attend_sel_t(device const float *q [[buffer(0)]], device const fl
         out[(ulong(tok) * a.heads + h) * a.dim + lane * per + i] = o / L;
     }
 }
+
+/* ================================================================== decode experts
+ * Measured on one token's reads (10 experts x 28 blocks, tests/m5_kbench.m): one row per simdgroup
+ * with a table decode 169 GB/s; an integer-arithmetic decode 105-131 GB/s (more ALU than the table);
+ * up with 8 lanes per row 198 GB/s; down with 4 rows sharing each input block 240 GB/s (8 rows: same).
+ * The input of an expert row is 7x its weight bytes, so sharing it is what counts. */
+static inline float mx4_block_dot(device const uchar *blk, device const float *x) {
+    const float scale = m5_e8m0(blk[0]);
+    device const packed_uchar4 *c4 = (device const packed_uchar4 *)(blk + 1);
+    device const float4 *lo = (device const float4 *)x, *hi = (device const float4 *)(x + 16);
+    float s = 0.0f;
+    for (uint i = 0; i < 4; i++) {
+        const uchar4 c = uchar4(c4[i]);
+        const float4 a = float4(M5_E2M1[c.x & 15u], M5_E2M1[c.y & 15u], M5_E2M1[c.z & 15u], M5_E2M1[c.w & 15u]);
+        const float4 b = float4(M5_E2M1[c.x >> 4], M5_E2M1[c.y >> 4], M5_E2M1[c.z >> 4], M5_E2M1[c.w >> 4]);
+        s += dot(a, lo[i]) + dot(b, hi[i]);
+    }
+    return s * scale;
+}
+
+/* Up projection (latent -> hidden): a simdgroup takes 4 rows, 8 lanes per row, each lane every 8th
+ * block of its row; ids/slots as in the grouped prefill kernels (slot_base 0xffffffff: expert ids). */
+kernel void m5_expert_up(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                          device float *h [[buffer(2)]], device const int *ids [[buffer(3)]],
+                          device const uint *slots [[buffer(4)]], constant ExpArgs &a [[buffer(5)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint r = (tg.x * sgs + sg) * 4 + lane / 8, sub = lane % 8, j = tg.y;
+    const uint nb = a.cols / 32;
+    const uint e = a.slot_base == 0xffffffffu ? uint(ids[j]) : slots[a.slot_base + j];
+    float s = 0.0f;
+    if (r < a.rows) {
+        device const uchar *row = w + (ulong(e) * a.rows + r) * nb * 17;
+        for (uint b = sub; b < nb; b += 8) s += mx4_block_dot(row + b * 17, x + b * 32);
+    }
+    s += simd_shuffle_xor(s, 4);
+    s += simd_shuffle_xor(s, 2);
+    s += simd_shuffle_xor(s, 1);
+    if (sub == 0 && r < a.rows) h[j * a.rows + r] = a.act ? m5_sq_relu(s, a.clamp) : s;
+}
+
+
+/* Down: 4 rows per simdgroup share each input block loaded into registers. */
+static inline float mx4_dot_regs(device const uchar *blk, thread const float4 *xr) {
+    const float scale = m5_e8m0(blk[0]);
+    device const packed_uchar4 *c4 = (device const packed_uchar4 *)(blk + 1);
+    float s = 0.0f;
+    for (uint i = 0; i < 4; i++) {
+        const uchar4 c = uchar4(c4[i]);
+        s += dot(float4(M5_E2M1[c.x & 15u], M5_E2M1[c.y & 15u], M5_E2M1[c.z & 15u], M5_E2M1[c.w & 15u]), xr[i]);
+        s += dot(float4(M5_E2M1[c.x >> 4], M5_E2M1[c.y >> 4], M5_E2M1[c.z >> 4], M5_E2M1[c.w >> 4]), xr[4 + i]);
+    }
+    return s * scale;
+}
+
+
+kernel void m5_expert_down(device const uchar *w [[buffer(0)]], device const float *h [[buffer(1)]],
+                            device float *y [[buffer(2)]], device const int *ids [[buffer(3)]],
+                            device const uint *slots [[buffer(4)]], device const float *weights [[buffer(5)]],
+                            constant ExpArgs &a [[buffer(6)]],
+                            uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint r0 = (tg.x * sgs + sg) * 4, j = tg.y, nb = a.cols / 32;
+    const uint e = a.slot_base == 0xffffffffu ? uint(ids[j]) : slots[a.slot_base + j];
+    device const float *x = h + j * a.cols;
+    device const uchar *base = w + (ulong(e) * a.rows + r0) * nb * 17;
+    float s[4] = {0, 0, 0, 0};
+    for (uint b = lane; b < nb; b += 32) {
+        float4 xr[8];
+        device const float4 *xb = (device const float4 *)(x + b * 32);
+        for (uint i = 0; i < 4; i++) { xr[i] = xb[i]; xr[4 + i] = xb[4 + i]; }
+        for (uint r = 0; r < 4; r++) if (r0 + r < a.rows) s[r] += mx4_dot_regs(base + (ulong(r) * nb + b) * 17, xr);
+    }
+    for (uint r = 0; r < 4; r++) {
+        const float v = simd_sum(s[r]);
+        if (lane == r && r0 + r < a.rows) y[j * a.rows + r0 + r] = v * weights[j];
+    }
+}
+
